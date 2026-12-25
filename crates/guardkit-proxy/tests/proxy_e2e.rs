@@ -839,3 +839,100 @@ async fn proxy_rfc9421_web_bot_auth_jwks_allow_and_replay_reject() {
         .unwrap();
     assert_eq!(replay.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn proxy_http402_x402_paywall_challenge_and_settlement() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.01".into();
+    cfg.paywall.trigger_score = Some(60);
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let ac = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin_listener, ac).await;
+    });
+
+    let client = http_client();
+
+    // 1) Curl hits / -> receives HTTP 402 Payment Required with PAYMENT-REQUIRED + Crawler-Price
+    let res402 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res402.status(), StatusCode::PAYMENT_REQUIRED);
+    assert!(res402.headers().contains_key("payment-required"));
+    assert_eq!(
+        res402.headers().get("crawler-price").unwrap().to_str().unwrap(),
+        "0.01"
+    );
+
+    // 2) /robots.txt remains free even for curl!
+    let free = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/robots.txt"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(free.status(), StatusCode::OK);
+
+    // 3) Mint an x402 receipt via admin /paywall/receipt and retry -> 200 OK + PAYMENT-RESPONSE
+    let mint = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/paywall/receipt"))
+                .body(Full::new(Bytes::from(
+                    r#"{"payer":"ai-buyer-1","resource":"/","amount":"0.01"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mint_json: serde_json::Value =
+        serde_json::from_slice(&mint.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let payment_sig = mint_json["payment_signature"].as_str().unwrap();
+
+    let paid = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header("payment-signature", payment_sig)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paid.status(), StatusCode::OK);
+    assert!(paid.headers().contains_key("payment-response"));
+    let body = paid.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"upstream-home");
+
+    // 4) Replaying the same receipt returns 402 again
+    let replay402 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header("payment-signature", payment_sig)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay402.status(), StatusCode::PAYMENT_REQUIRED);
+}

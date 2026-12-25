@@ -243,6 +243,27 @@ where
 
             match verdict.action {
                 "block" => return Ok(plain_response(StatusCode::FORBIDDEN, "Forbidden")),
+                "paywall" => {
+                    match core.check_paywall(uri.path(), method.as_str(), &headers, &sid, None) {
+                        guardkit_core::paywall::PaywallOutcome::Free
+                        | guardkit_core::paywall::PaywallOutcome::Paid { .. } => {}
+                        guardkit_core::paywall::PaywallOutcome::Required { reason } => {
+                            let ch = guardkit_core::paywall::build_challenge(
+                                &core.cfg.paywall,
+                                uri.path(),
+                                reason,
+                            );
+                            return Ok(HResponse::builder()
+                                .status(StatusCode::PAYMENT_REQUIRED)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .header(header::CACHE_CONTROL, "no-store")
+                                .header("payment-required", ch.payment_required_b64)
+                                .header("crawler-price", ch.crawler_price)
+                                .body(bok(ch.body_json))
+                                .unwrap());
+                        }
+                    }
+                }
                 "challenge" => {
                     let target_path = uri
                         .path_and_query()

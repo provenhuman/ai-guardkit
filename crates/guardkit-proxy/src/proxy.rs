@@ -329,6 +329,7 @@ async fn handle(
     let mut verified_agent_header: Option<String> = verified_mandate
         .as_ref()
         .map(|mid| format!("verified:{mid}"));
+    let mut verified_wba_operator: Option<String> = None;
     let mut wba_override_action: Option<&'static str> = None;
 
     if verified_agent_header.is_none() {
@@ -360,6 +361,7 @@ async fn handle(
                 operator, policy, ..
             } => {
                 verified_agent_header = Some(format!("web-bot-auth:{operator}"));
+                verified_wba_operator = Some(operator);
                 wba_override_action = Some(match policy.as_str() {
                     "block" => "block",
                     "tarpit" => "tarpit",
@@ -398,8 +400,45 @@ async fn handle(
     };
     let sid = verdict.session_id.clone();
 
+    let mut payment_response_header: Option<String> = None;
+    let mut paid_payer_header: Option<String> = None;
+
     match verdict.action {
         "block" => return plain_response(StatusCode::FORBIDDEN, "Forbidden"),
+        "paywall" => {
+            match h.core.check_paywall(
+                uri.path(),
+                method.as_str(),
+                &headers,
+                &sid,
+                verified_wba_operator.as_deref(),
+            ) {
+                guardkit_core::paywall::PaywallOutcome::Free => {}
+                guardkit_core::paywall::PaywallOutcome::Paid {
+                    payer,
+                    payment_response_b64,
+                    ..
+                } => {
+                    payment_response_header = Some(payment_response_b64);
+                    paid_payer_header = Some(payer);
+                }
+                guardkit_core::paywall::PaywallOutcome::Required { reason } => {
+                    let ch = guardkit_core::paywall::build_challenge(
+                        &h.core.cfg.paywall,
+                        uri.path(),
+                        reason,
+                    );
+                    return Response::builder()
+                        .status(StatusCode::PAYMENT_REQUIRED)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .header("payment-required", ch.payment_required_b64)
+                        .header("crawler-price", ch.crawler_price)
+                        .body(full_body(ch.body_json))
+                        .unwrap();
+                }
+            }
+        }
         "challenge" => {
             let target_path = uri
                 .path_and_query()
@@ -417,13 +456,20 @@ async fn handle(
     }
 
     // --- 3) forward upstream via hyper-util client ---
-    let upstream_req = match build_upstream_request(req, &h.upstream, &peer, tls_meta, &verdict) {
+    let mut upstream_req = match build_upstream_request(req, &h.upstream, &peer, tls_meta, &verdict) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("bad upstream request: {e}");
             return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
         }
     };
+    if let Some(ref payer) = paid_payer_header {
+        if let Ok(v) = HeaderValue::from_str(&format!("paid:{payer}")) {
+            upstream_req
+                .headers_mut()
+                .insert(HeaderName::from_static("x-guard-payment"), v);
+        }
+    }
 
     let upstream_res = match h.client.request(upstream_req).await {
         Ok(res) => res,
@@ -436,6 +482,13 @@ async fn handle(
     // Strip hop-by-hop headers from upstream response
     let (mut parts, body) = upstream_res.into_parts();
     strip_hop_by_hop(&mut parts.headers);
+    if let Some(ref pay_resp) = payment_response_header {
+        if let Ok(v) = HeaderValue::from_str(pay_resp) {
+            parts
+                .headers
+                .insert(HeaderName::from_static("payment-response"), v);
+        }
+    }
 
     // --- 4) streaming trap injection on uncompressed text/html when action == trap (Gap G2) ---
     if verdict.action == "trap" && is_injectable_html(&parts.headers) {
@@ -513,6 +566,7 @@ fn build_upstream_request(
     parts.headers.remove("x-guard-agent");
     parts.headers.remove("x-guard-unknowns");
     parts.headers.remove("x-guard-proto");
+    parts.headers.remove("x-guard-payment");
 
     let proto_label = match parts.version {
         hyper::Version::HTTP_2 => "h2",
@@ -1025,6 +1079,66 @@ async fn handle_admin(req: Request<Incoming>, core: &GuardCore) -> Response<Prox
                     Err(e) => plain_response(StatusCode::BAD_REQUEST, format!("Invalid WebBotKey JSON: {e}")),
                 }
             }
+        }
+        ("POST", "/paywall/credits") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(col) => col.to_bytes(),
+                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            };
+            let v: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return plain_response(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")),
+            };
+            let payer = v.get("payer").and_then(|x| x.as_str()).unwrap_or("");
+            let amount = v.get("credits").and_then(|x| x.as_u64()).unwrap_or(0);
+            if payer.is_empty() {
+                return plain_response(StatusCode::BAD_REQUEST, "payer is required");
+            }
+            let bal = core.lock_paywall().add_credits(payer, amount);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(full_body(
+                    serde_json::json!({ "payer": payer, "balance": bal }).to_string(),
+                ))
+                .unwrap()
+        }
+        ("POST", "/paywall/receipt") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(col) => col.to_bytes(),
+                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            };
+            let v: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return plain_response(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")),
+            };
+            let payer = v.get("payer").and_then(|x| x.as_str()).unwrap_or("agent");
+            let resource = v.get("resource").and_then(|x| x.as_str()).unwrap_or("*");
+            let amount = v
+                .get("amount")
+                .and_then(|x| x.as_str())
+                .unwrap_or(&core.cfg.paywall.price_usd);
+            let ttl = v.get("ttl_s").and_then(|x| x.as_u64()).unwrap_or(300);
+            let nonce = v
+                .get("nonce")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| guardkit_core::random_hex(8));
+            let token = guardkit_core::paywall::mint_receipt_token(
+                payer,
+                resource,
+                amount,
+                guardkit_core::now_s() + ttl,
+                &nonce,
+                &core.cfg.paywall.receipt_secret,
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(full_body(
+                    serde_json::json!({ "payment_signature": token, "nonce": nonce }).to_string(),
+                ))
+                .unwrap()
         }
         _ => plain_response(StatusCode::NOT_FOUND, "Not Found"),
     }

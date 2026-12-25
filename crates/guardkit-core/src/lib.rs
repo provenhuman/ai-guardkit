@@ -6,6 +6,7 @@ pub mod allowlist;
 pub mod ja4;
 pub mod labyrinth;
 pub mod mandate;
+pub mod paywall;
 pub mod stream_inject;
 pub mod traplib;
 pub mod watermark;
@@ -87,6 +88,7 @@ pub struct Config {
     pub allowlist: allowlist::AllowlistCfg,
     pub mandates: mandate::MandateCfg,
     pub web_bot_auth: web_bot_auth::WebBotAuthCfg,
+    pub paywall: paywall::PaywallCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -275,6 +277,7 @@ impl Default for Config {
             allowlist: allowlist::AllowlistCfg::default(),
             mandates: mandate::MandateCfg::default(),
             web_bot_auth: web_bot_auth::WebBotAuthCfg::default(),
+            paywall: paywall::PaywallCfg::default(),
         }
     }
 }
@@ -427,6 +430,8 @@ pub struct Stats {
     pub mandate_denied: u64,
     pub web_bot_verified: u64,
     pub web_bot_rejected: u64,
+    pub paywall_challenged: u64,
+    pub paywall_paid: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
@@ -446,6 +451,8 @@ pub struct StatsSnapshot {
     pub mandate_denied: u64,
     pub web_bot_verified: u64,
     pub web_bot_rejected: u64,
+    pub paywall_challenged: u64,
+    pub paywall_paid: u64,
     pub active_sessions: usize,
     pub active_challenges: usize,
     pub stored_attributions: usize,
@@ -468,7 +475,7 @@ impl StatsSnapshot {
 
         let _ = writeln!(out, "# HELP guardkit_actions_total Verdicts by action.");
         let _ = writeln!(out, "# TYPE guardkit_actions_total counter");
-        for action in ["allow", "warn", "tarpit", "challenge", "trap", "block"] {
+        for action in ["allow", "warn", "tarpit", "challenge", "paywall", "trap", "block"] {
             let v = self.actions.get(action).copied().unwrap_or(0);
             let _ = writeln!(out, "guardkit_actions_total{{action=\"{action}\"}} {v}");
         }
@@ -505,6 +512,11 @@ impl StatsSnapshot {
         let _ = writeln!(out, "guardkit_web_bot_auth_total{{result=\"verified\"}} {}", self.web_bot_verified);
         let _ = writeln!(out, "guardkit_web_bot_auth_total{{result=\"rejected\"}} {}", self.web_bot_rejected);
 
+        let _ = writeln!(out, "# HELP guardkit_paywall_total HTTP 402 / x402 paywall counters.");
+        let _ = writeln!(out, "# TYPE guardkit_paywall_total counter");
+        let _ = writeln!(out, "guardkit_paywall_total{{result=\"challenged\"}} {}", self.paywall_challenged);
+        let _ = writeln!(out, "guardkit_paywall_total{{result=\"paid\"}} {}", self.paywall_paid);
+
         let _ = writeln!(out, "# HELP guardkit_active_sessions Active tracked sessions in memory.");
         let _ = writeln!(out, "# TYPE guardkit_active_sessions gauge");
         let _ = writeln!(out, "guardkit_active_sessions {}", self.active_sessions);
@@ -536,6 +548,7 @@ pub struct GuardCore {
     pub store: Arc<Mutex<Store>>,
     pub mandates: Arc<Mutex<mandate::MandateEngine>>,
     pub web_bot_auth: Arc<Mutex<web_bot_auth::WebBotRegistry>>,
+    pub paywall: Arc<Mutex<paywall::PaywallEngine>>,
 }
 
 impl GuardCore {
@@ -548,6 +561,7 @@ impl GuardCore {
             store: Arc::new(Mutex::new(Store::default())),
             mandates: Arc::new(Mutex::new(m_eng)),
             web_bot_auth: Arc::new(Mutex::new(wba)),
+            paywall: Arc::new(Mutex::new(paywall::PaywallEngine::new())),
         }
     }
 
@@ -564,6 +578,62 @@ impl GuardCore {
     /// Lock the RFC 9421 Web Bot Auth key registry.
     pub fn lock_web_bot_auth(&self) -> std::sync::MutexGuard<'_, web_bot_auth::WebBotRegistry> {
         self.web_bot_auth.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lock the HTTP 402 / x402 paywall engine.
+    pub fn lock_paywall(&self) -> std::sync::MutexGuard<'_, paywall::PaywallEngine> {
+        self.paywall.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Evaluate HTTP 402 payment headers / prepaid credits, updating stats & audit chain.
+    pub fn check_paywall(
+        &self,
+        path: &str,
+        method: &str,
+        headers: &HashMap<String, String>,
+        sid: &str,
+        verified_operator: Option<&str>,
+    ) -> paywall::PaywallOutcome {
+        let outcome = self.lock_paywall().check_payment(
+            &self.cfg.paywall,
+            path,
+            headers,
+            verified_operator,
+        );
+        match &outcome {
+            paywall::PaywallOutcome::Free => {}
+            paywall::PaywallOutcome::Paid {
+                payer, settled_via, ..
+            } => {
+                self.lock().stats.paywall_paid += 1;
+                self.lock_mandates().record_audit(
+                    "paywall",
+                    sid,
+                    method,
+                    path,
+                    0,
+                    "allow",
+                    Vec::new(),
+                    Some(format!("paid:{payer}")),
+                    Some((*settled_via).to_string()),
+                );
+            }
+            paywall::PaywallOutcome::Required { reason } => {
+                self.lock().stats.paywall_challenged += 1;
+                self.lock_mandates().record_audit(
+                    "paywall",
+                    sid,
+                    method,
+                    path,
+                    0,
+                    "paywall",
+                    vec!["payment_required".to_string()],
+                    verified_operator.map(|o| format!("wba:{o}")),
+                    Some((*reason).to_string()),
+                );
+            }
+        }
+        outcome
     }
 
     /// Verify RFC 9421 Web Bot Auth headers, updating metrics and tamper-evident audit log.
@@ -726,6 +796,8 @@ impl GuardCore {
             mandate_denied: g.stats.mandate_denied,
             web_bot_verified: g.stats.web_bot_verified,
             web_bot_rejected: g.stats.web_bot_rejected,
+            paywall_challenged: g.stats.paywall_challenged,
+            paywall_paid: g.stats.paywall_paid,
             active_sessions: g.sessions.len(),
             active_challenges: g.challenges.len(),
             stored_attributions: g.attributions.len(),
@@ -1494,6 +1566,12 @@ impl GuardCore {
             return "trap";
         }
         if s >= th.challenge {
+            // Optional x402/Pay-Per-Crawl mode: route bots above trigger_score to HTTP 402 paywall
+            if self.cfg.paywall.enabled
+                && self.cfg.paywall.trigger_score.is_some_and(|t| s >= t)
+            {
+                return "paywall";
+            }
             // grace: session already passed PoW within 30 days -> downgrade to warn
             if let Some(st) = self.lock().sessions.get(sid) {
                 if st.passed_until > now_s() {
