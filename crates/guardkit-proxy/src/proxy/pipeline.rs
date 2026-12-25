@@ -402,19 +402,16 @@ pub(crate) async fn handle(
     };
 
     // Determine effective enforcement action: apply purpose policy ONLY if it escalates
-    // (or is paywall when paywall is enabled and verdict isn't already block/trap).
+    // (or is paywall when paywall is enabled and verdict isn't already outright `block`,
+    // so AI bots like PerplexityBot over HTTPS with JA4 score=75 still receive HTTP 402
+    // instead of falling into trap while labyrinth/abuse at >=90 still gets blocked).
     let mut purpose_triggered_block = false;
     let effective_action: &'static str = match purpose_policy {
         Some("block") if action_severity("block") >= action_severity(verdict.action) => {
             purpose_triggered_block = true;
             "block"
         }
-        Some("paywall")
-            if cfg.paywall.enabled
-                && !matches!(verdict.action, "block" | "trap") =>
-        {
-            "paywall"
-        }
+        Some("paywall") if cfg.paywall.enabled && verdict.action != "block" => "paywall",
         Some("trap") if action_severity("trap") > action_severity(verdict.action) => "trap",
         _ => verdict.action,
     };
