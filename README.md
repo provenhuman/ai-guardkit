@@ -28,9 +28,13 @@ cargo build -p guardkit-proxy --release               # static binary 'guardkit'
 ./target/release/guardkit --listen 0.0.0.0:8443 \
      --upstream http://127.0.0.1:3000 \
      --tls-cert cert.pem --tls-key key.pem \
-     --config ../guard.json                           # guard config (optional)
+     --admin-listen 127.0.0.1:9090 \
+     --config lab/guard.json                          # guard config (optional)
 # decode a leaked text snippet back to session ID / timestamp / JA4 hint:
-./target/release/guardkit --decode-watermark-file leaked.txt --config ../guard.json
+./target/release/guardkit --decode-watermark-file leaked.txt --config lab/guard.json
+# run the reproducible benchmark lab (Docker Compose):
+docker compose -f lab/docker-compose.yml up -d --build
+docker compose -f lab/docker-compose.yml --profile bench run --rm bench
 # axum adapter example in an existing app:
 use guardkit_axum::{guard_middleware, GuardCore};
 let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
@@ -41,7 +45,7 @@ let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
 |---|-----|---------------|----------|
 | G1 | **JA4/TLS layer 0** | Rust proxy owns TLS listener (`rustls` + pre-handshake `ClientHello` capture) → FoxIO JA4 fingerprint + browser allowlist/denylist/heuristic + `X-Guard-JA4` upstream telemetry | ✅ done |
 | G2 | **Streaming injection (no buffer cap)** | Proxy buffers html responses today; switch to chunked pass-through with traplib splice on-the-fly for huge pages | 🟡 |
-| G3 | **FP downgrade rules** | Action-matrix grace already wired (challenge→warn after PoW); add allowlist-IPs + session-passport so legit headless browsers aren't trapped | 🟡 |
+| G3 | **FP downgrade rules & observability** | PoW grace downgrade + IP/CIDR/path/UA allowlists (`AllowlistCfg`) + `--admin-listen` (`/healthz`, `/stats`, `/metrics` Prometheus, `/decode`) | ✅ done |
 | G4 | **Django/Flask-native adapters** | Keep python/node ports as in-app hooks; add django middleware + flask extension for the two biggest existing stacks | 🟢 |
 | G5 | **Poisoned corpus / watermarks & AI labyrinth** | Reversible MAC-signed zero-width watermarks woven into visible prose + `gk-ref-*` canary attribution + deterministic infinite AI labyrinth (`/__ghp/labyrinth/*`) + headless JS beacon telemetry | ✅ done |
 | G6 | **Cross-surface coordination** | Session store keyed by guard_sid cookie vs IP-hash; correlate beacon tokens across endpoints (same session hitting probe from two IPs) | 🔵 |

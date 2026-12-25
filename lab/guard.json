@@ -1,0 +1,42 @@
+{
+  "thresholds": {
+    "warn": 20,
+    "tarpit": 40,
+    "challenge": 60,
+    "trap": 75,
+    "block": 90
+  },
+  "signals": {
+    "ua_suspicious": 25,
+    "missing_accept_language": 15,
+    "no_sec_fetch": 20,
+    "ja4_mismatch": 15,
+    "uniform_jitter": 20,
+    "probe_hit_no_beacon": 60,
+    "labyrinth_hit": 70,
+    "headless_js": 45
+  },
+  "pow_difficulty": 3,
+  "tarpit": {
+    "min_ms": 120,
+    "max_ms": 300,
+    "max_concurrent": 128
+  },
+  "traps": {
+    "density": 0.3,
+    "prompt_injection": false,
+    "watermark": true,
+    "watermark_secret": "guardkit-lab-secret-2026"
+  },
+  "labyrinth": {
+    "enabled": true,
+    "links_per_page": 5,
+    "paragraphs": 4,
+    "delay_ms": 120
+  },
+  "allowlist": {
+    "ips": [],
+    "paths": ["/healthz", "/static/*"],
+    "user_agents": ["GuardKitHealthCheck"]
+  }
+}

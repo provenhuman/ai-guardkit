@@ -176,6 +176,7 @@ where
                 session: None,
                 ja3_browser: None,
                 ja4: None,
+                path: Some(uri.path()),
             };
             let verdict = core.inspect(ctx);
             let sid = verdict.session_id.clone();
@@ -285,6 +286,7 @@ async fn try_guard_route(
         session: None,
         ja3_browser: None,
         ja4: None,
+        path: Some(full_path),
     };
     let sid = core.resolve_sid(&ctx);
 

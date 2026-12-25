@@ -329,3 +329,107 @@ async fn proxy_block_returns_403() {
     let res = client.request(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn proxy_allowlist_and_admin_endpoints_work() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.allowlist.paths.push("/healthz".into());
+    cfg.thresholds.trap = 60;
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let admin_core = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin_listener, admin_core).await;
+    });
+
+    let client = http_client();
+
+    // 1) Allowlisted path bypasses curl trap/challenge
+    let hz = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/healthz"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hz.status(), StatusCode::OK);
+
+    // 2) Curl hits /html -> gets trapped with watermark
+    let trapped = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header(header::COOKIE, "guard_sid=leak99")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let trapped_html = String::from_utf8_lossy(
+        &trapped.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .into_owned();
+
+    // 3) Admin /stats and /metrics reflect counters
+    let stats_res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/stats"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats_res.status(), StatusCode::OK);
+    let stats_json: serde_json::Value = serde_json::from_slice(
+        &stats_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(stats_json["requests_total"], 2);
+    assert_eq!(stats_json["allowlisted_total"], 1);
+    assert_eq!(stats_json["watermarks_issued"], 1);
+
+    let metrics_res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/metrics"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let prom = String::from_utf8_lossy(
+        &metrics_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .into_owned();
+    assert!(prom.contains("guardkit_requests_total 2"));
+    assert!(prom.contains("guardkit_watermarks_issued_total 1"));
+
+    // 4) Admin /decode attributes the leaked trapped HTML back to ck:leak99
+    let decode_res = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/decode"))
+                .body(Full::new(Bytes::from(trapped_html)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decode_res.status(), StatusCode::OK);
+    let decoded: serde_json::Value = serde_json::from_slice(
+        &decode_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(decoded["watermarks"][0]["sid_tag"], "ck:leak99");
+    assert_eq!(decoded["watermarks"][0]["verified"], true);
+    assert_eq!(decoded["attributions"][0]["sid"], "ck:leak99");
+}

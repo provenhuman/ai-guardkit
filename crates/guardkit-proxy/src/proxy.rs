@@ -253,6 +253,7 @@ async fn handle(
         session: None,
         ja3_browser: tls_meta.map(|m| m.is_browser),
         ja4: tls_meta.map(|m| m.ja4.as_str()),
+        path: Some(uri.path()),
     };
     let verdict = h.core.inspect(ctx);
     let sid = verdict.session_id.clone();
@@ -502,6 +503,7 @@ async fn try_guard_route(
         session: None,
         ja3_browser: tls_meta.map(|m| m.is_browser),
         ja4: tls_meta.map(|m| m.ja4.as_str()),
+        path: Some(full_path),
     };
     let sid = core.resolve_sid(&ctx);
 
@@ -639,4 +641,93 @@ fn challenge_response(
         b = b.header(header::SET_COOKIE, ck);
     }
     b.body(full_body(html)).unwrap()
+}
+
+/// Bind and serve the internal observability/admin HTTP server:
+/// - `GET /healthz` -> `{"status":"ok"}`
+/// - `GET /stats`   -> JSON `StatsSnapshot`
+/// - `GET /metrics` -> Prometheus exposition format
+/// - `POST /decode` -> decode watermarks & lookup server-side canaries from raw body
+pub async fn serve_admin(addr: SocketAddr, core: GuardCore) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    serve_admin_listener(listener, core).await;
+    Ok(())
+}
+
+pub async fn serve_admin_listener(listener: TcpListener, core: GuardCore) {
+    loop {
+        let (sock, peer) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("admin accept error: {e}");
+                continue;
+            }
+        };
+        let c = core.clone();
+        tokio::spawn(async move {
+            let conn = Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(sock),
+                    service_fn(move |req: Request<Incoming>| {
+                        let cc = c.clone();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(handle_admin(req, &cc).await)
+                        }
+                    }),
+                )
+                .await;
+            if let Err(e) = conn {
+                eprintln!("admin connection error ({peer}): {e}");
+            }
+        });
+    }
+}
+
+async fn handle_admin(req: Request<Incoming>, core: &GuardCore) -> Response<ProxyBody> {
+    match (req.method().as_str(), req.uri().path()) {
+        ("GET", "/healthz") => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(full_body(r#"{"status":"ok"}"#))
+            .unwrap(),
+        ("GET", "/stats") => {
+            let snap = core.stats_snapshot();
+            let json = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
+        }
+        ("GET", "/metrics") => {
+            let prom = core.stats_snapshot().to_prometheus();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(prom))
+                .unwrap()
+        }
+        ("POST", "/decode") => {
+            let text = match req.into_body().collect().await {
+                Ok(col) => String::from_utf8_lossy(&col.to_bytes()).into_owned(),
+                Err(_) => String::new(),
+            };
+            let (watermarks, attributions) = core.decode_leaked_text(&text);
+            let canaries = guardkit_core::watermark::extract_canary_ids(&text);
+            let payload = serde_json::json!({
+                "watermarks": watermarks,
+                "canaries": canaries,
+                "attributions": attributions,
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(payload.to_string()))
+                .unwrap()
+        }
+        _ => plain_response(StatusCode::NOT_FOUND, "Not Found"),
+    }
 }

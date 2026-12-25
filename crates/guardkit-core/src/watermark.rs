@@ -4,13 +4,15 @@
 //! Unicode alphabet framed by `\u{FEFF}` sentinels so it survives naive HTML-to-text
 //! extraction and can later be decoded from leaked LLM outputs or scraped corpora.
 
+use serde::Serialize;
+
 use crate::sha256hex;
 
 const SENTINEL: char = '\u{FEFF}';
 const ZW_ALPHABET: [char; 4] = ['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}'];
 
 /// Attribution record stored server-side for canary IDs (fallback when zero-width chars are stripped).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AttributionRecord {
     pub canary_id: String,
     pub sid: String,
@@ -20,7 +22,7 @@ pub struct AttributionRecord {
 }
 
 /// Decoded zero-width watermark recovered from a leaked text snippet.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DecodedWatermark {
     pub sid_tag: String,
     pub ts_s: u64,

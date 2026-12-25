@@ -5,7 +5,7 @@ use guardkit_proxy::proxy;
 
 fn print_usage() {
     eprintln!(
-        "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH] [--tls-cert PEM --tls-key PEM] [--trust-proxy]\n\
+        "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH] [--tls-cert PEM --tls-key PEM] [--admin-listen ADDR] [--trust-proxy]\n\
          \x20      guardkit --decode-watermark TEXT [--config PATH]\n\
          \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
          \n\
@@ -15,6 +15,7 @@ fn print_usage() {
          \x20 --config PATH               Optional JSON config file for guardkit-core\n\
          \x20 --tls-cert PATH             TLS certificate chain PEM (enables TLS termination + JA4)\n\
          \x20 --tls-key PATH              TLS private key PEM (requires --tls-cert)\n\
+         \x20 --admin-listen ADDR         Optional internal admin/metrics address (/healthz, /stats, /metrics, /decode)\n\
          \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
          \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
          \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries"
@@ -28,6 +29,7 @@ fn main() {
     let mut config: Option<String> = None;
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
+    let mut admin_listen: Option<String> = None;
     let mut trust_proxy = false;
     let mut decode_text: Option<String> = None;
     let mut decode_file: Option<String> = None;
@@ -62,6 +64,12 @@ fn main() {
             "--tls-key" => {
                 tls_key = Some(it.next().unwrap_or_else(|| {
                     eprintln!("error: --tls-key requires a value");
+                    std::process::exit(2);
+                }));
+            }
+            "--admin-listen" => {
+                admin_listen = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --admin-listen requires a value");
                     std::process::exit(2);
                 }));
             }
@@ -144,6 +152,20 @@ fn main() {
     });
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+
+    if let Some(admin_str) = admin_listen {
+        let admin_addr: std::net::SocketAddr = admin_str.parse().unwrap_or_else(|e| {
+            eprintln!("error: invalid --admin-listen address '{admin_str}': {e}");
+            std::process::exit(2);
+        });
+        let admin_core = core.clone();
+        println!("guardkit admin listening on http://{admin_addr} (/healthz, /stats, /metrics, /decode)");
+        rt.spawn(async move {
+            if let Err(e) = proxy::serve_admin(admin_addr, admin_core).await {
+                eprintln!("admin server error: {e}");
+            }
+        });
+    }
 
     match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {

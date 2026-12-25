@@ -1,0 +1,43 @@
+services:
+  target-app:
+    image: python:3.12-slim
+    working_dir: /lab
+    volumes:
+      - ./target_app.py:/lab/target_app.py:ro
+    command: ["python3", "/lab/target_app.py", "--host", "0.0.0.0", "--port", "3000"]
+
+  guardkit:
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+    depends_on:
+      - target-app
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+    command:
+      - "--listen"
+      - "0.0.0.0:8080"
+      - "--upstream"
+      - "http://target-app:3000"
+      - "--admin-listen"
+      - "0.0.0.0:9090"
+      - "--config"
+      - "/etc/guardkit/guard.json"
+
+  bench:
+    image: python:3.12-slim
+    profiles: ["bench"]
+    depends_on:
+      - guardkit
+    volumes:
+      - ./bench.py:/lab/bench.py:ro
+    command:
+      - "python3"
+      - "/lab/bench.py"
+      - "--target"
+      - "http://guardkit:8080"
+      - "--admin"
+      - "http://guardkit:9090"
+      - "--rounds"
+      - "5"

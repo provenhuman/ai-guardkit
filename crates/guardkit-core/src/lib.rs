@@ -2,19 +2,21 @@
 //! Contract shared with python/node ports: inspect(ctx) -> Verdict; action matrix
 //! allow|warn|tarpit|challenge|trap|block. Traps injected by adapters.
 
+pub mod allowlist;
 pub mod ja4;
 pub mod labyrinth;
 pub mod traplib;
 pub mod watermark;
 
 use rand::Rng;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TS_PER_SESSION: usize = 32;
 const MAX_TOKENS_PER_SESSION: usize = 64;
+const MAX_TRACKED_JA4: usize = 256;
 const POW_GRACE_SECONDS: u64 = 30 * 86400;
 
 // ---- helpers (exported for adapters: canary/probe/pow use them) ----
@@ -75,6 +77,7 @@ pub struct Config {
     pub store: StoreCfg,
     pub tls: ja4::TlsCfg,
     pub labyrinth: labyrinth::LabyrinthCfg,
+    pub allowlist: allowlist::AllowlistCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -252,6 +255,7 @@ impl Default for Config {
             store: StoreCfg::default(),
             tls: ja4::TlsCfg::default(),
             labyrinth: labyrinth::LabyrinthCfg::default(),
+            allowlist: allowlist::AllowlistCfg::default(),
         }
     }
 }
@@ -337,6 +341,93 @@ pub struct Ctx<'a> {
     pub session: Option<&'a str>,
     pub ja3_browser: Option<bool>, // set by TLS-terminating front (JA4/TLS check)
     pub ja4: Option<&'a str>,      // computed FoxIO JA4 fingerprint, when TLS-terminated
+    pub path: Option<&'a str>,     // request path (used for allowlist path rules)
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Stats {
+    pub requests_total: u64,
+    pub allowlisted_total: u64,
+    pub actions: HashMap<String, u64>,
+    pub signals: HashMap<String, u64>,
+    pub pow_issued: u64,
+    pub pow_passed: u64,
+    pub pow_failed: u64,
+    pub labyrinth_pages_served: u64,
+    pub watermarks_issued: u64,
+    pub ja4_counts: HashMap<String, u64>,
+}
+
+/// Serializable point-in-time snapshot of GuardCore observability metrics.
+#[derive(Clone, Debug, Serialize)]
+pub struct StatsSnapshot {
+    pub requests_total: u64,
+    pub allowlisted_total: u64,
+    pub actions: HashMap<String, u64>,
+    pub signals: HashMap<String, u64>,
+    pub pow_issued: u64,
+    pub pow_passed: u64,
+    pub pow_failed: u64,
+    pub labyrinth_pages_served: u64,
+    pub watermarks_issued: u64,
+    pub active_sessions: usize,
+    pub active_challenges: usize,
+    pub stored_attributions: usize,
+    pub top_ja4: Vec<(String, u64)>,
+}
+
+impl StatsSnapshot {
+    /// Render metrics in Prometheus text exposition format (0.0.4).
+    pub fn to_prometheus(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = writeln!(out, "# HELP guardkit_requests_total Total inspected HTTP requests.");
+        let _ = writeln!(out, "# TYPE guardkit_requests_total counter");
+        let _ = writeln!(out, "guardkit_requests_total {}", self.requests_total);
+
+        let _ = writeln!(out, "# HELP guardkit_allowlisted_total Requests bypassed via allowlist.");
+        let _ = writeln!(out, "# TYPE guardkit_allowlisted_total counter");
+        let _ = writeln!(out, "guardkit_allowlisted_total {}", self.allowlisted_total);
+
+        let _ = writeln!(out, "# HELP guardkit_actions_total Verdicts by action.");
+        let _ = writeln!(out, "# TYPE guardkit_actions_total counter");
+        for action in ["allow", "warn", "tarpit", "challenge", "trap", "block"] {
+            let v = self.actions.get(action).copied().unwrap_or(0);
+            let _ = writeln!(out, "guardkit_actions_total{{action=\"{action}\"}} {v}");
+        }
+
+        let _ = writeln!(out, "# HELP guardkit_signals_total Triggered detection signals.");
+        let _ = writeln!(out, "# TYPE guardkit_signals_total counter");
+        let mut sigs: Vec<(&String, &u64)> = self.signals.iter().collect();
+        sigs.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, v) in sigs {
+            let _ = writeln!(out, "guardkit_signals_total{{signal=\"{name}\"}} {v}");
+        }
+
+        let _ = writeln!(out, "# HELP guardkit_pow_total Proof-of-Work challenge counters.");
+        let _ = writeln!(out, "# TYPE guardkit_pow_total counter");
+        let _ = writeln!(out, "guardkit_pow_total{{result=\"issued\"}} {}", self.pow_issued);
+        let _ = writeln!(out, "guardkit_pow_total{{result=\"passed\"}} {}", self.pow_passed);
+        let _ = writeln!(out, "guardkit_pow_total{{result=\"failed\"}} {}", self.pow_failed);
+
+        let _ = writeln!(out, "# HELP guardkit_labyrinth_pages_total Synthetic labyrinth pages served.");
+        let _ = writeln!(out, "# TYPE guardkit_labyrinth_pages_total counter");
+        let _ = writeln!(out, "guardkit_labyrinth_pages_total {}", self.labyrinth_pages_served);
+
+        let _ = writeln!(out, "# HELP guardkit_watermarks_issued_total Per-session watermarks embedded.");
+        let _ = writeln!(out, "# TYPE guardkit_watermarks_issued_total counter");
+        let _ = writeln!(out, "guardkit_watermarks_issued_total {}", self.watermarks_issued);
+
+        let _ = writeln!(out, "# HELP guardkit_active_sessions Active tracked sessions in memory.");
+        let _ = writeln!(out, "# TYPE guardkit_active_sessions gauge");
+        let _ = writeln!(out, "guardkit_active_sessions {}", self.active_sessions);
+
+        let _ = writeln!(out, "# HELP guardkit_active_challenges Active pending PoW challenges.");
+        let _ = writeln!(out, "# TYPE guardkit_active_challenges gauge");
+        let _ = writeln!(out, "guardkit_active_challenges {}", self.active_challenges);
+
+        out
+    }
 }
 
 #[derive(Default)]
@@ -344,6 +435,7 @@ pub struct Store {
     pub sessions: HashMap<String, Session>,
     pub challenges: HashMap<String, Challenge>,
     pub attributions: HashMap<String, watermark::AttributionRecord>,
+    pub stats: Stats,
     ops: u64,
 }
 
@@ -366,6 +458,35 @@ impl GuardCore {
     /// Lock the inner store for mutation. `&self` methods keep this Send/Sync-friendly.
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Snapshot current counters, active store sizes, and top JA4 fingerprints.
+    pub fn stats_snapshot(&self) -> StatsSnapshot {
+        let g = self.lock();
+        let mut top_ja4: Vec<(String, u64)> = g
+            .stats
+            .ja4_counts
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        top_ja4.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_ja4.truncate(20);
+
+        StatsSnapshot {
+            requests_total: g.stats.requests_total,
+            allowlisted_total: g.stats.allowlisted_total,
+            actions: g.stats.actions.clone(),
+            signals: g.stats.signals.clone(),
+            pow_issued: g.stats.pow_issued,
+            pow_passed: g.stats.pow_passed,
+            pow_failed: g.stats.pow_failed,
+            labyrinth_pages_served: g.stats.labyrinth_pages_served,
+            watermarks_issued: g.stats.watermarks_issued,
+            active_sessions: g.sessions.len(),
+            active_challenges: g.challenges.len(),
+            stored_attributions: g.attributions.len(),
+            top_ja4,
+        }
     }
 
     /// Parse a raw TLS `ClientHello` record and classify it against `cfg.tls`.
@@ -589,6 +710,7 @@ impl GuardCore {
     pub fn note_labyrinth_hit(&self, sid: &str, _seed: &str) -> u32 {
         let mut g = self.lock();
         let now = now_s();
+        g.stats.labyrinth_pages_served += 1;
         let hits = {
             let st = Self::touch3(&mut g, sid);
             st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
@@ -612,6 +734,7 @@ impl GuardCore {
         let zw = watermark::make_session_watermark(sid, ts, effective_ja4.as_deref(), secret);
 
         let mut g = self.lock();
+        g.stats.watermarks_issued += 1;
         g.attributions.insert(
             canary_id.clone(),
             watermark::AttributionRecord {
@@ -667,6 +790,7 @@ impl GuardCore {
         let tok = sha256hex(&format!("{sid}|{salt}"))[..16].to_string();
         let now = now_s();
         let mut g = self.lock();
+        g.stats.pow_issued += 1;
         g.challenges.insert(
             tok.clone(),
             Challenge {
@@ -699,9 +823,13 @@ impl GuardCore {
                 }
                 Some(_) => {
                     g.challenges.remove(tok);
+                    g.stats.pow_failed += 1;
                     return false;
                 }
-                None => return false,
+                None => {
+                    g.stats.pow_failed += 1;
+                    return false;
+                }
             }
         };
 
@@ -711,18 +839,43 @@ impl GuardCore {
             let until = now + POW_GRACE_SECONDS;
             let mut g = self.lock();
             g.challenges.remove(tok);
+            g.stats.pow_passed += 1;
             Self::touch3(&mut g, &ch.sid).passed_until = until;
             if let Some(extra) = caller_sid {
                 if extra != ch.sid {
                     Self::touch3(&mut g, extra).passed_until = until;
                 }
             }
+        } else {
+            self.lock().stats.pow_failed += 1;
         }
         ok
     }
 
     /// Main entry: score the request and pick an action. Stamps the session ts.
     pub fn inspect(&self, ctx: Ctx<'_>) -> Verdict {
+        let sid = self.resolve_sid(&ctx);
+
+        // Allowlist short-circuit (IP/CIDR, path, or trusted UA) to avoid false positives (G3)
+        if self.cfg.allowlist.is_allowed(ctx.ip, ctx.path, ctx.ua) {
+            let mut g = self.lock();
+            g.stats.requests_total += 1;
+            g.stats.allowlisted_total += 1;
+            *g.stats.actions.entry("allow".to_string()).or_insert(0) += 1;
+            if let Some(j) = ctx.ja4 {
+                if g.stats.ja4_counts.len() < MAX_TRACKED_JA4 || g.stats.ja4_counts.contains_key(j) {
+                    *g.stats.ja4_counts.entry(j.to_string()).or_insert(0) += 1;
+                }
+            }
+            return Verdict {
+                score: 0,
+                action: "allow",
+                signals: Vec::new(),
+                session_id: sid,
+                ja4: ctx.ja4.map(str::to_string),
+            };
+        }
+
         let mut sig = Vec::new();
         let w = &self.cfg.signals;
         let ua = ctx.ua.to_lowercase();
@@ -765,7 +918,6 @@ impl GuardCore {
         }
 
         // uniform jitter over last 10 deltas (CV) - computed BEFORE pushing current ts
-        let sid = self.resolve_sid(&ctx);
         let now_millis = now_ms();
         let now_secs = now_s();
         let (labyrinth_tripped, automated_js) = {
@@ -824,6 +976,22 @@ impl GuardCore {
 
         let score = sig.iter().map(|s| s.weight).sum::<u32>().min(100);
         let action = self.action_for(score, &sid);
+
+        // Update observability counters
+        {
+            let mut g = self.lock();
+            g.stats.requests_total += 1;
+            *g.stats.actions.entry(action.to_string()).or_insert(0) += 1;
+            for s in &sig {
+                *g.stats.signals.entry(s.name.to_string()).or_insert(0) += 1;
+            }
+            if let Some(j) = ctx.ja4 {
+                if g.stats.ja4_counts.len() < MAX_TRACKED_JA4 || g.stats.ja4_counts.contains_key(j) {
+                    *g.stats.ja4_counts.entry(j.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+
         Verdict {
             score,
             action,
@@ -921,6 +1089,7 @@ mod tests {
             session: Some("explicit"),
             ja3_browser: None,
             ja4: None,
+            path: None,
         };
         assert_eq!(core.resolve_sid(&ctx), "explicit");
         let ctx2 = Ctx {
@@ -931,6 +1100,7 @@ mod tests {
             session: None,
             ja3_browser: None,
             ja4: None,
+            path: None,
         };
         assert_eq!(core.resolve_sid(&ctx2), "ck:abc123");
     }
@@ -1005,6 +1175,7 @@ mod tests {
             session: Some("sid-hl"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_000000000000_000000000000"),
+            path: Some("/"),
         });
         assert_eq!(v1.score, 45);
         assert_eq!(v1.action, "tarpit");
@@ -1020,6 +1191,7 @@ mod tests {
             session: Some("sid-hl"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_000000000000_000000000000"),
+            path: Some("/"),
         });
         assert_eq!(v2.score, 100);
         assert_eq!(v2.action, "block");
@@ -1039,5 +1211,64 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].sid, "ck:agent42");
         assert_eq!(recs[0].path, "/secret");
+    }
+
+    #[test]
+    fn allowlist_and_metrics_snapshot_work() {
+        let mut cfg = Config::default();
+        cfg.allowlist.paths.push("/healthz".into());
+        cfg.allowlist.ips.push("10.0.0.0/8".into());
+        let core = GuardCore::new(Some(cfg));
+        let h = HashMap::new();
+
+        // Allowlisted path bypasses curl detection
+        let v1 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "curl/8.4.0",
+            ip: "203.0.113.5",
+            session: None,
+            ja3_browser: None,
+            ja4: None,
+            path: Some("/healthz"),
+        });
+        assert_eq!(v1.action, "allow");
+        assert_eq!(v1.score, 0);
+
+        // Allowlisted CIDR bypasses curl detection
+        let v2 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "curl/8.4.0",
+            ip: "10.1.2.3",
+            session: None,
+            ja3_browser: None,
+            ja4: None,
+            path: Some("/docs"),
+        });
+        assert_eq!(v2.action, "allow");
+
+        // Regular curl gets challenged
+        let v3 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "curl/8.4.0",
+            ip: "203.0.113.5",
+            session: None,
+            ja3_browser: None,
+            ja4: None,
+            path: Some("/docs"),
+        });
+        assert_eq!(v3.action, "challenge");
+
+        let snap = core.stats_snapshot();
+        assert_eq!(snap.requests_total, 3);
+        assert_eq!(snap.allowlisted_total, 2);
+        assert_eq!(snap.actions.get("allow").copied(), Some(2));
+        assert_eq!(snap.actions.get("challenge").copied(), Some(1));
+        let prom = snap.to_prometheus();
+        assert!(prom.contains("guardkit_requests_total 3"));
+        assert!(prom.contains("guardkit_allowlisted_total 2"));
+        assert!(prom.contains("guardkit_actions_total{action=\"challenge\"} 1"));
     }
 }
