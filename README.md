@@ -1,6 +1,6 @@
 # ai-guardkit
 
-[![CI](https://github.com/ProvedHuman-lab/ai-guardkit/actions/workflows/ci.yml/badge.svg)](https://github.com/ProvedHuman-lab/ai-guardkit/actions/workflows/ci.yml)
+[![CI](https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml/badge.svg)](https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 
@@ -74,7 +74,7 @@ Most anti-scraper tools cover only a single layer:
 Requires Rust `1.88+`.
 
 ```bash
-git clone https://github.com/ProvedHuman-lab/ai-guardkit.git
+git clone https://github.com/provenhuman/ai-guardkit.git
 cd ai-guardkit
 cargo test --workspace
 cargo build -p guardkit-proxy --release
