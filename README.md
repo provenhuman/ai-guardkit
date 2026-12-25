@@ -1,8 +1,17 @@
-# ai-guardkit
+<p align="center">
+  <a href="https://provenhuman.fyi">
+    <img src="assets/ai-guardkit-banner.jpg" alt="AI GuardKit by ProvenHuman" width="760">
+  </a>
+</p>
 
-[![CI](https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml/badge.svg)](https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
+<h1 align="center">ai-guardkit</h1>
+
+<p align="center">
+  <a href="https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml"><img src="https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.88%2B-orange.svg" alt="Rust"></a>
+  <a href="https://provenhuman.fyi"><img src="https://img.shields.io/badge/live%20demo-provenhuman.fyi-22c55e.svg" alt="Live Demo"></a>
+</p>
 
 **Self-hosted Rust AI & MCP Security Gateway, reverse proxy, and middleware for verified agent delegation, x402 monetization, and active defense against AI scrapers, headless crawlers, and autonomous browser agents.**
 
