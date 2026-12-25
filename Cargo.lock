@@ -274,7 +274,6 @@ name = "guardkit-proxy"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "futures",
  "guardkit-core",
  "http-body-util",
  "hyper",

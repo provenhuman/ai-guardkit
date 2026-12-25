@@ -2,20 +2,19 @@
 name = "guardkit-proxy"
 version = "0.1.0"
 edition = "2021"
-description = "Standalone guard front: TLS/JA3 layer 0 + scoring middleware + traplib injection"
+description = "Standalone guard front: TLS/JA4 layer 0 + scoring middleware + traplib injection"
 
 [[bin]]
 name = "guardkit"
 path = "src/main.rs"
 
 [dependencies]
-guardkit-core = { path = "../guardkit-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util"] }
-hyper = { version = "1", features = ["server", "http1"] }
+guardkit-core = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "client-legacy"] }
 http-body-util = "0.1"
 bytes = "1"
-futures = "0.3"
 
 [features]
 tls = ["dep:rustls", "dep:rustls-pemfile"]

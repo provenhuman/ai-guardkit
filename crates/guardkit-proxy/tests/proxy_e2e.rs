@@ -1,0 +1,270 @@
+//! End-to-end TCP tests for guardkit-proxy against a real local mock upstream server.
+
+use std::net::SocketAddr;
+
+use bytes::Bytes;
+use guardkit_core::{sha256hex, Config, GuardCore};
+use guardkit_proxy::proxy;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper::{header, Request, Response, StatusCode};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder;
+use tokio::net::TcpListener;
+
+async fn spawn_mock_upstream() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = match listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let path = req.uri().path().to_string();
+                            let query = req.uri().query().unwrap_or("").to_string();
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+
+                            let resp = match path.as_str() {
+                                "/html" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                                    .header("x-upstream-tag", "ok")
+                                    .body(Full::new(Bytes::from(
+                                        "<html><body><main>Hello GuardKit</main></body></html>",
+                                    )))
+                                    .unwrap(),
+                                "/large" => {
+                                    // > 128 KiB to ensure streaming works beyond old 64 KiB cap
+                                    let payload = vec![b'A'; 150 * 1024];
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                                        .body(Full::new(Bytes::from(payload)))
+                                        .unwrap()
+                                }
+                                "/echo" => {
+                                    let out = format!(
+                                        "query={query}|body={}",
+                                        String::from_utf8_lossy(&body_bytes)
+                                    );
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/plain")
+                                        .body(Full::new(Bytes::from(out)))
+                                        .unwrap()
+                                }
+                                _ => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "text/plain")
+                                    .body(Full::new(Bytes::from("upstream-home")))
+                                    .unwrap(),
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    addr
+}
+
+async fn spawn_proxy(upstream: SocketAddr, cfg: Option<Config>) -> (SocketAddr, GuardCore) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let core = GuardCore::new(cfg);
+    let core_clone = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_listener(listener, format!("http://{upstream}"), core_clone, false).await;
+    });
+    (addr, core)
+}
+
+fn http_client() -> Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>> {
+    Client::builder(TokioExecutor::new()).build_http()
+}
+
+#[tokio::test]
+async fn proxy_forwards_browser_post_query_and_large_body() {
+    let upstream = spawn_mock_upstream().await;
+    let (proxy_addr, _core) = spawn_proxy(upstream, None).await;
+    let client = http_client();
+
+    // 1) Normal browser GET
+    let req = Request::builder()
+        .uri(format!("http://{proxy_addr}/"))
+        .header(
+            header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0",
+        )
+        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header("sec-fetch-mode", "navigate")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let res = client.request(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"upstream-home");
+
+    // 2) POST with query string and body
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{proxy_addr}/echo?foo=bar&n=42"))
+        .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+        .header(header::ACCEPT_LANGUAGE, "en-US")
+        .body(Full::new(Bytes::from("hello-payload")))
+        .unwrap();
+    let res = client.request(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"query=foo=bar&n=42|body=hello-payload");
+
+    // 3) Large >128KB streamed response
+    let req = Request::builder()
+        .uri(format!("http://{proxy_addr}/large"))
+        .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+        .header(header::ACCEPT_LANGUAGE, "en-US")
+        .header("sec-fetch-mode", "navigate")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let res = client.request(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.len(), 150 * 1024);
+}
+
+#[tokio::test]
+async fn proxy_pow_challenge_solve_and_pass_flow() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.pow_difficulty = 2; // fast solve in test
+    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    // Curl GET gets PoW challenge HTML + guard_sid cookie
+    let req = Request::builder()
+        .uri(format!("http://{proxy_addr}/"))
+        .header(header::USER_AGENT, "curl/8.4.0")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let res = client.request(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let set_cookie = res
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("challenge must issue guard_sid cookie")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+    let html = String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(html.contains("data-gk-challenge"));
+
+    // Extract token from `const token = "...";`
+    let marker = "const token = \"";
+    let start = html.find(marker).expect("token in challenge page") + marker.len();
+    let end = html[start..].find('"').unwrap() + start;
+    let token = &html[start..end];
+
+    // Solve PoW (difficulty 2 => "00")
+    let mut nonce = None;
+    for i in 0..=100_000u32 {
+        let n = format!("{i:x}");
+        if sha256hex(&format!("{token}{n}")).starts_with("00") {
+            nonce = Some(n);
+            break;
+        }
+    }
+    let nonce = nonce.expect("found nonce");
+
+    // Redeem at /__ghp/solve with cookie
+    let solve_req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{proxy_addr}/__ghp/solve"))
+        .header(header::COOKIE, &cookie_pair)
+        .header("x-guard-challenge", token)
+        .header("x-guard-nonce", &nonce)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let solve_res = client.request(solve_req).await.unwrap();
+    assert_eq!(solve_res.status(), StatusCode::OK);
+    let solve_body = solve_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&solve_body[..], b"ok");
+
+    // Retry curl GET with cookie -> downgraded to warn -> upstream reached!
+    let retry_req = Request::builder()
+        .uri(format!("http://{proxy_addr}/"))
+        .header(header::USER_AGENT, "curl/8.4.0")
+        .header(header::COOKIE, &cookie_pair)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let retry_res = client.request(retry_req).await.unwrap();
+    assert_eq!(retry_res.status(), StatusCode::OK);
+    let retry_body = retry_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&retry_body[..], b"upstream-home");
+}
+
+#[tokio::test]
+async fn proxy_trap_injects_html_and_preserves_headers() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.thresholds.trap = 60;
+    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    let req = Request::builder()
+        .uri(format!("http://{proxy_addr}/html"))
+        .header(header::USER_AGENT, "curl/8.4.0")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let res = client.request(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get("x-upstream-tag").unwrap().to_str().unwrap(),
+        "ok"
+    );
+    assert!(res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/html"));
+    let html = String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(html.contains("/__ghp/probe/"));
+    assert!(html.contains("/__ghp/beacon/"));
+    assert!(html.contains("data-gk-trap"));
+    assert!(html.contains("Hello GuardKit"));
+}
+
+#[tokio::test]
+async fn proxy_block_returns_403() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.thresholds.block = 60;
+    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    let req = Request::builder()
+        .uri(format!("http://{proxy_addr}/"))
+        .header(header::USER_AGENT, "curl/8.4.0")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let res = client.request(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}

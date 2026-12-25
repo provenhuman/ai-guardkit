@@ -21,18 +21,16 @@ guardkit-rs/
 - Actions: warn=forward; tarpit=sleep 0.4–2.5s + forward; challenge=PoW page; trap=forward+inject traps into html; block=403.
 - Traplib: `make_trap`(unicode/PI chars), `canary`(sha256 prefix), `probe_tokens`, `inject_html`.
 
-## Build & run (no cargo here yet)
+## Build & run
 ```bash
-# on your machine (rustup/cargo installed):
-cd guardkit-rs && cargo test --workspace           # core unit+integration tests
-cargo build -p guardkit-proxy --release            # static binary 'guardkit'
+cargo test --workspace                                # unit + integration + proxy e2e tests
+cargo build -p guardkit-proxy --release               # static binary 'guardkit'
 ./target/release/guardkit --listen 0.0.0.0:8080 \
      --upstream http://127.0.0.1:3000 \
-     --config ../guard.json                         # guard config (optional)
+     --config ../guard.json                           # guard config (optional)
 # axum adapter example in an existing app:
-use guardkit_axum::{GuardSvc, guard_middleware};
-let svc = GuardSvc::new(guard_middleware(Arc::new(Mutex::new(GuardCore::new(None))), inner_router));
-svc.serve(app);
+use guardkit_axum::{guard_middleware, GuardCore};
+let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
 ```
 
 ## Gap roadmap (from RESEARCH.md §3)
@@ -61,6 +59,6 @@ svc.serve(app);
 **Phases:** baseline → known attacks (direct fetch/headless/residential) → red-team LLM agents ("сломать/обойти guard") → score detection vs FP.
 
 ## Build notes
-- Rust toolchain **не установлен в bash на этой машине** (`cargo` not found) — проверяй `cargo test --workspace` у себя.
-- Proxy использует `hyper 1.x + hyper-util + http-body-util`; axum adapter concrete (not generic tower layer) для простоты generics.
-- TLS/JA3 пока sketch (`--tls-cert/--tls-key` + feature `"tls"` в proxy): rustls listener marks `ja3_browser=Some(false)` per connection; gap G1 первый к закрытию.
+- Workspace compiles and passes all tests (`cargo test --workspace`) with zero warnings.
+- Proxy uses `hyper 1.x + hyper-util + http-body-util` with streaming HTTP/1.1 forwarding; HTML responses are buffered only on `trap` action (capped at 2 MiB, uncompressed `text/html`).
+- TLS/JA4 (G1) is next: `tls` feature (`rustls`) is declared in `guardkit-proxy`, ready for `ClientHello` JA4 fingerprinting before TLS termination.

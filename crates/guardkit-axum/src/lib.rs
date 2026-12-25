@@ -1,183 +1,355 @@
 //! guardkit-axum: Tower middleware for axum apps. Scores each request via guardkit-core,
 //! injects traps into html responses, handles guard routes/beacons/probes/PoW-solve.
-//! Works over any inner service producing an http::Response with a Body (no axum Server needed).
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+//! Works over any inner service producing an http::Response with a BoxBody.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::http::{
+    header, HeaderMap, Request as HRequest, Response as HResponse, StatusCode,
+};
 use futures::future::BoxFuture;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
+use tokio::sync::Semaphore;
 use tower_service::Service;
-use axum::http::{HeaderMap, Request as HRequest, Response as HResponse};
 
-// NOTE: the guard layer always works with *buffered* bodies (we read whole html), so both the
-// incoming and outgoing body types are Full<Bytes> behind a BoxBody alias.
+pub use guardkit_core::GuardCore;
 
-pub type GuardCore = guardkit_core::GuardCore;
+/// Maximum uncompressed HTML size buffered for trap injection (2 MiB).
+const MAX_TRAP_HTML_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Clone)]
-pub struct GuardMiddleware { core: Arc<Mutex<GuardCore>> }
-
-/// Build middleware from a shared core (same core may be handed to the proxy).
-pub fn guard_middleware(core: Arc<Mutex<GuardCore>>) -> GuardMiddleware { GuardMiddleware { core } }
-
-/// Body type used by the guard layer (full buffered bodies only).
+/// Body type used by the guard layer (full buffered bodies).
 pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>;
 
-fn bok(b: Vec<u8>) -> BoxBody { Full::new(Bytes::from(b)).boxed() }
-fn full(b: Vec<u8>) -> HResponse<BoxBody> { HResponse::new(bok(b)) }
-
-pub(crate) fn headers_map(hm: &HeaderMap) -> HashMap<String, String> {
-    hm.iter().filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_lowercase(), s.to_string()))).collect()
+fn bok(b: impl Into<Bytes>) -> BoxBody {
+    Full::new(b.into()).boxed()
 }
 
-/// Tower middleware over any inner service with `Response = axum::response::Response`.
-/// Guard routes (`/__ghp/beacon`, `/probe/*`, `/__ghp/solve`) are handled before the inner call;
-/// non-guard requests get inspect -> action matrix -> optional trap injection.
-pub struct GuardSvc<S> { core: Arc<Mutex<GuardCore>>, inner: S }
+fn plain_response(status: StatusCode, body: impl Into<Bytes>) -> HResponse<BoxBody> {
+    HResponse::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(bok(body))
+        .unwrap()
+}
+
+fn empty_response(status: StatusCode) -> HResponse<BoxBody> {
+    HResponse::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(bok(Bytes::new()))
+        .unwrap()
+}
+
+pub(crate) fn headers_map(hm: &HeaderMap) -> HashMap<String, String> {
+    hm.iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
+        })
+        .collect()
+}
+
+fn extract_ip(headers: &HashMap<String, String>) -> String {
+    if let Some(v) = headers.get("x-real-ip") {
+        let s = v.trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    if let Some(v) = headers.get("x-forwarded-for") {
+        if let Some(first) = v.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
+    "-".into()
+}
+
+#[derive(Clone)]
+pub struct GuardMiddleware {
+    core: GuardCore,
+    tarpit_sem: Arc<Semaphore>,
+}
+
+impl GuardMiddleware {
+    pub fn new(core: GuardCore) -> Self {
+        let max_conc = core.cfg.tarpit.max_concurrent.max(1);
+        Self {
+            core,
+            tarpit_sem: Arc::new(Semaphore::new(max_conc)),
+        }
+    }
+
+    pub fn core(&self) -> &GuardCore {
+        &self.core
+    }
+
+    /// Wrap an inner Tower service with GuardKit protection.
+    pub fn wrap<S>(&self, inner: S) -> GuardSvc<S> {
+        GuardSvc {
+            core: self.core.clone(),
+            tarpit_sem: self.tarpit_sem.clone(),
+            inner,
+        }
+    }
+}
+
+/// Build middleware factory from a shared `GuardCore`.
+pub fn guard_middleware(core: GuardCore) -> GuardMiddleware {
+    GuardMiddleware::new(core)
+}
+
+/// Tower middleware over any inner service producing `http::Response<BoxBody>`.
+/// Guard routes (`{prefix}/beacon*`, `{prefix}/probe/*`, `{prefix}/solve`) are handled before
+/// calling the inner service; normal requests run `inspect -> action matrix -> optional trap`.
+#[derive(Clone)]
+pub struct GuardSvc<S> {
+    core: GuardCore,
+    tarpit_sem: Arc<Semaphore>,
+    inner: S,
+}
+
+impl<S> GuardSvc<S> {
+    pub fn new(core: GuardCore, inner: S) -> Self {
+        let max_conc = core.cfg.tarpit.max_concurrent.max(1);
+        Self {
+            core,
+            tarpit_sem: Arc::new(Semaphore::new(max_conc)),
+            inner,
+        }
+    }
+
+    pub fn core(&self) -> &GuardCore {
+        &self.core
+    }
+}
 
 impl<S, B> Service<HRequest<B>> for GuardSvc<S>
 where
     S: Service<HRequest<B>, Response = HResponse<BoxBody>> + Clone + Send + 'static,
     S::Error: Send + 'static,
-    S::Future: Send + 'static, // guard futures must cross threads
-    B: std::marker::Send + 'static, // request body must be Send (tower hyper contracts)
+    S::Future: Send + 'static,
+    B: Send + 'static,
 {
     type Response = HResponse<BoxBody>;
     type Error = S::Error;
     type Future = BoxFuture<'static, Result<HResponse<BoxBody>, S::Error>>;
 
-    fn poll_ready(&mut self, _cx: &mut futures::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
-        // GuardSvc keeps no shared capacity state (inner is cloned per call), so it is always ready.
+    fn poll_ready(
+        &mut self,
+        _cx: &mut futures::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
         std::task::Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, req: HRequest<B>) -> Self::Future {
         let mut inner = self.inner.clone();
         let core = self.core.clone();
+        let tarpit_sem = self.tarpit_sem.clone();
         let method = req.method().clone();
         let uri = req.uri().clone();
         let headers = headers_map(req.headers());
         let ua = headers.get("user-agent").cloned().unwrap_or_default();
-        let ip = headers.get("x-real-ip").map(String::from)
-            .or_else(|| headers.get("x-forwarded-for").map(String::from))
-            .unwrap_or_else(|| "-".into());
+        let ip = extract_ip(&headers);
+        let prefix = core.cfg.honeypot_prefix();
 
         Box::pin(async move {
             // --- 1) guard routes (handled before inner call) ---
-            if let Some(path) = uri.path().strip_prefix("/__ghp") {
-                if path == "/beacon" || path.starts_with("/probe/") || path == "/solve" {
-                    return Ok(guard_route(&core, &headers, path));
+            if let Some(subpath) = uri.path().strip_prefix(&prefix) {
+                if let Some(resp) = try_guard_route(&core, &headers, subpath) {
+                    return Ok(resp);
                 }
-                // unknown guard subpath: fall through to inner (404 etc.)
             }
 
-            // --- 2) resolve sid + inspect -> action ---
-            let sid = {
-                let g = core.lock().unwrap();
-                let ctx = guardkit_core::Ctx { headers: &headers, method: method.as_str(), ua: &ua, ip: &ip, session: None, ja3_browser: None };
-                g.resolve_sid(&ctx)
+            // --- 2) inspect -> action ---
+            let ctx = guardkit_core::Ctx {
+                headers: &headers,
+                method: method.as_str(),
+                ua: &ua,
+                ip: &ip,
+                session: None,
+                ja3_browser: None,
             };
-            let verdict = {
-                let mut g = core.lock().unwrap();
-                let ctx = guardkit_core::Ctx { headers: &headers, method: method.as_str(), ua: &ua, ip: &ip, session: Some(&sid), ja3_browser: None };
-                g.inspect(ctx)
-            };
+            let verdict = core.inspect(ctx);
             let sid = verdict.session_id.clone();
 
             match verdict.action {
-                "block" => return Ok(full(vec![])),
-                "challenge" => return Ok(challenge_response(&core, &sid)),
-                "tarpit" => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
+                "block" => return Ok(plain_response(StatusCode::FORBIDDEN, "Forbidden")),
+                "challenge" => {
+                    let target_path = uri
+                        .path_and_query()
+                        .map(|pq| pq.as_str())
+                        .unwrap_or("/");
+                    return Ok(challenge_response(&core, &prefix, &sid, target_path));
+                }
+                "tarpit" => {
+                    if let Ok(_permit) = tarpit_sem.try_acquire() {
+                        let delay = core.tarpit_delay_ms();
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    }
+                }
                 _ => {}
             }
 
-            // --- 3) inner call; trap injection on html when action == trap ---
+            // --- 3) inner call; trap injection on uncompressed html when action == trap ---
             let res = S::call(&mut inner, req).await?;
-            if verdict.action == "trap" {
-                let ct = res.headers().get("content-type").and_then(|c| c.to_str().ok()).unwrap_or("").contains("text/html");
-                if ct {
-                    let toks = guardkit_core::traplib::probe_tokens(&sid, 2);
-                    core.lock().unwrap().register_probes(&sid, &toks);
-                    // res is moved into the body here; on success we return the injected page,
-                    // on collect-failure we have no response left -> fall back to empty ok.
-                    let collected = res.into_body().collect().await;
-                    match collected {
-                        Ok(col) => {
-                            let bts = col.to_bytes().as_ref().to_vec();
-                            let html = String::from_utf8_lossy(&bts).to_string();
-                            return Ok(full(guardkit_core::traplib::inject_html(&html, &toks, 0.3, true).into_bytes()));
-                        }
-                        Err(_) => {} // collect failed: pass through empty page below
+            if verdict.action == "trap" && is_injectable_html(res.headers()) {
+                let (mut parts, body) = res.into_parts();
+                let Ok(col) = body.collect().await;
+                let bytes = col.to_bytes();
+                if bytes.len() <= MAX_TRAP_HTML_BYTES {
+                    let count = core.cfg.honeypot.tokens_per_page;
+                    let toks = guardkit_core::traplib::probe_tokens(&sid, count);
+                    core.register_probes(&sid, &toks);
+                    let html = String::from_utf8_lossy(&bytes);
+                    let injected = guardkit_core::traplib::inject_html_with_prefix(
+                        &html,
+                        &prefix,
+                        &toks,
+                        core.cfg.traps.density,
+                        core.cfg.traps.prompt_injection,
+                    );
+                    let out_bytes = Bytes::from(injected);
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    parts.headers.remove(header::TRANSFER_ENCODING);
+                    if let Ok(len_val) = out_bytes.len().to_string().parse() {
+                        parts.headers.insert(header::CONTENT_LENGTH, len_val);
                     }
-                    return Ok(full(vec![]));
+                    return Ok(HResponse::from_parts(parts, bok(out_bytes)));
                 }
+                return Ok(HResponse::from_parts(parts, bok(bytes)));
             }
             Ok(res)
         })
     }
 }
 
-/// Guard routes: beacon / probe hit / solve (PoW redemption).
-fn guard_route(core: &Arc<Mutex<GuardCore>>, headers: &HashMap<String,String>, path: &str) -> HResponse<BoxBody> {
-    // resolve sid the same way inspect does (cookie > header > ip)
-    let ua = headers.get("user-agent").cloned().unwrap_or_default();
-    let ip = headers.get("x-real-ip").map(String::from)
-        .or_else(|| headers.get("x-forwarded-for").map(String::from))
-        .unwrap_or_else(|| "-".into());
-    let sid = {
-        let g = core.lock().unwrap();
-        let ctx = guardkit_core::Ctx { headers, method: "GET", ua: &ua, ip: &ip, session: None, ja3_browser: None };
-        g.resolve_sid(&ctx)
-    };
+fn is_injectable_html(headers: &HeaderMap) -> bool {
+    let is_html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|c| c.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false);
+    if !is_html {
+        return false;
+    }
+    let compressed = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|c| c.to_str().ok())
+        .map(|s| {
+            let low = s.trim().to_ascii_lowercase();
+            !low.is_empty() && low != "identity"
+        })
+        .unwrap_or(false);
+    !compressed
+}
 
-    if path == "/beacon" || path.starts_with("/probe/") {
-        // mark beacons + record probe hits; body = 204 ack
-        let mut g = core.lock().unwrap();
-        if path == "/beacon" {
-            // beacon: token delivered via header (API clients) or in the path form /__ghp/beacon/pXXXX
-            if let Some(t) = headers.get("x-guard-beacon") {
-                g.mark_beacons(&sid, &[t.clone()]);
-            }
-        } else if path.starts_with("/probe/") {
-            let tok = path.strip_prefix("/probe/").unwrap_or("").to_string();
-            g.note_probe_hit(&sid, &tok);
+/// Guard routes: `{prefix}/beacon`, `{prefix}/beacon/{tok}`, `{prefix}/probe/{tok}`, `{prefix}/solve`.
+fn try_guard_route(
+    core: &GuardCore,
+    headers: &HashMap<String, String>,
+    subpath: &str,
+) -> Option<HResponse<BoxBody>> {
+    let ua = headers.get("user-agent").cloned().unwrap_or_default();
+    let ip = extract_ip(headers);
+    let ctx = guardkit_core::Ctx {
+        headers,
+        method: "GET",
+        ua: &ua,
+        ip: &ip,
+        session: None,
+        ja3_browser: None,
+    };
+    let sid = core.resolve_sid(&ctx);
+
+    if let Some(tok) = subpath.strip_prefix("/probe/") {
+        if !tok.is_empty() {
+            core.note_probe_hit(&sid, tok);
         }
-        return full(vec![]);
+        return Some(
+            HResponse::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "image/gif")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(bok(Bytes::from_static(
+                    guardkit_core::traplib::TRANSPARENT_GIF,
+                )))
+                .unwrap(),
+        );
     }
 
-    // /solve — PoW redemption: body is nonce string; challenge token resolved from sid store
-    if path == "/solve" {
-        let tok = headers.get("x-guard-challenge").cloned()
-            .or(headers.get("x-guard-token").map(String::from))
+    if subpath == "/beacon" || subpath.starts_with("/beacon/") {
+        let mut tokens = Vec::new();
+        if let Some(tok) = subpath.strip_prefix("/beacon/") {
+            if !tok.is_empty() {
+                tokens.push(tok.to_string());
+            }
+        }
+        if let Some(t) = headers.get("x-guard-beacon") {
+            if !t.is_empty() {
+                tokens.push(t.clone());
+            }
+        }
+        if !tokens.is_empty() {
+            core.mark_beacons(&sid, &tokens);
+        }
+        return Some(empty_response(StatusCode::NO_CONTENT));
+    }
+
+    if subpath == "/solve" {
+        let tok = headers
+            .get("x-guard-challenge")
+            .or_else(|| headers.get("x-guard-token"))
+            .cloned()
             .unwrap_or_default();
         let nonce = headers.get("x-guard-nonce").cloned().unwrap_or_default();
-        let ok = !tok.is_empty() && core.lock().unwrap().pow_verify(&tok, &nonce);
-        return full(if ok { b"ok".to_vec() } else { b"fail".to_vec() });
+        let ok = core.pow_verify_for(&tok, &nonce, Some(&sid));
+        return Some(if ok {
+            plain_response(StatusCode::OK, "ok")
+        } else {
+            plain_response(StatusCode::FORBIDDEN, "fail")
+        });
     }
-    full(vec![])
+
+    None
 }
 
-fn challenge_response(core: &Arc<Mutex<GuardCore>>, sid: &str) -> HResponse<BoxBody> {
-    let tok = core.lock().unwrap().pow_issue(sid, "/");
-    let js = format!(r#"<script>await fetch("/__ghp/solve",{{method:"POST",headers:{{"x-guard-challenge":"{tok}"}}}}</script>"#);
-    full(js.into_bytes())
-}
+fn challenge_response(
+    core: &GuardCore,
+    prefix: &str,
+    sid: &str,
+    redirect_path: &str,
+) -> HResponse<BoxBody> {
+    // Issue a stable cookie session if the client doesn't have one yet.
+    let (effective_sid, set_cookie) = if sid.starts_with("ck:") {
+        (sid.to_string(), None)
+    } else {
+        let cookie_val = guardkit_core::random_hex(12);
+        (
+            format!("ck:{cookie_val}"),
+            Some(format!(
+                "guard_sid={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+            )),
+        )
+    };
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    // minimal inner service for tests
-    #[derive(Clone)] struct Echo;
-    impl Service<HRequest<Vec<u8>>> for Echo {
-        type Response = HResponse<BoxBody>;
-        type Error = std::convert::Infallible;
-        type Future = BoxFuture<'static, Result<HResponse<BoxBody>, std::convert::Infallible>>;
-        fn poll_ready(&mut self, _cx: &mut futures::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-        fn call(&mut self, _req: HRequest<Vec<u8>>) -> Self::Future {
-            Box::pin(async move { Ok::<_, std::convert::Infallible>(full(vec![])) })
-        }
+    let tok = core.pow_issue(&effective_sid, redirect_path);
+    let html = guardkit_core::traplib::challenge_html(
+        prefix,
+        &tok,
+        core.cfg.pow_difficulty,
+        redirect_path,
+    );
+
+    let mut b = HResponse::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(ck) = set_cookie {
+        b = b.header(header::SET_COOKIE, ck);
     }
+    b.body(bok(html)).unwrap()
 }

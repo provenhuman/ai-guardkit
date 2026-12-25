@@ -1,193 +1,449 @@
-//! Standalone guard front: scoring middleware + traplib injection.
-use std::sync::{Arc, Mutex};
+//! Standalone guard front: scoring middleware + PoW challenge + traplib injection
+//! over a streaming hyper 1.x HTTP/1.1 reverse proxy.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
-use hyper::body::Bytes;
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::service::service_fn;
-use hyper_util::{rt::TokioIo, server::conn::auto::Builder};
+use hyper::{Request, Response, StatusCode, Uri};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
-pub type GuardCore = guardkit_core::GuardCore;
+pub use guardkit_core::GuardCore;
 
-fn bok(b: Vec<u8>) -> BoxBody<Bytes, std::convert::Infallible> {
-    Full::new(Bytes::from(b)).boxed()
+/// Maximum uncompressed HTML size buffered for trap injection (2 MiB).
+const MAX_TRAP_HTML_BYTES: usize = 2 * 1024 * 1024;
+
+pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+fn full_body(b: impl Into<Bytes>) -> ProxyBody {
+    Full::new(b.into())
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn plain_response(status: StatusCode, msg: impl Into<Bytes>) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(full_body(msg))
+        .unwrap()
+}
+
+fn empty_response(status: StatusCode) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(full_body(Bytes::new()))
+        .unwrap()
 }
 
 #[derive(Clone)]
-struct Handler { upstream: String, core: Arc<Mutex<GuardCore>> }
+struct Handler {
+    upstream: String,
+    core: GuardCore,
+    client: Client<HttpConnector, Incoming>,
+    tarpit_sem: Arc<Semaphore>,
+    trust_proxy_headers: bool,
+}
 
-pub async fn serve(addr: std::net::SocketAddr, upstream: String, core: Arc<Mutex<GuardCore>>) {
-    let lst = TcpListener::bind(addr).await.unwrap();
-    
+pub async fn serve(
+    addr: SocketAddr,
+    upstream: String,
+    core: GuardCore,
+    trust_proxy_headers: bool,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    serve_listener(listener, upstream, core, trust_proxy_headers).await;
+    Ok(())
+}
+
+/// Serve requests on an already-bound `TcpListener` (useful for tests on port `0`).
+pub async fn serve_listener(
+    listener: TcpListener,
+    upstream: String,
+    core: GuardCore,
+    trust_proxy_headers: bool,
+) {
+    let client: Client<HttpConnector, Incoming> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let max_conc = core.cfg.tarpit.max_concurrent.max(1);
+    let handler = Handler {
+        upstream: upstream.trim_end_matches('/').to_string(),
+        core,
+        client,
+        tarpit_sem: Arc::new(Semaphore::new(max_conc)),
+        trust_proxy_headers,
+    };
+
     loop {
-        let (sock, _peer) = match lst.accept().await { Ok(x) => x, Err(_) => continue };
-        
-        let h = Handler { upstream: upstream.clone(), core: core.clone() };
-        
+        let (sock, peer) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("accept error: {e}");
+                continue;
+            }
+        };
+
+        let h = handler.clone();
         tokio::spawn(async move {
-            let conn_result = Builder::new(hyper_util::rt::TokioExecutor::new())
+            let conn_result = Builder::new(TokioExecutor::new())
                 .serve_connection(
                     TokioIo::new(sock),
-                    // service_fn captures h by value; each call clones it (Handler is Clone)
-                    service_fn(move |req| -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<hyper::Response<BoxBody<Bytes, std::convert::Infallible>>, std::convert::Infallible>> + Send + 'static>> {
-                        let hh = h.clone();  // owned clone per request
-                        handle_owned(hh, req) as _
-                    })
+                    service_fn(move |req: Request<Incoming>| {
+                        let hh = h.clone();
+                        async move { Ok::<_, std::convert::Infallible>(handle(req, peer, &hh).await) }
+                    }),
                 )
                 .await;
-            
-            if let Err(e) = conn_result { eprintln!("connection error: {e}"); }
+
+            if let Err(e) = conn_result {
+                eprintln!("connection error ({peer}): {e}");
+            }
         });
     }
 }
 
-fn hmap<B>(req: &hyper::Request<B>) -> std::collections::HashMap<String, String> {
-    req.headers().iter().filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_lowercase(), s.to_string()))).collect()
+fn headers_map(hm: &HeaderMap) -> HashMap<String, String> {
+    hm.iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
+        })
+        .collect()
 }
 
-// Wrapper that takes owned Handler to avoid lifetime issues in service_fn closure
-fn handle_owned<B: hyper::body::Body + Unpin + Send + 'static>(h: Handler, req: hyper::Request<B>) 
--> std::pin::Pin<Box<dyn std::future::Future<Output = Result<hyper::Response<BoxBody<Bytes, std::convert::Infallible>>, std::convert::Infallible>> + Send + 'static>>
-{
-    Box::pin(async move {
-        let hh = h.clone();  // owned clone inside async block
-        handle(req, &hh).await
-    })
-}
-
-async fn handle<B: hyper::body::Body + Unpin>(
-    req: hyper::Request<B>,  // owned Request (no mut needed)
-    h: &Handler,             // borrowed from the cloned hh in closure above
-) -> Result<hyper::Response<BoxBody<Bytes, std::convert::Infallible>>, std::convert::Infallible> {
-    let method_owned: hyper::Method = req.method().clone();  // owned Method
-    let uri = req.uri().clone();
-    let headers = hmap(&req);
-
-    // --- guard routes ---
-    if let Some(path) = uri.path().strip_prefix("/__ghp") {
-        return Ok(guard_route(path, h).await.unwrap());
-    }
-
-    // --- inspect ---
-    let ua = headers.get("user-agent").cloned().unwrap_or_default();
-    let ip = headers.get("x-real-ip").or(headers.get("x-forwarded-for")).cloned().unwrap_or("-".into());
-    let sid = { let g = h.core.lock().unwrap();
-        let ctx = guardkit_core::Ctx { headers: &headers, method: method_owned.as_ref(), ua: &ua, ip: &ip, session: None, ja3_browser: None };
-        g.resolve_sid(&ctx) };
-    let verdict = {
-        let mut g = h.core.lock().unwrap();
-        let ctx = guardkit_core::Ctx { headers: &headers, method: method_owned.as_ref(), ua: &ua, ip: &ip, session: Some(&sid), ja3_browser: None };
-        g.inspect(ctx)
-    };
-    let sid = verdict.session_id.clone();
-
-    match verdict.action {
-        "block" => return Ok(hyper::Response::builder().status(403).body(bok(Vec::new())).unwrap()),
-        "warn" => {} // forward as-is
-        "tarpit" => tokio::time::sleep(std::time::Duration::from_millis(400)).await,
-        "challenge" => return Ok(challenge(h, &sid).await.unwrap()),
-        "trap" => {} // forward with injection below
-        _ => {} // allow
-    }
-
-    // --- forward upstream via direct TcpStream (no legacy client) ---
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    
-    let up_url = format!("{}{}", h.upstream.clone(), uri.path());
-    let mut parts = up_url.split("://");
-    let _proto = parts.next();
-    let host_port = parts.next().unwrap_or("127.0.0.1:3000");
-    
-    // Build raw HTTP/1.1 request
-    let mut http_req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\n",
-        method_owned.as_ref(), uri.path(), host_port.split('/').next().unwrap_or(host_port)
-    );
-    for (k, v) in &headers {
-        if !k.starts_with("content-length") && !k.starts_with("host") {
-            http_req.push_str(&format!("{k}: {v}\r\n"));
+fn client_ip(headers: &HashMap<String, String>, peer: SocketAddr, trust_proxy: bool) -> String {
+    if trust_proxy {
+        if let Some(v) = headers.get("x-real-ip") {
+            let s = v.trim();
+            if !s.is_empty() {
+                return s.to_string();
+            }
         }
-    }
-    http_req.push_str("\r\n");
-    
-    // Connect and send
-    let mut stream = match tokio::net::TcpStream::connect(host_port).await {
-        Ok(s) => s,
-        Err(_) => return Ok(hyper::Response::builder().status(502).body(bok(Vec::new())).unwrap()),
-    };
-    
-    // Write request + read response (buffered proxy approach)
-    let _ = stream.write_all(http_req.as_bytes()).await;
-    let mut buf = vec![0u8; 64 * 1024]; // 64KB buffer
-    let mut total_read = 0;
-    
-    loop {
-        match stream.read(&mut buf[total_read..]).await {
-            Ok(0) => break, // EOF
-            Ok(n) => { total_read += n; if total_read >= buf.len() { break; } },
-            Err(_) => break,
-        }
-    }
-    
-    // Minimal parse: extract status code + headers (good enough for buffered proxy)
-    let resp_str = String::from_utf8_lossy(&buf[..total_read]);
-    
-    // Extract status line  
-    let mut lines = resp_str.lines();
-    let status_line = lines.next().unwrap_or("HTTP/1.1 200 OK");
-    let status_code: u16 = status_line.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(200);
-    
-    // Simple header extraction (skip body parsing complexity)
-    let mut headers_out = hyper::header::HeaderMap::new();
-    for line in lines {
-        if line.is_empty() { break; } // end of headers
-        if let Some((key, val)) = line.split_once(':') {
-            if let (Ok(k), Ok(v)) = (key.trim().parse::<hyper::header::HeaderName>(), val.trim().parse::<hyper::header::HeaderValue>()) {
-                headers_out.insert(k, v);
+        if let Some(v) = headers.get("x-forwarded-for") {
+            if let Some(first) = v.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                return first.to_string();
             }
         }
     }
-    
-    // Get body portion (after empty line separating headers from body)
-    let body_start = resp_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp_str.len());
-    let body_bytes = buf[body_start..total_read].to_vec();
-    
-    // html injection on trap action
-    if verdict.action == "trap" {
-        let ct = headers_out.get("content-type").and_then(|c| c.to_str().ok()).unwrap_or("").to_string();
-        if ct.contains("text/html") {
-            let toks = guardkit_core::traplib::probe_tokens(&sid, 2);
-            h.core.lock().unwrap().register_probes(&sid, &toks);
-            let html = String::from_utf8_lossy(&body_bytes).to_string();
-            return Ok(hyper::Response::builder()
-                .status(status_code)
-                .body(bok(guardkit_core::traplib::inject_html(&html, &toks, 0.3, true).into_bytes()))
-                .unwrap());
+    peer.ip().to_string()
+}
+
+async fn handle(req: Request<Incoming>, peer: SocketAddr, h: &Handler) -> Response<ProxyBody> {
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let headers = headers_map(req.headers());
+    let ua = headers.get("user-agent").cloned().unwrap_or_default();
+    let ip = client_ip(&headers, peer, h.trust_proxy_headers);
+    let prefix = h.core.cfg.honeypot_prefix();
+
+    // --- 1) guard routes ---
+    if let Some(subpath) = uri.path().strip_prefix(&prefix) {
+        if let Some(resp) = try_guard_route(&h.core, &headers, &ua, &ip, subpath) {
+            return resp;
         }
     }
 
-    // pass-through (buffered) — add headers via header() loop instead of headers()
-    let mut resp_builder = hyper::Response::builder();
-    for (k, v) in &headers_out {
-        if let Ok(kv) = v.to_str() {
-            resp_builder = resp_builder.header(k.as_str(), kv);
+    // --- 2) inspect -> action ---
+    let ctx = guardkit_core::Ctx {
+        headers: &headers,
+        method: method.as_str(),
+        ua: &ua,
+        ip: &ip,
+        session: None,
+        ja3_browser: None,
+    };
+    let verdict = h.core.inspect(ctx);
+    let sid = verdict.session_id.clone();
+
+    match verdict.action {
+        "block" => return plain_response(StatusCode::FORBIDDEN, "Forbidden"),
+        "challenge" => {
+            let target_path = uri
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or("/");
+            return challenge_response(&h.core, &prefix, &sid, target_path);
+        }
+        "tarpit" => {
+            if let Ok(_permit) = h.tarpit_sem.try_acquire() {
+                let delay = h.core.tarpit_delay_ms();
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+        }
+        _ => {}
+    }
+
+    // --- 3) forward upstream via hyper-util client ---
+    let upstream_req = match build_upstream_request(req, &h.upstream, &peer) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("bad upstream request: {e}");
+            return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
+        }
+    };
+
+    let upstream_res = match h.client.request(upstream_req).await {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("upstream error: {e}");
+            return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
+        }
+    };
+
+    // Strip hop-by-hop headers from upstream response
+    let (mut parts, body) = upstream_res.into_parts();
+    strip_hop_by_hop(&mut parts.headers);
+
+    // --- 4) trap injection on uncompressed text/html when action == trap ---
+    if verdict.action == "trap" && is_injectable_html(&parts.headers) {
+        match body.collect().await {
+            Ok(col) => {
+                let bytes = col.to_bytes();
+                if bytes.len() <= MAX_TRAP_HTML_BYTES {
+                    let count = h.core.cfg.honeypot.tokens_per_page;
+                    let toks = guardkit_core::traplib::probe_tokens(&sid, count);
+                    h.core.register_probes(&sid, &toks);
+                    let html = String::from_utf8_lossy(&bytes);
+                    let injected = guardkit_core::traplib::inject_html_with_prefix(
+                        &html,
+                        &prefix,
+                        &toks,
+                        h.core.cfg.traps.density,
+                        h.core.cfg.traps.prompt_injection,
+                    );
+                    let out_bytes = Bytes::from(injected);
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    parts.headers.remove(header::TRANSFER_ENCODING);
+                    if let Ok(len_val) = HeaderValue::from_str(&out_bytes.len().to_string()) {
+                        parts.headers.insert(header::CONTENT_LENGTH, len_val);
+                    }
+                    return Response::from_parts(parts, full_body(out_bytes));
+                }
+                return Response::from_parts(parts, full_body(bytes));
+            }
+            Err(e) => {
+                eprintln!("upstream body read error: {e}");
+                return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
+            }
         }
     }
 
-    Ok(resp_builder.status(status_code).body(bok(body_bytes)).unwrap())
+    // Stream response straight through with zero extra buffering
+    Response::from_parts(parts, body.boxed())
 }
 
-async fn guard_route(path: &str, h: &Handler) -> Result<hyper::Response<BoxBody<Bytes, std::convert::Infallible>>, std::convert::Infallible> {
-    if path == "/beacon" { return Ok(hyper::Response::new(bok(Vec::new()))); }
-    if path.starts_with("/probe/") {
-        let tok = path[7..].to_string();
-        let _ = h.core.lock().unwrap().note_probe_hit(&sid_of(h), &tok);
+fn build_upstream_request(
+    req: Request<Incoming>,
+    upstream_base: &str,
+    peer: &SocketAddr,
+) -> Result<Request<Incoming>, String> {
+    let (mut parts, body) = req.into_parts();
+    let pq = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let target_str = format!("{upstream_base}{pq}");
+    let target_uri: Uri = target_str
+        .parse()
+        .map_err(|e| format!("invalid uri {target_str}: {e}"))?;
+
+    strip_hop_by_hop(&mut parts.headers);
+    parts.headers.remove(header::HOST);
+
+    if let Some(auth) = target_uri.authority() {
+        if let Ok(host_val) = HeaderValue::from_str(auth.as_str()) {
+            parts.headers.insert(header::HOST, host_val);
+        }
     }
-    Ok(hyper::Response::new(bok(Vec::new())))
+
+    // Append peer IP to X-Forwarded-For
+    let peer_ip = peer.ip().to_string();
+    let xff_val = match parts
+        .headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip}"),
+        _ => peer_ip,
+    };
+    if let Ok(v) = HeaderValue::from_str(&xff_val) {
+        parts
+            .headers
+            .insert(HeaderName::from_static("x-forwarded-for"), v);
+    }
+
+    parts.uri = target_uri;
+    Ok(Request::from_parts(parts, body))
 }
 
-fn sid_of(_h: &Handler) -> String { "sid".into() } // simplified; real impl resolves from headers/context
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let mut extra: HashSet<String> = HashSet::new();
+    for val in headers.get_all(header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    extra.insert(t);
+                }
+            }
+        }
+    }
 
-async fn challenge(h: &Handler, sid: &str) -> Result<hyper::Response<BoxBody<Bytes, std::convert::Infallible>>, std::convert::Infallible> {
-    let tok = h.core.lock().unwrap().pow_issue(sid, "/");
-    Ok(hyper::Response::new(bok(format!(r#"<script>await fetch("/__ghp/solve",{{body:"{tok}"}})</script>"#).into_bytes())))
+    const HOP_BY_HOP: &[&str] = &[
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    for name in HOP_BY_HOP {
+        headers.remove(*name);
+    }
+    for name in extra {
+        if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
+            headers.remove(hn);
+        }
+    }
+}
+
+fn is_injectable_html(headers: &HeaderMap) -> bool {
+    let is_html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|c| c.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false);
+    if !is_html {
+        return false;
+    }
+    let compressed = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|c| c.to_str().ok())
+        .map(|s| {
+            let low = s.trim().to_ascii_lowercase();
+            !low.is_empty() && low != "identity"
+        })
+        .unwrap_or(false);
+    !compressed
+}
+
+fn try_guard_route(
+    core: &GuardCore,
+    headers: &HashMap<String, String>,
+    ua: &str,
+    ip: &str,
+    subpath: &str,
+) -> Option<Response<ProxyBody>> {
+    let ctx = guardkit_core::Ctx {
+        headers,
+        method: "GET",
+        ua,
+        ip,
+        session: None,
+        ja3_browser: None,
+    };
+    let sid = core.resolve_sid(&ctx);
+
+    if let Some(tok) = subpath.strip_prefix("/probe/") {
+        if !tok.is_empty() {
+            core.note_probe_hit(&sid, tok);
+        }
+        return Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "image/gif")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(Bytes::from_static(
+                    guardkit_core::traplib::TRANSPARENT_GIF,
+                )))
+                .unwrap(),
+        );
+    }
+
+    if subpath == "/beacon" || subpath.starts_with("/beacon/") {
+        let mut tokens = Vec::new();
+        if let Some(tok) = subpath.strip_prefix("/beacon/") {
+            if !tok.is_empty() {
+                tokens.push(tok.to_string());
+            }
+        }
+        if let Some(t) = headers.get("x-guard-beacon") {
+            if !t.is_empty() {
+                tokens.push(t.clone());
+            }
+        }
+        if !tokens.is_empty() {
+            core.mark_beacons(&sid, &tokens);
+        }
+        return Some(empty_response(StatusCode::NO_CONTENT));
+    }
+
+    if subpath == "/solve" {
+        let tok = headers
+            .get("x-guard-challenge")
+            .or_else(|| headers.get("x-guard-token"))
+            .cloned()
+            .unwrap_or_default();
+        let nonce = headers.get("x-guard-nonce").cloned().unwrap_or_default();
+        let ok = core.pow_verify_for(&tok, &nonce, Some(&sid));
+        return Some(if ok {
+            plain_response(StatusCode::OK, "ok")
+        } else {
+            plain_response(StatusCode::FORBIDDEN, "fail")
+        });
+    }
+
+    None
+}
+
+fn challenge_response(
+    core: &GuardCore,
+    prefix: &str,
+    sid: &str,
+    redirect_path: &str,
+) -> Response<ProxyBody> {
+    let (effective_sid, set_cookie) = if sid.starts_with("ck:") {
+        (sid.to_string(), None)
+    } else {
+        let cookie_val = guardkit_core::random_hex(12);
+        (
+            format!("ck:{cookie_val}"),
+            Some(format!(
+                "guard_sid={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+            )),
+        )
+    };
+
+    let tok = core.pow_issue(&effective_sid, redirect_path);
+    let html = guardkit_core::traplib::challenge_html(
+        prefix,
+        &tok,
+        core.cfg.pow_difficulty,
+        redirect_path,
+    );
+
+    let mut b = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(ck) = set_cookie {
+        b = b.header(header::SET_COOKIE, ck);
+    }
+    b.body(full_body(html)).unwrap()
 }

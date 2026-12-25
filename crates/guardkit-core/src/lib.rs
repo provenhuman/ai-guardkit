@@ -4,27 +4,60 @@
 
 pub mod traplib;
 
+use rand::Rng;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_TS_PER_SESSION: usize = 32;
+const MAX_TOKENS_PER_SESSION: usize = 64;
+const POW_GRACE_SECONDS: u64 = 30 * 86400;
+
 // ---- helpers (exported for adapters: canary/probe/pow use them) ----
 pub fn sha256hex(s: &str) -> String {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new(); h.update(s.as_bytes());
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
     h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
-pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
-pub fn now_s() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
 
-#[derive(Clone, Debug)] pub struct Signal { pub name: &'static str, pub weight: u32 }
-#[derive(Clone, Debug)] pub struct Verdict {
-    pub score: u32, pub action: &'static str,
-    pub signals: Vec<Signal>, pub session_id: String,
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
-#[derive(Clone, Debug, Deserialize)] #[serde(default)]
+pub fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    (0..bytes)
+        .map(|_| format!("{:02x}", rand::random::<u8>()))
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+pub struct Signal {
+    pub name: &'static str,
+    pub weight: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Verdict {
+    pub score: u32,
+    pub action: &'static str,
+    pub signals: Vec<Signal>,
+    pub session_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub thresholds: Thresholds,
     pub signals: SignalWeights,
@@ -35,61 +68,217 @@ pub struct Config {
     pub canary_len: usize,
     pub tarpit: TarpitCfg,
     pub pow_difficulty: u32,
+    pub store: StoreCfg,
 }
-#[derive(Clone, Debug, Deserialize)] #[serde(default)]
-pub struct Thresholds { pub warn: u32, pub tarpit: u32, pub challenge: u32, pub trap: u32, pub block: u32 }
-impl Default for Thresholds { fn default() -> Self { Self { warn: 20, tarpit: 40, challenge: 60, trap: 75, block: 90 } } }
 
-#[derive(Clone, Debug, Deserialize)] #[serde(default)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct Thresholds {
+    pub warn: u32,
+    pub tarpit: u32,
+    pub challenge: u32,
+    pub trap: u32,
+    pub block: u32,
+}
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            warn: 20,
+            tarpit: 40,
+            challenge: 60,
+            trap: 75,
+            block: 90,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
 pub struct SignalWeights {
-    #[serde(default = "d25")] pub ua_suspicious: u32,
-    #[serde(default = "d15")] pub missing_accept_language: u32,
-    #[serde(default = "d20")] pub no_sec_fetch: u32,
-    #[serde(default = "d15j")] pub ja3_mismatch: u32,
-    #[serde(default = "d20k")] pub uniform_jitter: u32,
-    #[serde(default = "d60")] pub probe_hit_no_beacon: u32,
+    #[serde(default = "d25")]
+    pub ua_suspicious: u32,
+    #[serde(default = "d15")]
+    pub missing_accept_language: u32,
+    #[serde(default = "d20")]
+    pub no_sec_fetch: u32,
+    #[serde(default = "d15j")]
+    pub ja3_mismatch: u32,
+    #[serde(default = "d20k")]
+    pub uniform_jitter: u32,
+    #[serde(default = "d60")]
+    pub probe_hit_no_beacon: u32,
 }
-fn d25() -> u32 { 25 } fn d15() -> u32 { 15 } fn d20() -> u32 { 20 }
-fn d15j() -> u32 { 15 } fn d20k() -> u32 { 20 } fn d60() -> u32 { 60 }
-impl Default for SignalWeights { fn default() -> Self { Self { ua_suspicious: 25, missing_accept_language: 15, no_sec_fetch: 20, ja3_mismatch: 15, uniform_jitter: 20, probe_hit_no_beacon: 60 } } }
+fn d25() -> u32 { 25 }
+fn d15() -> u32 { 15 }
+fn d20() -> u32 { 20 }
+fn d15j() -> u32 { 15 }
+fn d20k() -> u32 { 20 }
+fn d60() -> u32 { 60 }
+impl Default for SignalWeights {
+    fn default() -> Self {
+        Self {
+            ua_suspicious: 25,
+            missing_accept_language: 15,
+            no_sec_fetch: 20,
+            ja3_mismatch: 15,
+            uniform_jitter: 20,
+            probe_hit_no_beacon: 60,
+        }
+    }
+}
 
-#[derive(Clone, Debug, Deserialize)] #[serde(default)]
-pub struct HoneypotCfg { #[serde(default = "pfx")] pub prefix: String, #[serde(default = "tpg")] pub tokens_per_page: usize }
-fn pfx() -> String { "/__ghp".into() } fn tpg() -> usize { 2 }
-impl Default for HoneypotCfg { fn default() -> Self { Self { prefix: "/__ghp".into(), tokens_per_page: 2 } } }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct HoneypotCfg {
+    #[serde(default = "pfx")]
+    pub prefix: String,
+    #[serde(default = "tpg")]
+    pub tokens_per_page: usize,
+}
+fn pfx() -> String { "/__ghp".into() }
+fn tpg() -> usize { 2 }
+impl Default for HoneypotCfg {
+    fn default() -> Self {
+        Self {
+            prefix: "/__ghp".into(),
+            tokens_per_page: 2,
+        }
+    }
+}
 
-#[derive(Clone, Debug, Deserialize)] #[serde(default)]
-pub struct TrapsCfg { #[serde(default = "dn")] pub density: f64, #[serde(default = "pi")] pub prompt_injection: bool }
-fn dn() -> f64 { 0.3 } fn pi() -> bool { true }
-impl Default for TrapsCfg { fn default() -> Self { Self { density: 0.3, prompt_injection: true } } }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct TrapsCfg {
+    #[serde(default = "dn")]
+    pub density: f64,
+    #[serde(default = "pi")]
+    pub prompt_injection: bool,
+}
+fn dn() -> f64 { 0.3 }
+fn pi() -> bool { true }
+impl Default for TrapsCfg {
+    fn default() -> Self {
+        Self {
+            density: 0.3,
+            prompt_injection: true,
+        }
+    }
+}
 
-#[derive(Clone, Debug, Deserialize)] #[serde(default)]
-pub struct TarpitCfg { #[serde(default = "mn")] pub min_ms: u64, #[serde(default = "mx")] pub max_ms: u64 }
-fn mn() -> u64 { 400 } fn mx() -> u64 { 2500 }
-impl Default for TarpitCfg { fn default() -> Self { Self { min_ms: 400, max_ms: 2500 } } }
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct TarpitCfg {
+    #[serde(default = "mn")]
+    pub min_ms: u64,
+    #[serde(default = "mx")]
+    pub max_ms: u64,
+    #[serde(default = "mc")]
+    pub max_concurrent: usize,
+}
+fn mn() -> u64 { 400 }
+fn mx() -> u64 { 2500 }
+fn mc() -> usize { 128 }
+impl Default for TarpitCfg {
+    fn default() -> Self {
+        Self {
+            min_ms: 400,
+            max_ms: 2500,
+            max_concurrent: 128,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct StoreCfg {
+    #[serde(default = "sttl")]
+    pub session_ttl_s: u64,
+    #[serde(default = "cttl")]
+    pub challenge_ttl_s: u64,
+    #[serde(default = "msess")]
+    pub max_sessions: usize,
+    #[serde(default = "mchal")]
+    pub max_challenges: usize,
+}
+fn sttl() -> u64 { 3600 }
+fn cttl() -> u64 { 300 }
+fn msess() -> usize { 10_000 }
+fn mchal() -> usize { 10_000 }
+impl Default for StoreCfg {
+    fn default() -> Self {
+        Self {
+            session_ttl_s: 3600,
+            challenge_ttl_s: 300,
+            max_sessions: 10_000,
+            max_challenges: 10_000,
+        }
+    }
+}
 
 impl Default for Config {
     fn default() -> Self {
-        Self { thresholds: Thresholds::default(), signals: SignalWeights::default(),
-                   jitter_ratio: 0.2, evidence_grace_ms: 5000, honeypot: HoneypotCfg::default(),
-                   traps: TrapsCfg::default(), canary_len: 8, tarpit: TarpitCfg::default(), pow_difficulty: 3 }
+        Self {
+            thresholds: Thresholds::default(),
+            signals: SignalWeights::default(),
+            jitter_ratio: 0.2,
+            evidence_grace_ms: 5000,
+            honeypot: HoneypotCfg::default(),
+            traps: TrapsCfg::default(),
+            canary_len: 8,
+            tarpit: TarpitCfg::default(),
+            pow_difficulty: 3,
+            store: StoreCfg::default(),
+        }
     }
 }
-impl Config { pub fn from_json(s: &str) -> Config { serde_json::from_str(s).unwrap_or_else(|_| Config::default()) } }
 
-const UA_PATTERNS: &[&str] = &["headless", "phantomjs", "curl/", "python-requests", "go-http", "libwww", "bot", "httpie", "wget/"];
+impl Config {
+    pub fn from_json(s: &str) -> Config {
+        serde_json::from_str(s).unwrap_or_else(|_| Config::default())
+    }
 
-#[derive(Default, Clone)]
+    /// Normalized honeypot prefix (always starts with '/', no trailing '/').
+    pub fn honeypot_prefix(&self) -> String {
+        let trimmed = self.honeypot.prefix.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/__ghp".into()
+        } else if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("/{trimmed}")
+        }
+    }
+}
+
+const UA_PATTERNS: &[&str] = &[
+    "headless",
+    "phantomjs",
+    "curl/",
+    "python-requests",
+    "go-http",
+    "libwww",
+    "bot",
+    "httpie",
+    "wget/",
+];
+
+#[derive(Default, Clone, Debug)]
 pub struct Session {
-    pub ts: Vec<u64>,                 // ms timestamps (uniform-jitter detection)
-    pub hits: HashMap<String, u64>,   // probe token -> last hit ms
-    pub beacons: Vec<String>,         // beaconed tokens from the JS shim
-    pub issued: Vec<String>,          // probe tokens issued on html pages
-    pub passed_until: u64,            // PoW grace expiry (unix seconds)
+    pub ts: Vec<u64>,               // ms timestamps (uniform-jitter detection)
+    pub hits: HashMap<String, u64>, // probe token -> last hit ms
+    pub beacons: Vec<String>,       // beaconed tokens from the JS shim
+    pub issued: Vec<String>,        // probe tokens issued on html pages
+    pub passed_until: u64,          // PoW grace expiry (unix seconds)
+    pub last_seen_s: u64,           // unix seconds of last activity (for TTL eviction)
 }
 
 #[derive(Clone, Debug)]
-pub struct Challenge { pub diff: u32, pub path: String, pub sid: String }
+pub struct Challenge {
+    pub diff: u32,
+    pub path: String,
+    pub sid: String,
+    pub created_s: u64,
+}
 
 /// Request context handed to inspect(). Adapters fill what they know.
 pub struct Ctx<'a> {
@@ -98,20 +287,30 @@ pub struct Ctx<'a> {
     pub ua: &'a str,
     pub ip: &'a str,
     pub session: Option<&'a str>,
-    pub ja3_browser: Option<bool>,     // set by TLS-terminating front (rustls feature)
+    pub ja3_browser: Option<bool>, // set by TLS-terminating front (rustls feature)
 }
 
 #[derive(Default)]
-pub struct Store { pub sessions: HashMap<String, Session>, pub challenges: HashMap<String, Challenge> }
+pub struct Store {
+    pub sessions: HashMap<String, Session>,
+    pub challenges: HashMap<String, Challenge>,
+    ops: u64,
+}
 
-/// Shared guard core. `Arc<Mutex<...>>` so adapters (Axum, tokio worker threads) can
-/// hand it around and lock per-request; the Python/Node parity contract is unchanged.
+/// Shared guard core. Internally holds `Arc<Config>` and `Arc<Mutex<Store>>`,
+/// so `GuardCore` itself is cheaply `Clone + Send + Sync` (no outer `Arc<Mutex<_>>` needed).
 #[derive(Clone)]
-pub struct GuardCore { pub cfg: Arc<Config>, pub store: Arc<Mutex<Store>> }
+pub struct GuardCore {
+    pub cfg: Arc<Config>,
+    pub store: Arc<Mutex<Store>>,
+}
 
 impl GuardCore {
     pub fn new(cfg: Option<Config>) -> Self {
-        Self { cfg: Arc::new(cfg.unwrap_or_default()), store: Arc::new(Mutex::new(Store::default())) }
+        Self {
+            cfg: Arc::new(cfg.unwrap_or_default()),
+            store: Arc::new(Mutex::new(Store::default())),
+        }
     }
 
     /// Lock the inner store for mutation. `&self` methods keep this Send/Sync-friendly.
@@ -119,23 +318,91 @@ impl GuardCore {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Compute a randomized tarpit delay within `[min_ms, max_ms]`.
+    pub fn tarpit_delay_ms(&self) -> u64 {
+        let min = self.cfg.tarpit.min_ms;
+        let max = self.cfg.tarpit.max_ms;
+        if max <= min {
+            min
+        } else {
+            rand::thread_rng().gen_range(min..=max)
+        }
+    }
+
+    /// Evict expired sessions & challenges, and enforce hard size caps to prevent OOM.
+    pub fn cleanup_expired(&self) {
+        let mut g = self.lock();
+        Self::cleanup_store(&mut g, &self.cfg.store, now_s());
+    }
+
+    fn maybe_cleanup(store: &mut Store, cfg: &StoreCfg, now: u64) {
+        store.ops = store.ops.wrapping_add(1);
+        if store.ops % 256 == 0
+            || store.sessions.len() > cfg.max_sessions
+            || store.challenges.len() > cfg.max_challenges
+        {
+            Self::cleanup_store(store, cfg, now);
+        }
+    }
+
+    fn cleanup_store(store: &mut Store, cfg: &StoreCfg, now: u64) {
+        let sttl = cfg.session_ttl_s;
+        store.sessions.retain(|_, st| {
+            let active = now.saturating_sub(st.last_seen_s) <= sttl;
+            let has_grace = st.passed_until > now;
+            active || has_grace
+        });
+
+        let cttl = cfg.challenge_ttl_s;
+        store
+            .challenges
+            .retain(|_, ch| now.saturating_sub(ch.created_s) <= cttl);
+
+        if store.sessions.len() > cfg.max_sessions {
+            let excess = store.sessions.len() - cfg.max_sessions;
+            let mut entries: Vec<(String, u64)> = store
+                .sessions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_seen_s))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in entries.into_iter().take(excess) {
+                store.sessions.remove(&k);
+            }
+        }
+
+        if store.challenges.len() > cfg.max_challenges {
+            let excess = store.challenges.len() - cfg.max_challenges;
+            let mut entries: Vec<(String, u64)> = store
+                .challenges
+                .iter()
+                .map(|(k, v)| (k.clone(), v.created_s))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in entries.into_iter().take(excess) {
+                store.challenges.remove(&k);
+            }
+        }
+    }
+
     /// Public helper used by tests/ports: seed ts history of a session (create if absent).
     pub fn touch_ts(&self, sid: &str) {
-        let mut g = self.lock();
-        let st = Self::touch3(&mut g, sid);
-        st.ts.push(now_ms());
+        self.touch_ts_at(sid, now_ms());
     }
 
     /// Seed an exact ts value (tests use it to feed deterministic deltas for the jitter CV check).
     pub fn touch_ts_at(&self, sid: &str, ms: u64) {
         let mut g = self.lock();
         let st = Self::touch3(&mut g, sid);
-        st.ts.push(ms);
+        push_bounded(&mut st.ts, ms, MAX_TS_PER_SESSION);
     }
 
     /// Borrow the session for a sid, creating it if absent (internal borrow helper).
     fn touch3<'a>(s: &'a mut Store, sid: &str) -> &'a mut Session {
-        s.sessions.entry(sid.to_string()).or_default()
+        let now = now_s();
+        let st = s.sessions.entry(sid.to_string()).or_default();
+        st.last_seen_s = now;
+        st
     }
 
     /// Read-only peek of a session (None when unknown).
@@ -144,140 +411,311 @@ impl GuardCore {
     }
 
     pub fn resolve_sid(&self, ctx: &Ctx<'_>) -> String {
-        if let Some(s) = ctx.session { return s.to_string(); }
-        if let Some(ck) = ctx.headers.get("cookie").or_else(|| ctx.headers.get("Cookie")) {
-            if let Some(m) = ck.split(';').find_map(|p| p.trim().strip_prefix("guard_sid=").map(|v| v.to_string())) {
+        if let Some(s) = ctx.session {
+            return s.to_string();
+        }
+        if let Some(ck) = header_ci(ctx.headers, "cookie") {
+            if let Some(m) = ck
+                .split(';')
+                .find_map(|p| p.trim().strip_prefix("guard_sid="))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
                 return format!("ck:{m}");
             }
         }
-        if let Some(x) = ctx.headers.get("x-guard-session").or_else(|| ctx.headers.get("X-Guard-Session")) {
-            return x.clone();
+        if let Some(x) = header_ci(ctx.headers, "x-guard-session") {
+            let trimmed = x.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
         }
         let h = sha256hex(ctx.ip);
         format!("ip:{}", &h[..12])
     }
 
     pub fn register_probes(&self, sid: &str, tokens: &[String]) {
-        for t in tokens {
-            let mut g = self.lock();
+        let mut g = self.lock();
+        let now = now_s();
+        {
             let st = Self::touch3(&mut g, sid);
-            if !st.issued.iter().any(|x| x == t) { st.issued.push(t.clone()); }
+            for t in tokens {
+                if !t.is_empty() && !st.issued.iter().any(|x| x == t) {
+                    push_bounded(&mut st.issued, t.clone(), MAX_TOKENS_PER_SESSION);
+                }
+            }
         }
+        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
     }
+
+    /// Record a probe image/resource fetch for `sid`.
+    /// Inserts a new hit timestamp on first hit or updates it on repeat hits.
     pub fn note_probe_hit(&self, sid: &str, tok: &str) -> bool {
-        let now = now_ms();
-        let mut s = self.lock();
-        match Self::touch3(&mut s, sid).hits.get_mut(tok) { Some(h) => { *h = now; true } None => false }
+        self.note_probe_hit_at(sid, tok, now_ms())
     }
-    pub fn mark_beacons(&self, sid: &str, tokens: &[String]) {
-        for t in tokens {
-            let mut g = self.lock();
-            let st = Self::touch3(&mut g, sid);
-            if !st.beacons.iter().any(|b| b == t) { st.beacons.push(t.clone()); }
+
+    /// Deterministic timestamp variant of `note_probe_hit` (useful for tests).
+    pub fn note_probe_hit_at(&self, sid: &str, tok: &str, ts_ms: u64) -> bool {
+        if tok.is_empty() {
+            return false;
         }
+        let mut s = self.lock();
+        let now = now_s();
+        {
+            let st = Self::touch3(&mut s, sid);
+            if st.hits.len() >= MAX_TOKENS_PER_SESSION && !st.hits.contains_key(tok) {
+                if let Some(oldest_key) = st
+                    .hits
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    st.hits.remove(&oldest_key);
+                }
+            }
+            st.hits.insert(tok.to_string(), ts_ms);
+        }
+        Self::maybe_cleanup(&mut s, &self.cfg.store, now);
+        true
+    }
+
+    pub fn mark_beacons(&self, sid: &str, tokens: &[String]) {
+        let mut g = self.lock();
+        let now = now_s();
+        {
+            let st = Self::touch3(&mut g, sid);
+            for t in tokens {
+                if !t.is_empty() && !st.beacons.iter().any(|b| b == t) {
+                    push_bounded(&mut st.beacons, t.clone(), MAX_TOKENS_PER_SESSION);
+                }
+            }
+        }
+        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
     }
 
     pub fn agent_evidence(&self, sid: &str) -> bool {
         let grace = self.cfg.evidence_grace_ms;
         let now = now_ms();
         let s = self.lock();
-        let st = match s.sessions.get(sid) { Some(s) => s, None => return false };
-        st.hits.iter().any(|(tok, last)| !st.beacons.iter().any(|b| b == tok) && (now.saturating_sub(*last)) > grace)
+        let st = match s.sessions.get(sid) {
+            Some(s) => s,
+            None => return false,
+        };
+        st.hits.iter().any(|(tok, last)| {
+            !st.beacons.iter().any(|b| b == tok) && now.saturating_sub(*last) > grace
+        })
     }
 
     pub fn pow_issue(&self, sid: &str, path: &str) -> String {
-        let salt: String = (0..8).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
+        let salt = random_hex(8);
         let tok = sha256hex(&format!("{sid}|{salt}"))[..16].to_string();
-        self.lock().challenges.insert(tok.clone(), Challenge { diff: self.cfg.pow_difficulty, path: path.to_string(), sid: sid.to_string() });
+        let now = now_s();
+        let mut g = self.lock();
+        g.challenges.insert(
+            tok.clone(),
+            Challenge {
+                diff: self.cfg.pow_difficulty,
+                path: path.to_string(),
+                sid: sid.to_string(),
+                created_s: now,
+            },
+        );
+        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
         tok
     }
 
+    /// Verify a PoW solution. Consumes the challenge on success and grants PoW grace to `ch.sid`
+    /// (and optionally an additional `caller_sid` if a cookie session differs).
     pub fn pow_verify(&self, tok: &str, nonce: &str) -> bool {
-        let ch = match self.lock().challenges.get(tok) { Some(c) => c.clone(), None => return false };
+        self.pow_verify_for(tok, nonce, None)
+    }
+
+    pub fn pow_verify_for(&self, tok: &str, nonce: &str, caller_sid: Option<&str>) -> bool {
+        if tok.is_empty() || nonce.is_empty() {
+            return false;
+        }
+        let now = now_s();
+        let ch = {
+            let mut g = self.lock();
+            match g.challenges.get(tok) {
+                Some(c) if now.saturating_sub(c.created_s) <= self.cfg.store.challenge_ttl_s => {
+                    c.clone()
+                }
+                Some(_) => {
+                    g.challenges.remove(tok);
+                    return false;
+                }
+                None => return false,
+            }
+        };
+
         let hex = sha256hex(&format!("{tok}{nonce}"));
         let ok = hex.starts_with(&"0".repeat(ch.diff as usize));
-        if ok { let sid = ch.sid.clone(); let until = now_s() + 30 * 86400; let mut g = self.lock(); Self::touch3(&mut g, &sid).passed_until = until; }
+        if ok {
+            let until = now + POW_GRACE_SECONDS;
+            let mut g = self.lock();
+            g.challenges.remove(tok);
+            Self::touch3(&mut g, &ch.sid).passed_until = until;
+            if let Some(extra) = caller_sid {
+                if extra != ch.sid {
+                    Self::touch3(&mut g, extra).passed_until = until;
+                }
+            }
+        }
         ok
     }
 
     /// Main entry: score the request and pick an action. Stamps the session ts.
     pub fn inspect(&self, ctx: Ctx<'_>) -> Verdict {
         let mut sig = Vec::new();
-        let w = self.cfg.signals.clone();
+        let w = &self.cfg.signals;
         let ua = ctx.ua.to_lowercase();
 
-        if UA_PATTERNS.iter().any(|p| ua.contains(p)) { sig.push(Signal { name: "ua_suspicious", weight: w.ua_suspicious }); }
-        if !ctx.headers.keys().any(|k| k.eq_ignore_ascii_case("accept-language")) {
-            sig.push(Signal { name: "missing_accept_language", weight: w.missing_accept_language });
+        if UA_PATTERNS.iter().any(|p| ua.contains(p)) {
+            sig.push(Signal {
+                name: "ua_suspicious",
+                weight: w.ua_suspicious,
+            });
         }
-        let has_sec = ctx.headers.keys().any(|k| k.to_lowercase().starts_with("sec-fetch-"));
+        if !ctx
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("accept-language"))
+        {
+            sig.push(Signal {
+                name: "missing_accept_language",
+                weight: w.missing_accept_language,
+            });
+        }
+        let has_sec = ctx
+            .headers
+            .keys()
+            .any(|k| k.to_ascii_lowercase().starts_with("sec-fetch-"));
         if !has_sec && ctx.method.eq_ignore_ascii_case("GET") {
-            sig.push(Signal { name: "no_sec_fetch", weight: w.no_sec_fetch });
+            sig.push(Signal {
+                name: "no_sec_fetch",
+                weight: w.no_sec_fetch,
+            });
         }
-        if ctx.ja3_browser == Some(false) { sig.push(Signal { name: "ja3_mismatch", weight: w.ja3_mismatch }); }
+        if ctx.ja3_browser == Some(false) {
+            sig.push(Signal {
+                name: "ja3_mismatch",
+                weight: w.ja3_mismatch,
+            });
+        }
 
         // uniform jitter over last 10 deltas (CV) - computed BEFORE pushing current ts
         let sid = self.resolve_sid(&ctx);
-        if let Some(st) = self.lock().sessions.get(&sid) {
-            if st.ts.len() >= 6 {
-                let recent = &st.ts[st.ts.len().saturating_sub(10)..];
-                let deltas: Vec<i64> = recent.windows(2).map(|w| w[1] as i64 - w[0] as i64).collect();
-                if let Some(cv) = cv(&deltas) {
-                    if cv < self.cfg.jitter_ratio { sig.push(Signal { name: "uniform_jitter", weight: w.uniform_jitter }); }
+        let now_millis = now_ms();
+        let now_secs = now_s();
+        {
+            let mut g = self.lock();
+            if let Some(st) = g.sessions.get(&sid) {
+                if st.ts.len() >= 6 {
+                    let recent = &st.ts[st.ts.len().saturating_sub(10)..];
+                    let deltas: Vec<i64> = recent
+                        .windows(2)
+                        .map(|w| w[1] as i64 - w[0] as i64)
+                        .collect();
+                    if let Some(cv) = cv(&deltas) {
+                        if cv < self.cfg.jitter_ratio {
+                            sig.push(Signal {
+                                name: "uniform_jitter",
+                                weight: w.uniform_jitter,
+                            });
+                        }
+                    }
                 }
             }
+            let st = Self::touch3(&mut g, &sid);
+            push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
+            Self::maybe_cleanup(&mut g, &self.cfg.store, now_secs);
         }
-        { let mut g = self.lock(); Self::touch3(&mut g, &sid).ts.push(now_ms()); }
 
         // probe hit without beacon (no JS executed)
-        if self.agent_evidence(&sid) { sig.push(Signal { name: "probe_hit_no_beacon", weight: w.probe_hit_no_beacon }); }
+        if self.agent_evidence(&sid) {
+            sig.push(Signal {
+                name: "probe_hit_no_beacon",
+                weight: w.probe_hit_no_beacon,
+            });
+        }
 
         let score = sig.iter().map(|s| s.weight).sum::<u32>().min(100);
-        let action = {
-            let th = &self.cfg.thresholds;
-            let sc = score.min(100);
-            if sc >= th.block { "block" }
-            else if sc >= th.trap { "trap" }
-            else if sc >= th.challenge {
-                // grace: session already passed PoW within 30 days -> downgrade to warn
-                let g = self.lock();
-                match g.sessions.get(&sid) { Some(st) if st.passed_until > now_s() => "warn", _ => "challenge" }
-            }
-            else if sc >= th.tarpit { "tarpit" }
-            else if sc >= th.warn { "warn" }
-            else { "allow" }
-        };
-        Verdict { score, action, signals: sig, session_id: sid }
+        let action = self.action_for(score, &sid);
+        Verdict {
+            score,
+            action,
+            signals: sig,
+            session_id: sid,
+        }
     }
 
     pub fn action_for(&self, score: u32, sid: &str) -> &'static str {
         let th = &self.cfg.thresholds;
         let s = score.min(100);
-        if s >= th.block { return "block"; }
-        if s >= th.trap { return "trap"; }
+        if s >= th.block {
+            return "block";
+        }
+        if s >= th.trap {
+            return "trap";
+        }
         if s >= th.challenge {
             // grace: session already passed PoW within 30 days -> downgrade to warn
-            if let Some(st) = self.lock().sessions.get(sid) { if st.passed_until > now_s() { return "warn"; } }
+            if let Some(st) = self.lock().sessions.get(sid) {
+                if st.passed_until > now_s() {
+                    return "warn";
+                }
+            }
             return "challenge";
         }
-        if s >= th.tarpit { return "tarpit"; }
-        if s >= th.warn { return "warn"; }
+        if s >= th.tarpit {
+            return "tarpit";
+        }
+        if s >= th.warn {
+            return "warn";
+        }
         "allow"
     }
 }
 
+fn header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    if let Some(v) = headers.get(name) {
+        return Some(v.as_str());
+    }
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn push_bounded<T>(v: &mut Vec<T>, item: T, max_len: usize) {
+    if v.len() >= max_len {
+        let drain_n = v.len() - max_len + 1;
+        v.drain(0..drain_n);
+    }
+    v.push(item);
+}
+
 fn cv(deltas: &[i64]) -> Option<f64> {
     let n = deltas.len();
-    if n < 2 { return None; }
+    if n < 2 {
+        return None;
+    }
     let mean = deltas.iter().sum::<i64>() as f64 / n as f64;
-    let var = deltas.iter().map(|d| (*d as f64 - mean).powi(2)).sum::<f64>() / n as f64;
+    let var = deltas
+        .iter()
+        .map(|d| (*d as f64 - mean).powi(2))
+        .sum::<f64>()
+        / n as f64;
     Some(var.sqrt() / mean.abs().max(1e-9))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test] fn action_boundaries() {
+
+    #[test]
+    fn action_boundaries() {
         let core = GuardCore::new(None);
         assert_eq!(core.action_for(19, "a"), "allow");
         assert_eq!(core.action_for(20, "a"), "warn");
@@ -286,13 +724,78 @@ mod tests {
         assert_eq!(core.action_for(75, "a"), "trap");
         assert_eq!(core.action_for(90, "a"), "block");
     }
-    #[test] fn sid_resolution() {
+
+    #[test]
+    fn sid_resolution() {
         let core = GuardCore::new(None);
         let mut h = HashMap::new();
         h.insert("cookie".into(), "guard_sid=abc123; other=x".into());
-        let ctx = Ctx { headers: &h, method: "GET", ua: "x", ip: "1.2.3.4", session: Some("explicit"), ja3_browser: None };
+        let ctx = Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "x",
+            ip: "1.2.3.4",
+            session: Some("explicit"),
+            ja3_browser: None,
+        };
         assert_eq!(core.resolve_sid(&ctx), "explicit");
-        let ctx2 = Ctx { headers: &h, method: "GET", ua: "x", ip: "1.2.3.4", session: None, ja3_browser: None };
+        let ctx2 = Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "x",
+            ip: "1.2.3.4",
+            session: None,
+            ja3_browser: None,
+        };
         assert_eq!(core.resolve_sid(&ctx2), "ck:abc123");
+    }
+
+    #[test]
+    fn probe_hit_records_and_triggers_evidence() {
+        let core = GuardCore::new(None);
+        let old_ts = now_ms().saturating_sub(core.cfg.evidence_grace_ms + 500);
+        assert!(core.note_probe_hit_at("sid-ev", "ptok1", old_ts));
+        assert!(core.agent_evidence("sid-ev"));
+
+        // Marking beacon clears agent evidence for that token
+        core.mark_beacons("sid-ev", &["ptok1".to_string()]);
+        assert!(!core.agent_evidence("sid-ev"));
+    }
+
+    #[test]
+    fn pow_challenge_is_single_use_and_grants_grace() {
+        let core = GuardCore::new(None);
+        let tok = core.pow_issue("sid-once", "/");
+        let mut nonce = None;
+        for i in 0..=500_000u32 {
+            let n = format!("{i:x}");
+            if core.pow_verify(&tok, &n) {
+                nonce = Some(n);
+                break;
+            }
+        }
+        let n = nonce.expect("nonce found");
+        // Replay must fail (challenge consumed)
+        assert!(!core.pow_verify(&tok, &n));
+        // Session now gets PoW grace (challenge downgraded to warn)
+        assert_eq!(core.action_for(65, "sid-once"), "warn");
+    }
+
+    #[test]
+    fn store_cleanup_evicts_expired_entries() {
+        let mut cfg = Config::default();
+        cfg.store.session_ttl_s = 10;
+        cfg.store.challenge_ttl_s = 10;
+        let core = GuardCore::new(Some(cfg));
+        core.touch_ts("old-sid");
+        let tok = core.pow_issue("old-sid", "/");
+        {
+            let mut g = core.lock();
+            g.sessions.get_mut("old-sid").unwrap().last_seen_s = now_s().saturating_sub(100);
+            g.challenges.get_mut(&tok).unwrap().created_s = now_s().saturating_sub(100);
+        }
+        core.cleanup_expired();
+        assert!(core.peek_session("old-sid").is_none());
+        assert!(!core.lock().challenges.contains_key(&tok));
     }
 }
