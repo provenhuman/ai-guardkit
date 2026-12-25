@@ -224,6 +224,8 @@ Measured locally against `target_app.py` + `guardkit` (`lab/guard.json`):
 
 ## Roadmap
 
+Upcoming work (consent & AI usage notice layer, HTTPS upstream, MCP `2026-07-28` support, realistic evasion lab, and more) is tracked in [ROADMAP.md](ROADMAP.md). Completed milestones:
+
 - [x] **G1:** Layer-0 TLS termination (`rustls` + pre-handshake `ClientHello` capture) and FoxIO JA4 fingerprinting
 - [x] **G2:** O(1)-memory streaming HTML trap injection (`HtmlStreamInjector` + `StreamingTrapBody`)
 - [x] **G3:** False-positive downgrade rules (PoW grace, IP/CIDR/path/UA allowlists) and Prometheus/JSON observability

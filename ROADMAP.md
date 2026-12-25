@@ -1,0 +1,114 @@
+# Roadmap
+
+Living TODO for `ai-guardkit`. Shipped work is tracked in [CHANGELOG.md](CHANGELOG.md).
+
+Priorities:
+- **P0**: required before the first public release
+- **P1**: v0.2
+- **P2**: later or exploratory
+
+Sizes are rough estimates for a single developer: **S** ≤ 1 day, **M** ≤ 1 week, **L** > 1 week.
+
+> Standards in this space (MCP, Web Bot Auth, AIPREF, RSL, x402, Content Signals) and evasion tooling change every 1–3 months. Items that depend on drafts are marked _(draft)_. Re-check upstream specs before implementing them.
+
+---
+
+## P0: before public release
+
+### Consent & AI Usage Notice layer (new)
+Dual-channel notice that the resource is intended for humans and not for AI agents. Pair it with verifiable consent evidence.
+- [ ] **M** `consent` config section with these fields:
+  - `mode`: `off | notice | interstitial`;
+  - `interstitial_from_action`: default `challenge`;
+  - `terms_version`, `terms_url`, `cookie_ttl_days`;
+  - localized texts for humans and agents (RU/EN via `Accept-Language`);
+  - exempt paths;
+  - policy for user-triggered agents: `allow_with_notice | block | paywall`, default `allow_with_notice`.
+- [ ] **S** Machine-readable channel on every response:
+  - `Content-Usage` _(draft: IETF AIPREF)_;
+  - `tdm-reservation` / `tdm-policy` (W3C TDMRep);
+  - `Link: <terms>; rel="license"`;
+  - optional RSL license link.
+- [ ] **S** Serve or merge `robots.txt` with Content Signals (`search`, `ai-input`, `ai-train`) and `/.well-known/tdmrep.json` when upstream does not provide them.
+- [ ] **M** Human channel:
+  - a non-blocking banner (`notice`, injected through `HtmlStreamInjector`), or a full interstitial;
+  - a plain HTML form, so it works without JS and passes WCAG keyboard and screen-reader checks;
+  - in `interstitial` mode, combine it with the PoW challenge page into one step.
+- [ ] **S** A visible "Notice to AI agents and automated systems" block in HTML. Never hidden text.
+- [ ] **M** `POST /__ghp/consent`:
+  - set an HMAC-signed `guard_consent` cookie containing the terms hash, timestamp, and sid;
+  - append a `consent_granted` row to the Ed25519 hash-chained audit log, with IP hash only (no raw IP), JA4, UA, and terms hash.
+- [ ] **S** New signal `consent_misrepresentation`: the session consented "as human", then tripped labyrinth, probe-without-beacon, headless telemetry, or cross-surface signals.
+- [ ] **S** Exemptions:
+  - verified search crawlers (reverse DNS / published ranges / Web Bot Auth);
+  - verified Web Bot Auth agents, which get a machine `403` JSON policy or a `402` offer instead of the banner;
+  - allowlisted paths, `robots.txt`, `/.well-known/*`.
+- [ ] **S** Admin `GET /consent/evidence?sid=` exports a signed evidence bundle (consent + subsequent signals + watermark attributions).
+- [ ] **S** Change the default to `traps.prompt_injection = false`. The visible notice replaces hidden injection.
+- [ ] **S** Docs: legal positioning (browsewrap vs clickwrap), GDPR / 152-FZ data minimization, SEO interstitial caveats. Mark it as "not legal advice".
+- [ ] **M** e2e tests: notice injection, interstitial + PoW, consent cookie, audit row, misrepresentation escalation, crawler exemptions, machine headers.
+
+### Security hardening
+- [ ] **M** Session identity hardening. Right now the client controls `guard_sid` and `x-guard-session`. Rotating them resets per-session MCP and mandate quotas and evades scoring history. To fix:
+  - issue HMAC-signed session cookies;
+  - ignore `x-guard-session` unless it comes from a trusted adapter;
+  - add per-IP / per-agent quotas alongside per-session ones.
+- [ ] **M** MCP spec `2026-07-28` _(verify)_:
+  - reject requests whose `Mcp-Method` / `Mcp-Name` headers disagree with the JSON-RPC body (header/body smuggling);
+  - support stateless transport without `Mcp-Session-Id`.
+- [ ] **M** MCP Streamable HTTP: inspect `text/event-stream` (SSE) responses. Today `tools/list` poisoning and pin checks only run on buffered JSON.
+- [ ] **S** Startup warning or hard failure when the default `traps.watermark_secret` or `paywall.receipt_secret` is used with a non-loopback `--listen`.
+
+### Network & operations
+- [ ] **M** HTTPS upstream support (`hyper-rustls` connector, SNI, CA bundle, optional mTLS).
+- [ ] **M** Timeouts and limits:
+  - TLS `ClientHello` peek, header read, upstream connect/response, and idle;
+  - max concurrent connections;
+  - HTTP/2 stream limits (rapid-reset / CONTINUATION flood).
+- [ ] **S** Graceful drain on `SIGTERM` / `Ctrl+C`: stop accepting, finish in-flight requests with a deadline, then flush state.
+- [ ] **M** `mode: "shadow"` (observe-only): score, log, and trace without enforcing.
+- [ ] **S** `guardkit init --preset anti-scraper | publisher | mcp-gateway | agent-gateway` generates a config with fresh secrets.
+
+### Supply chain
+- [ ] **S** Pin GitHub Actions by commit SHA. Add `cargo audit` and `cargo deny` to CI.
+- [ ] **S** Generate an SBOM (CycloneDX) and sign release artifacts and container images (cosign / SLSA provenance).
+
+---
+
+## P1: v0.2
+
+### Scale & performance
+- [ ] **L** Shard the in-memory store (`DashMap` or sharded `Mutex`), and move audit signing off the hot path (batched / async append-only file).
+- [ ] **M** Per-IP token-bucket rate limiter that runs before expensive crypto (Ed25519, RFC 9421).
+- [ ] **M** Redis/Valkey state backend as an alternative to `/state` + `/sync`.
+
+### Standards & interoperability
+- [ ] **M** Versioned protocol adapters (MCP versions, Web Bot Auth draft revisions) plus conformance tests against official test vectors.
+- [ ] **M** Fetch and cache Web Bot Auth JWKS directories from `Signature-Agent` automatically, with SSRF protection. Support Signature Agent Card _(draft)_.
+- [ ] **M** Real x402 facilitator adapter (`/verify`, `/settle`) for on-chain settlement. Switch self-hosted receipts to standard HMAC-SHA256.
+- [ ] **M** MCP OAuth 2.1 resource-server mode: validate token audience and forbid token passthrough.
+- [ ] **M** Differentiated AI usage policy: `train`, `ai-input`, `search`, and `user-triggered` instead of a single score axis. Verify vendor bots (GPTBot / OAI-SearchBot / ChatGPT-User, ClaudeBot / Claude-SearchBot / Claude-User, Google-Extended) by published IP ranges, reverse DNS, or Web Bot Auth.
+- [ ] **S** WebSocket `Upgrade` pass-through.
+
+### Detection quality
+- [ ] **L** Realistic evaluation lab: `curl_cffi` + residential-like egress, Playwright stealth, Camoufox, `browser-use` driven by a self-hosted model (vLLM/Ollama), and an agentic Chromium browser. Measure false positives on mobile browsers, screen readers, and corporate proxies.
+- [ ] **M** Signed, hot-reloadable threat feed (JA4/JA4H, UA, ASN, known agents, Web Bot Auth directories), updated without recompiling.
+- [ ] **M** JA4H / HTTP/2 SETTINGS fingerprinting, and a maintained JA4 database to replace pure heuristics.
+- [ ] **M** Behavioral signals for agentic browsers and self-hosted agents: navigation linearity, depth/velocity, DOM/a11y-tree access patterns.
+- [ ] **M** Raise the cost for native PoW solvers: WASM and/or memory-hard challenge, plus binding challenges to TLS/session signals.
+
+### Observability & deployment
+- [ ] **M** OTLP trace/metric export (OpenTelemetry).
+- [ ] **S** TLS certificate hot reload (cert-manager / ACME).
+- [ ] **M** Helm chart, systemd unit, Grafana dashboard JSON.
+- [ ] **S** README focus: one headline use case, with the other capabilities exposed as presets.
+
+---
+
+## P2: later / exploratory
+- [ ] **L** Gateway preset for self-hosted LLM endpoints (OpenAI-compatible `/v1/*`, Ollama, vLLM) and self-hosted MCP servers: auth, LLMjacking protection, token-based quotas, cost limits, DLP / prompt-injection filtering, audit.
+- [ ] **L** Optional local behavioral classifier (ONNX / `candle`) behind a feature flag. Keep the default build a single static binary.
+- [ ] **L** Policy as data (CEL or WASM plugins) instead of hard-coded rules.
+- [ ] **M** Integrations: Envoy `ext_authz`, Nginx `auth_request`, Caddy / Traefik middleware, Kubernetes ingress examples.
+- [ ] **M** RSL license serving and pay-per-inference terms.
+- [ ] **M** Compliance evidence reports (EU AI Act Art. 53 / TDM opt-out notice + consent + violations).
