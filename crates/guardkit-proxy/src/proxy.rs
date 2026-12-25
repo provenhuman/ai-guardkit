@@ -81,6 +81,7 @@ pub struct ConnTlsMeta {
     pub reason: &'static str,
     pub sni: Option<String>,
     pub alpn: Option<String>,
+    pub negotiated_alpn: Option<String>,
 }
 
 fn full_body(b: impl Into<Bytes>) -> ProxyBody {
@@ -464,6 +465,21 @@ fn build_upstream_request(
     parts.headers.remove("x-guard-action");
     parts.headers.remove("x-guard-agent");
     parts.headers.remove("x-guard-unknowns");
+    parts.headers.remove("x-guard-proto");
+
+    let proto_label = match parts.version {
+        hyper::Version::HTTP_2 => "h2",
+        hyper::Version::HTTP_3 => "h3",
+        hyper::Version::HTTP_10 => "http/1.0",
+        _ => "http/1.1",
+    };
+    parts.headers.insert(
+        HeaderName::from_static("x-guard-proto"),
+        HeaderValue::from_static(proto_label),
+    );
+
+    // Upstream HTTP connector speaks HTTP/1.1; normalize HTTP/2 client requests before forwarding.
+    parts.version = hyper::Version::HTTP_11;
 
     if let Some(auth) = target_uri.authority() {
         if let Ok(host_val) = HeaderValue::from_str(auth.as_str()) {

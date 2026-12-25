@@ -110,8 +110,8 @@ pub fn build_tls_acceptor_from_pem(
         .with_single_cert(certs, key)
         .map_err(|e| format!("rustls cert/key mismatch: {e}"))?;
 
-    // Negotiate HTTP/1.1 after TLS handshake (JA4 captures client's full offered ALPN list first).
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // Negotiate HTTP/2 (preferred) or HTTP/1.1; hyper auto::Builder serves both seamlessly.
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
@@ -133,6 +133,7 @@ pub async fn accept_with_ja4(
         reason: cls.reason,
         sni: info.sni,
         alpn: info.alpn,
+        negotiated_alpn: None,
     });
 
     let prefixed = PrefixedStream::new(buf, sock);
@@ -140,6 +141,18 @@ pub async fn accept_with_ja4(
         .await
         .map_err(|_| "TLS handshake timeout".to_string())?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
+
+    let negotiated_alpn = tls_stream
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(str::to_string);
+
+    let meta = meta.map(|mut m| {
+        m.negotiated_alpn = negotiated_alpn;
+        m
+    });
 
     Ok((tls_stream, meta))
 }

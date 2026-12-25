@@ -70,7 +70,13 @@ async fn spawn_header_echo_upstream() -> SocketAddr {
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("")
                                 .to_string();
-                            let body = format!("ja4={ja4}|browser={is_browser}|score={score}");
+                            let proto = req
+                                .headers()
+                                .get("x-guard-proto")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let body = format!("ja4={ja4}|browser={is_browser}|score={score}|proto={proto}");
                             Ok::<_, std::convert::Infallible>(
                                 Response::builder()
                                     .status(StatusCode::OK)
@@ -164,17 +170,19 @@ async fn tls_rustls_client_is_fingerprinted_with_ja4_and_flagged_as_non_browser(
     let (status, body) = https_get(proxy_addr, &cert, "/").await;
     assert_eq!(status, StatusCode::OK);
 
-    // Parse echoed `ja4=...|browser=...|score=...`
+    // Parse echoed `ja4=...|browser=...|score=...|proto=...`
     let parts: Vec<&str> = body.split('|').collect();
-    assert_eq!(parts.len(), 3, "unexpected upstream echo: {body}");
+    assert_eq!(parts.len(), 4, "unexpected upstream echo: {body}");
     let ja4 = parts[0].strip_prefix("ja4=").unwrap();
     let browser = parts[1].strip_prefix("browser=").unwrap();
     let score = parts[2].strip_prefix("score=").unwrap();
+    let proto = parts[3].strip_prefix("proto=").unwrap();
 
     // Must be a real 36-char FoxIO JA4 for TLS 1.3 + domain SNI + http/1.1 ALPN
     assert_eq!(ja4.len(), 36, "invalid JA4 length: {ja4}");
     assert!(ja4.starts_with("t13d"), "expected TLS 1.3 domain SNI JA4, got {ja4}");
     assert!(ja4[8..10].eq("h1"), "expected h1 ALPN in JA4_a, got {ja4}");
+    assert_eq!(proto, "http/1.1");
     // rustls ClientHello fails browser heuristic -> triggers ja4_mismatch (weight 15)
     assert_eq!(browser, "false");
     assert_eq!(score, "15");
@@ -200,4 +208,56 @@ async fn tls_non_browser_ja4_can_block_even_with_spoofed_browser_headers() {
 
     let (status, _body) = https_get(proxy_addr, &cert, "/").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn tls_http2_alpn_negotiation_and_ja4_work() {
+    let cert = generate_test_cert();
+    let upstream = spawn_header_echo_upstream().await;
+    let proxy_addr = spawn_tls_proxy(upstream, &cert, None).await;
+
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.cert_der.clone()).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut client_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let server_name = ServerName::try_from("localhost".to_string()).unwrap();
+    let tls = connector.connect(server_name, tcp).await.unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .uri("https://localhost/")
+        .header(
+            header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0",
+        )
+        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header("sec-fetch-mode", "navigate")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let res = sender.send_request(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body =
+        String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(body.contains("proto=h2"), "expected proto=h2, got {body}");
+    assert!(
+        body.contains("ja4=t13d") && body.contains("h2_"),
+        "expected h2 JA4, got {body}"
+    );
 }
