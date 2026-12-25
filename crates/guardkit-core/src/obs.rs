@@ -167,23 +167,23 @@ pub fn normalize_path(raw: &str) -> String {
 
 fn decode_traversal_pct(raw: &str) -> String {
     let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
                 let decoded = (hi << 4) | lo;
                 if matches!(decoded, b'.' | b'/' | b'\\' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'~') {
-                    out.push(decoded as char);
+                    out.push(decoded);
                     i += 3;
                     continue;
                 }
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -249,6 +249,7 @@ mod tests {
         assert_eq!(normalize_path("/mcp/%2e/call"), "/mcp/call");
         assert_eq!(normalize_path("/healthz/..%2fadmin"), "/admin");
         assert_eq!(normalize_path("/a/b/../../.."), "/");
+        assert_eq!(normalize_path("/статья/обзор/../финал"), "/статья/финал");
     }
 
     #[test]

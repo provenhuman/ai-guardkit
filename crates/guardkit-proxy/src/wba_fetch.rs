@@ -5,11 +5,13 @@
 //! - Strict `https://` scheme (unless `allow_insecure_loopback_fetch` is explicitly enabled for tests)
 //! - Optional `allowed_agent_hosts` hostname allowlist
 //! - Pre-connect DNS resolution check rejecting loopback, RFC 1918 private, link-local,
-//!   CGNAT, and multicast IPv4/IPv6 ranges (SSRF protection)
+//!   CGNAT, and multicast IPv4/IPv6 ranges — AND pinning the TCP connection directly to the
+//!   validated `SocketAddr` (eliminating DNS-rebinding TOCTOU!)
+//! - Bounded dynamic key registration (`register_jwk_directory_dynamic`)
 //! - Positive & negative TTL caching so attackers cannot amplify outbound fetches
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,9 +20,9 @@ use guardkit_core::web_bot_auth::{parse_signature_agent_url, WebBotAuthCfg};
 use guardkit_core::{now_s, GuardCore};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{header, Request, Uri};
-use hyper_util::client::legacy::Client;
-
-use crate::upstream::UpstreamConnector;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 
 const MAX_JWKS_BODY_BYTES: usize = 64 * 1024;
 const NEGATIVE_CACHE_TTL_S: u64 = 60;
@@ -93,10 +95,10 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 /// Attempt to dynamically fetch and register a Web Bot Auth JWKS directory from `Signature-Agent`.
+/// Connects directly to the validated `SocketAddr` to eliminate DNS-rebinding TOCTOU.
 /// Returns `true` if at least one new key was registered (caller should retry verification once).
 pub async fn maybe_fetch_directory(
     cache: &WbaDirectoryCache,
-    client: &Client<UpstreamConnector, Full<Bytes>>,
     core: &GuardCore,
     cfg: &WebBotAuthCfg,
     raw_signature_agent: &str,
@@ -121,7 +123,10 @@ pub async fn maybe_fetch_directory(
         cache.mark(url, NEGATIVE_CACHE_TTL_S);
         return false;
     }
-    let Some(host) = uri.host().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string()) else {
+    let Some(host) = uri
+        .host()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string())
+    else {
         cache.mark(url, NEGATIVE_CACHE_TTL_S);
         return false;
     };
@@ -161,40 +166,34 @@ pub async fn maybe_fetch_directory(
         return false;
     }
 
-    let mut rb = Request::builder()
-        .method("GET")
-        .uri(uri.clone())
-        .header(
-            header::ACCEPT,
-            "application/http-message-signatures-directory+json, application/jwk-set+json, application/json",
-        );
-    if let Some(auth) = uri.authority() {
-        rb = rb.header(header::HOST, auth.as_str());
-    }
-    let Ok(req) = rb.body(Full::new(Bytes::new())) else {
-        cache.mark(url, NEGATIVE_CACHE_TTL_S);
-        return false;
-    };
+    // Pin TCP connect directly to the first validated SocketAddr (no second DNS lookup!)
+    let target_addr = resolved[0];
+    let path_and_query = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/.well-known/http-message-signatures-directory");
+    let host_header = uri
+        .authority()
+        .map(|a| a.as_str().to_string())
+        .unwrap_or_else(|| host.clone());
 
-    let res = match tokio::time::timeout(Duration::from_secs(3), client.request(req)).await {
-        Ok(Ok(r)) if r.status().is_success() => r,
-        _ => {
-            cache.mark(url, NEGATIVE_CACHE_TTL_S);
-            return false;
-        }
-    };
-    let Ok(col) = Limited::new(res.into_body(), MAX_JWKS_BODY_BYTES)
-        .collect()
-        .await
+    let Some(body_bytes) = tokio::time::timeout(
+        Duration::from_secs(3),
+        fetch_pinned_http1(target_addr, &host, &host_header, path_and_query, is_https),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
     else {
         cache.mark(url, NEGATIVE_CACHE_TTL_S);
         return false;
     };
-    let body_str = String::from_utf8_lossy(&col.to_bytes()).into_owned();
+
+    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
     let policy = cfg.auto_fetch_default_policy.as_str();
     match core
         .lock_web_bot_auth()
-        .register_jwk_directory(&body_str, &host, policy)
+        .register_jwk_directory_dynamic(&body_str, &host, policy)
     {
         Ok(ids) if !ids.is_empty() => {
             cache.mark(url, cfg.directory_cache_ttl_s.max(60));
@@ -205,6 +204,91 @@ pub async fn maybe_fetch_directory(
             false
         }
     }
+}
+
+async fn fetch_pinned_http1(
+    addr: SocketAddr,
+    sni_host: &str,
+    host_header: &str,
+    path_and_query: &str,
+    is_https: bool,
+) -> Result<Bytes, String> {
+    let tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("tcp connect: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    if is_https {
+        #[cfg(feature = "tls")]
+        {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+            let server_name = rustls::pki_types::ServerName::try_from(sni_host.to_string())
+                .map_err(|_| "invalid SNI host".to_string())?;
+            let tls_stream = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| format!("tls connect: {e}"))?;
+            send_http1_get(tls_stream, host_header, path_and_query).await
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = sni_host;
+            Err("https JWKS fetch requires tls feature".into())
+        }
+    } else {
+        send_http1_get(tcp, host_header, path_and_query).await
+    }
+}
+
+async fn send_http1_get<S>(
+    io: S,
+    host_header: &str,
+    path_and_query: &str,
+) -> Result<Bytes, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+        .await
+        .map_err(|e| format!("http1 handshake: {e}"))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::builder()
+        .method("GET")
+        .uri(path_and_query)
+        .header(header::HOST, host_header)
+        .header(
+            header::ACCEPT,
+            "application/http-message-signatures-directory+json, application/jwk-set+json, application/json",
+        )
+        .header(header::CONNECTION, "close")
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| format!("request build: {e}"))?;
+
+    let res = sender
+        .send_request(req)
+        .await
+        .map_err(|e| format!("http1 send: {e}"))?;
+    if !res.status().is_success() {
+        return Err(format!("non-2xx status {}", res.status()));
+    }
+    let col = Limited::new(res.into_body(), MAX_JWKS_BODY_BYTES)
+        .collect()
+        .await
+        .map_err(|_| "body limit or io error".to_string())?;
+    Ok(col.to_bytes())
 }
 
 #[cfg(test)]

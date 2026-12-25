@@ -160,24 +160,22 @@ impl PaywallEngine {
         self.check_payment_with_sid(cfg, path, headers, verified_operator, None)
     }
 
-    /// Same as `check_payment`, also checking prepaid credit balances held by `session_id`
-    /// (populated via hybrid `POST /__ghp/topup`).
-    pub fn check_payment_with_sid(
+    /// Check free-path rules and prepaid credit balance without evaluating or rejecting
+    /// `PAYMENT-SIGNATURE` headers (used before calling an external x402 facilitator so valid
+    /// external payments do not log a false local rejection).
+    pub fn check_free_or_prepaid(
         &mut self,
         cfg: &PaywallCfg,
         path: &str,
-        headers: &HashMap<String, String>,
         verified_operator: Option<&str>,
         session_id: Option<&str>,
-    ) -> PaywallOutcome {
+    ) -> Option<PaywallOutcome> {
         if path_matches_any(path, &cfg.free_paths) {
-            return PaywallOutcome::Free;
+            return Some(PaywallOutcome::Free);
         }
         if !cfg.protected_paths.is_empty() && !path_matches_any(path, &cfg.protected_paths) {
-            return PaywallOutcome::Free;
+            return Some(PaywallOutcome::Free);
         }
-
-        // 1) Check prepaid credit balance for a verified operator OR a topped-up session ID
         for candidate in [verified_operator, session_id].into_iter().flatten() {
             if let Some(bal) = self.credits.get_mut(candidate) {
                 if *bal > 0 {
@@ -192,13 +190,29 @@ impl PaywallEngine {
                         "resource": path,
                     })
                     .to_string();
-                    return PaywallOutcome::Paid {
+                    return Some(PaywallOutcome::Paid {
                         payer: candidate.to_string(),
                         settled_via: "prepaid_credits",
                         payment_response_b64: base64_std_encode(resp_json.as_bytes()),
-                    };
+                    });
                 }
             }
+        }
+        None
+    }
+
+    /// Same as `check_payment`, also checking prepaid credit balances held by `session_id`
+    /// (populated via hybrid `POST /__ghp/topup`).
+    pub fn check_payment_with_sid(
+        &mut self,
+        cfg: &PaywallCfg,
+        path: &str,
+        headers: &HashMap<String, String>,
+        verified_operator: Option<&str>,
+        session_id: Option<&str>,
+    ) -> PaywallOutcome {
+        if let Some(out) = self.check_free_or_prepaid(cfg, path, verified_operator, session_id) {
+            return out;
         }
 
         // 2) Check x402 `PAYMENT-SIGNATURE` (or legacy `X-Payment`) header

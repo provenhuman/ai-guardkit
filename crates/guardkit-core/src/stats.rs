@@ -1,0 +1,146 @@
+//! Observability counters and Prometheus 0.0.4 exposition rendering for `guardkit-core`.
+
+use std::collections::HashMap;
+
+use serde::Serialize;
+
+#[derive(Default, Clone, Debug)]
+pub struct Stats {
+    pub requests_total: u64,
+    pub allowlisted_total: u64,
+    pub actions: HashMap<String, u64>,
+    pub signals: HashMap<String, u64>,
+    pub pow_issued: u64,
+    pub pow_passed: u64,
+    pub pow_failed: u64,
+    pub labyrinth_pages_served: u64,
+    pub watermarks_issued: u64,
+    pub mandate_allowed: u64,
+    pub mandate_denied: u64,
+    pub web_bot_verified: u64,
+    pub web_bot_rejected: u64,
+    pub paywall_challenged: u64,
+    pub paywall_paid: u64,
+    pub mcp_calls_allowed: u64,
+    pub mcp_calls_blocked: u64,
+    pub mcp_poisoning_detected: u64,
+    pub consent_granted: u64,
+    pub consent_misrepresented: u64,
+    pub rate_limited_total: u64,
+    pub ja4_counts: HashMap<String, u64>,
+}
+
+/// Serializable point-in-time snapshot of GuardCore observability metrics.
+#[derive(Clone, Debug, Serialize)]
+pub struct StatsSnapshot {
+    pub requests_total: u64,
+    pub allowlisted_total: u64,
+    pub actions: HashMap<String, u64>,
+    pub signals: HashMap<String, u64>,
+    pub pow_issued: u64,
+    pub pow_passed: u64,
+    pub pow_failed: u64,
+    pub labyrinth_pages_served: u64,
+    pub watermarks_issued: u64,
+    pub mandate_allowed: u64,
+    pub mandate_denied: u64,
+    pub web_bot_verified: u64,
+    pub web_bot_rejected: u64,
+    pub paywall_challenged: u64,
+    pub paywall_paid: u64,
+    pub mcp_calls_allowed: u64,
+    pub mcp_calls_blocked: u64,
+    pub mcp_poisoning_detected: u64,
+    pub consent_granted: u64,
+    pub consent_misrepresented: u64,
+    pub rate_limited_total: u64,
+    pub active_sessions: usize,
+    pub active_challenges: usize,
+    pub stored_attributions: usize,
+    pub audit_rows: usize,
+    pub top_ja4: Vec<(String, u64)>,
+}
+
+impl StatsSnapshot {
+    /// Render metrics in Prometheus text exposition format (0.0.4).
+    pub fn to_prometheus(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = writeln!(out, "# HELP guardkit_requests_total Total inspected HTTP requests.");
+        let _ = writeln!(out, "# TYPE guardkit_requests_total counter");
+        let _ = writeln!(out, "guardkit_requests_total {}", self.requests_total);
+
+        let _ = writeln!(out, "# HELP guardkit_allowlisted_total Requests bypassed via allowlist.");
+        let _ = writeln!(out, "# TYPE guardkit_allowlisted_total counter");
+        let _ = writeln!(out, "guardkit_allowlisted_total {}", self.allowlisted_total);
+
+        let _ = writeln!(out, "# HELP guardkit_actions_total Verdicts by action.");
+        let _ = writeln!(out, "# TYPE guardkit_actions_total counter");
+        for action in ["allow", "warn", "tarpit", "challenge", "paywall", "trap", "block"] {
+            let v = self.actions.get(action).copied().unwrap_or(0);
+            let _ = writeln!(out, "guardkit_actions_total{{action=\"{action}\"}} {v}");
+        }
+
+        let _ = writeln!(out, "# HELP guardkit_signals_total Triggered detection signals.");
+        let _ = writeln!(out, "# TYPE guardkit_signals_total counter");
+        let mut sigs: Vec<(&String, &u64)> = self.signals.iter().collect();
+        sigs.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, v) in sigs {
+            let _ = writeln!(out, "guardkit_signals_total{{signal=\"{name}\"}} {v}");
+        }
+
+        let _ = writeln!(out, "# HELP guardkit_pow_total Proof-of-Work challenge counters.");
+        let _ = writeln!(out, "# TYPE guardkit_pow_total counter");
+        let _ = writeln!(out, "guardkit_pow_total{{result=\"issued\"}} {}", self.pow_issued);
+        let _ = writeln!(out, "guardkit_pow_total{{result=\"passed\"}} {}", self.pow_passed);
+        let _ = writeln!(out, "guardkit_pow_total{{result=\"failed\"}} {}", self.pow_failed);
+
+        let _ = writeln!(out, "# HELP guardkit_labyrinth_pages_total Synthetic labyrinth pages served.");
+        let _ = writeln!(out, "# TYPE guardkit_labyrinth_pages_total counter");
+        let _ = writeln!(out, "guardkit_labyrinth_pages_total {}", self.labyrinth_pages_served);
+
+        let _ = writeln!(out, "# HELP guardkit_watermarks_issued_total Per-session watermarks embedded.");
+        let _ = writeln!(out, "# TYPE guardkit_watermarks_issued_total counter");
+        let _ = writeln!(out, "guardkit_watermarks_issued_total {}", self.watermarks_issued);
+
+        let _ = writeln!(out, "# HELP guardkit_mandate_total Ed25519 agent mandate evaluations.");
+        let _ = writeln!(out, "# TYPE guardkit_mandate_total counter");
+        let _ = writeln!(out, "guardkit_mandate_total{{result=\"allowed\"}} {}", self.mandate_allowed);
+        let _ = writeln!(out, "guardkit_mandate_total{{result=\"denied\"}} {}", self.mandate_denied);
+
+        let _ = writeln!(out, "# HELP guardkit_web_bot_auth_total RFC 9421 Web Bot Auth evaluations.");
+        let _ = writeln!(out, "# TYPE guardkit_web_bot_auth_total counter");
+        let _ = writeln!(out, "guardkit_web_bot_auth_total{{result=\"verified\"}} {}", self.web_bot_verified);
+        let _ = writeln!(out, "guardkit_web_bot_auth_total{{result=\"rejected\"}} {}", self.web_bot_rejected);
+
+        let _ = writeln!(out, "# HELP guardkit_paywall_total HTTP 402 / x402 paywall counters.");
+        let _ = writeln!(out, "# TYPE guardkit_paywall_total counter");
+        let _ = writeln!(out, "guardkit_paywall_total{{result=\"challenged\"}} {}", self.paywall_challenged);
+        let _ = writeln!(out, "guardkit_paywall_total{{result=\"paid\"}} {}", self.paywall_paid);
+
+        let _ = writeln!(out, "# HELP guardkit_mcp_total MCP Security Gateway inspection counters.");
+        let _ = writeln!(out, "# TYPE guardkit_mcp_total counter");
+        let _ = writeln!(out, "guardkit_mcp_total{{result=\"allowed\"}} {}", self.mcp_calls_allowed);
+        let _ = writeln!(out, "guardkit_mcp_total{{result=\"blocked\"}} {}", self.mcp_calls_blocked);
+        let _ = writeln!(out, "guardkit_mcp_total{{result=\"poisoning_detected\"}} {}", self.mcp_poisoning_detected);
+
+        let _ = writeln!(out, "# HELP guardkit_consent_total Explicit human consent & misrepresentation counters.");
+        let _ = writeln!(out, "# TYPE guardkit_consent_total counter");
+        let _ = writeln!(out, "guardkit_consent_total{{result=\"granted\"}} {}", self.consent_granted);
+        let _ = writeln!(out, "guardkit_consent_total{{result=\"misrepresented\"}} {}", self.consent_misrepresented);
+
+        let _ = writeln!(out, "# HELP guardkit_rate_limited_total Requests rejected by per-IP token-bucket rate limiter.");
+        let _ = writeln!(out, "# TYPE guardkit_rate_limited_total counter");
+        let _ = writeln!(out, "guardkit_rate_limited_total {}", self.rate_limited_total);
+
+        let _ = writeln!(out, "# HELP guardkit_active_sessions Active tracked sessions in memory.");
+        let _ = writeln!(out, "# TYPE guardkit_active_sessions gauge");
+        let _ = writeln!(out, "guardkit_active_sessions {}", self.active_sessions);
+
+        let _ = writeln!(out, "# HELP guardkit_active_challenges Active pending PoW challenges.");
+        let _ = writeln!(out, "# TYPE guardkit_active_challenges gauge");
+        let _ = writeln!(out, "guardkit_active_challenges {}", self.active_challenges);
+
+        out
+    }
+}

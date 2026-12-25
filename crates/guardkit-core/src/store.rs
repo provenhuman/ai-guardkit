@@ -1,0 +1,174 @@
+//! Session store, bounded O(N) hysteresis eviction, and portable `StateSnapshot` types.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::StoreCfg;
+use crate::stats::Stats;
+use crate::{consent, watermark};
+
+pub(crate) const MAX_TS_PER_SESSION: usize = 32;
+pub(crate) const MAX_TOKENS_PER_SESSION: usize = 64;
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub ts: Vec<u64>,               // ms timestamps (uniform-jitter detection)
+    pub hits: HashMap<String, u64>, // probe token -> last hit ms
+    pub beacons: Vec<String>,       // beaconed tokens from the JS shim
+    pub issued: Vec<String>,        // probe tokens issued on html pages
+    pub passed_until: u64,          // PoW grace expiry (unix seconds)
+    pub last_seen_s: u64,           // unix seconds of last activity (for TTL eviction)
+    pub labyrinth_hits: u32,        // hits to hidden AI labyrinth honeypot routes
+    pub automated_js: bool,         // JS beacon reported webdriver / headless browser signals
+    pub clock_skew_js: bool,        // JS beacon timing contradicted server clock or rAF rendering
+    pub last_ja4: Option<String>,   // last observed JA4 fingerprint on this session
+    pub cross_surface_hits: u32,    // probe/beacon/labyrinth token used from a different session/IP (G6)
+    pub consent_granted_s: u64,     // unix seconds when visitor explicitly confirmed human consent
+    pub recent_paths: Vec<(u64, String)>, // (ts_ms, content path) for agentic navigation velocity detection
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Challenge {
+    pub diff: u32,
+    pub path: String,
+    pub sid: String,
+    pub created_s: u64,
+}
+
+/// Maps an issued probe token or labyrinth seed back to the originating session (Gap G6).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TokenOwner {
+    pub sid: String,
+    pub issued_s: u64,
+    #[serde(default)]
+    pub issued_ms: u64,
+}
+
+/// Portable snapshot of GuardCore state for persistence (`--state-file`) and multi-node sync (`/sync`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StateSnapshot {
+    pub sessions: HashMap<String, Session>,
+    pub challenges: HashMap<String, Challenge>,
+    pub attributions: HashMap<String, watermark::AttributionRecord>,
+    pub consents: HashMap<String, consent::ConsentRecord>,
+    pub probe_owners: HashMap<String, TokenOwner>,
+    pub labyrinth_owners: HashMap<String, TokenOwner>,
+    pub paywall_credits: HashMap<String, u64>,
+    pub mcp_tool_pins: HashMap<String, String>,
+    pub mandate_usage: HashMap<String, (u64, bool)>,
+}
+
+#[derive(Default)]
+pub struct Store {
+    pub sessions: HashMap<String, Session>,
+    pub challenges: HashMap<String, Challenge>,
+    pub attributions: HashMap<String, watermark::AttributionRecord>,
+    pub consents: HashMap<String, consent::ConsentRecord>,
+    pub probe_owners: HashMap<String, TokenOwner>,
+    pub labyrinth_owners: HashMap<String, TokenOwner>,
+    pub stats: Stats,
+    pub(crate) ops: u64,
+}
+
+impl Store {
+    pub(crate) fn maybe_cleanup(&mut self, cfg: &StoreCfg, consent_ttl_days: u64, now: u64) {
+        self.ops = self.ops.wrapping_add(1);
+        if self.ops % 256 == 0
+            || self.sessions.len() > cfg.max_sessions
+            || self.challenges.len() > cfg.max_challenges
+            || self.consents.len() > cfg.max_sessions.max(1024)
+        {
+            self.cleanup(cfg, consent_ttl_days, now);
+        }
+    }
+
+    pub(crate) fn cleanup(&mut self, cfg: &StoreCfg, consent_ttl_days: u64, now: u64) {
+        let sttl = cfg.session_ttl_s;
+        self.sessions.retain(|_, st| {
+            let active = now.saturating_sub(st.last_seen_s) <= sttl;
+            let has_grace = st.passed_until > now;
+            active || has_grace
+        });
+
+        let cttl = cfg.challenge_ttl_s;
+        self.challenges
+            .retain(|_, ch| now.saturating_sub(ch.created_s) <= cttl);
+
+        self.attributions
+            .retain(|_, rec| now.saturating_sub(rec.issued_s) <= sttl.max(86400));
+
+        let consent_ttl_s = consent_ttl_days.max(1).saturating_mul(86_400);
+        self.consents
+            .retain(|_, rec| now.saturating_sub(rec.granted_s) <= consent_ttl_s);
+
+        // Hysteresis eviction (15% headroom) using O(N) select_nth_unstable_by_key to prevent
+        // repeated full sorts on every request under unique-IP floods.
+        evict_with_hysteresis(&mut self.attributions, cfg.max_sessions, |r| r.issued_s);
+        evict_with_hysteresis(
+            &mut self.consents,
+            cfg.max_sessions.max(1024),
+            |r| r.granted_s,
+        );
+        evict_with_hysteresis(&mut self.sessions, cfg.max_sessions, |s| s.last_seen_s);
+        evict_with_hysteresis(&mut self.challenges, cfg.max_challenges, |c| c.created_s);
+
+        self.probe_owners
+            .retain(|_, o| now.saturating_sub(o.issued_s) <= sttl);
+        self.labyrinth_owners
+            .retain(|_, o| now.saturating_sub(o.issued_s) <= sttl);
+        let owner_cap = cfg.max_sessions.saturating_mul(2).max(1024);
+        evict_with_hysteresis(&mut self.probe_owners, owner_cap, |o| o.issued_s);
+        evict_with_hysteresis(&mut self.labyrinth_owners, owner_cap, |o| o.issued_s);
+    }
+}
+
+/// Evict oldest entries in O(N) time with 15% hysteresis headroom when `map.len() > cap`.
+fn evict_with_hysteresis<V, F>(map: &mut HashMap<String, V>, cap: usize, key_ts: F)
+where
+    F: Fn(&V) -> u64,
+{
+    if map.len() <= cap {
+        return;
+    }
+    let headroom = (cap / 7).max(1);
+    let target_len = cap.saturating_sub(headroom);
+    let remove_n = map.len().saturating_sub(target_len).min(map.len());
+    if remove_n == 0 {
+        return;
+    }
+    let mut entries: Vec<(String, u64)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), key_ts(v)))
+        .collect();
+    if remove_n < entries.len() {
+        entries.select_nth_unstable_by_key(remove_n, |(_, ts)| *ts);
+    }
+    for (k, _) in entries.into_iter().take(remove_n) {
+        map.remove(&k);
+    }
+}
+
+pub(crate) fn push_bounded<T>(v: &mut Vec<T>, item: T, max_len: usize) {
+    if v.len() >= max_len {
+        let drain_n = v.len() - max_len + 1;
+        v.drain(0..drain_n);
+    }
+    v.push(item);
+}
+
+pub(crate) fn record_hit_bounded(st: &mut Session, tok: &str, ts_ms: u64) {
+    if st.hits.len() >= MAX_TOKENS_PER_SESSION && !st.hits.contains_key(tok) {
+        if let Some(oldest_key) = st
+            .hits
+            .iter()
+            .min_by_key(|(_, ts)| **ts)
+            .map(|(k, _)| k.clone())
+        {
+            st.hits.remove(&oldest_key);
+        }
+    }
+    st.hits.insert(tok.to_string(), ts_ms);
+}

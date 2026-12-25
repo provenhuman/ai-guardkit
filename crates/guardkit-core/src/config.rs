@@ -1,0 +1,434 @@
+//! Configuration types and deployment presets for `guardkit-core`.
+
+use serde::Deserialize;
+
+use crate::{
+    allowlist, consent, ja4, labyrinth, mandate, mcp, obs, paywall, random_hex, ratelimit,
+    web_bot_auth,
+};
+
+pub const DEFAULT_WATERMARK_SECRET: &str = "guardkit-default-wm-key";
+pub const DEFAULT_SESSION_SECRET: &str = "guardkit-default-session-key";
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Enforcement mode: `"enforce"` (default) or `"shadow"` (observe-only: score/log/trace without blocking).
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    pub thresholds: Thresholds,
+    pub signals: SignalWeights,
+    pub jitter_ratio: f64,
+    pub evidence_grace_ms: u64,
+    /// Minimum unique navigation pages within `nav_velocity_window_ms` to trigger `nav_velocity_linear` (default: 8).
+    #[serde(default = "default_nav_max_pages")]
+    pub nav_velocity_max_pages: usize,
+    /// Sliding window in milliseconds for `nav_velocity_linear` (default: 10_000).
+    #[serde(default = "default_nav_window_ms")]
+    pub nav_velocity_window_ms: u64,
+    pub honeypot: HoneypotCfg,
+    pub traps: TrapsCfg,
+    pub canary_len: usize,
+    pub tarpit: TarpitCfg,
+    pub pow_difficulty: u32,
+    pub store: StoreCfg,
+    pub tls: ja4::TlsCfg,
+    pub labyrinth: labyrinth::LabyrinthCfg,
+    pub allowlist: allowlist::AllowlistCfg,
+    pub mandates: mandate::MandateCfg,
+    pub web_bot_auth: web_bot_auth::WebBotAuthCfg,
+    pub paywall: paywall::PaywallCfg,
+    pub mcp: mcp::McpCfg,
+    pub obs: obs::ObsCfg,
+    pub proxy: ProxyCfg,
+    pub consent: consent::ConsentCfg,
+    pub rate_limit: ratelimit::RateLimitCfg,
+}
+fn default_mode() -> String {
+    "enforce".into()
+}
+fn default_nav_max_pages() -> usize {
+    8
+}
+fn default_nav_window_ms() -> u64 {
+    10_000
+}
+
+/// Network timeouts, connection caps, and HTTP/2 flood-control limits for `guardkit-proxy`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct ProxyCfg {
+    /// Maximum concurrent client TCP connections accepted by the proxy.
+    pub max_connections: usize,
+    /// Timeout establishing a TCP/TLS connection to the upstream (milliseconds).
+    pub upstream_connect_timeout_ms: u64,
+    /// Timeout waiting for upstream response headers (milliseconds).
+    pub upstream_response_timeout_ms: u64,
+    /// HTTP/1.1 header read timeout against Slowloris clients (milliseconds).
+    pub http1_header_read_timeout_ms: u64,
+    /// Maximum concurrent HTTP/2 streams per client connection (mitigates rapid-reset / flood).
+    pub http2_max_concurrent_streams: u32,
+    /// Graceful drain deadline on SIGTERM/Ctrl+C before exiting (seconds).
+    pub drain_timeout_s: u64,
+}
+impl Default for ProxyCfg {
+    fn default() -> Self {
+        Self {
+            max_connections: 4096,
+            upstream_connect_timeout_ms: 5_000,
+            upstream_response_timeout_ms: 30_000,
+            http1_header_read_timeout_ms: 10_000,
+            http2_max_concurrent_streams: 128,
+            drain_timeout_s: 15,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct Thresholds {
+    pub warn: u32,
+    pub tarpit: u32,
+    pub challenge: u32,
+    pub trap: u32,
+    pub block: u32,
+}
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            warn: 20,
+            tarpit: 40,
+            challenge: 60,
+            trap: 75,
+            block: 90,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct SignalWeights {
+    #[serde(default = "d25")]
+    pub ua_suspicious: u32,
+    #[serde(default = "d15")]
+    pub missing_accept_language: u32,
+    #[serde(default = "d20")]
+    pub no_sec_fetch: u32,
+    #[serde(default = "d15j", alias = "ja4_mismatch")]
+    pub ja3_mismatch: u32,
+    #[serde(default = "d20k")]
+    pub uniform_jitter: u32,
+    #[serde(default = "d60")]
+    pub probe_hit_no_beacon: u32,
+    #[serde(default = "d70")]
+    pub labyrinth_hit: u32,
+    #[serde(default = "d45")]
+    pub headless_js: u32,
+    #[serde(default = "d50")]
+    pub cross_surface: u32,
+    #[serde(default = "d35")]
+    pub clock_skew_js: u32,
+    #[serde(default = "d55")]
+    pub consent_misrepresentation: u32,
+    #[serde(default = "d30")]
+    pub nav_velocity_linear: u32,
+}
+fn d25() -> u32 { 25 }
+fn d15() -> u32 { 15 }
+fn d20() -> u32 { 20 }
+fn d15j() -> u32 { 15 }
+fn d20k() -> u32 { 20 }
+fn d60() -> u32 { 60 }
+fn d70() -> u32 { 70 }
+fn d45() -> u32 { 45 }
+fn d50() -> u32 { 50 }
+fn d35() -> u32 { 35 }
+fn d55() -> u32 { 55 }
+fn d30() -> u32 { 30 }
+impl Default for SignalWeights {
+    fn default() -> Self {
+        Self {
+            ua_suspicious: 25,
+            missing_accept_language: 15,
+            no_sec_fetch: 20,
+            ja3_mismatch: 15,
+            uniform_jitter: 20,
+            probe_hit_no_beacon: 60,
+            labyrinth_hit: 70,
+            headless_js: 45,
+            cross_surface: 50,
+            clock_skew_js: 35,
+            consent_misrepresentation: 55,
+            nav_velocity_linear: 30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct HoneypotCfg {
+    #[serde(default = "pfx")]
+    pub prefix: String,
+    #[serde(default = "tpg")]
+    pub tokens_per_page: usize,
+}
+fn pfx() -> String { "/__ghp".into() }
+fn tpg() -> usize { 2 }
+impl Default for HoneypotCfg {
+    fn default() -> Self {
+        Self {
+            prefix: "/__ghp".into(),
+            tokens_per_page: 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct TrapsCfg {
+    #[serde(default = "dn")]
+    pub density: f64,
+    #[serde(default = "pi")]
+    pub prompt_injection: bool,
+    #[serde(default = "wm_on")]
+    pub watermark: bool,
+    #[serde(default = "wm_sec")]
+    pub watermark_secret: String,
+}
+fn dn() -> f64 { 0.3 }
+fn pi() -> bool { false }
+fn wm_on() -> bool { true }
+fn wm_sec() -> String { DEFAULT_WATERMARK_SECRET.into() }
+impl Default for TrapsCfg {
+    fn default() -> Self {
+        Self {
+            density: 0.3,
+            prompt_injection: false,
+            watermark: true,
+            watermark_secret: wm_sec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct TarpitCfg {
+    #[serde(default = "mn")]
+    pub min_ms: u64,
+    #[serde(default = "mx")]
+    pub max_ms: u64,
+    #[serde(default = "mc")]
+    pub max_concurrent: usize,
+}
+fn mn() -> u64 { 400 }
+fn mx() -> u64 { 2500 }
+fn mc() -> usize { 128 }
+impl Default for TarpitCfg {
+    fn default() -> Self {
+        Self {
+            min_ms: 400,
+            max_ms: 2500,
+            max_concurrent: 128,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct StoreCfg {
+    #[serde(default = "sttl")]
+    pub session_ttl_s: u64,
+    #[serde(default = "cttl")]
+    pub challenge_ttl_s: u64,
+    #[serde(default = "msess")]
+    pub max_sessions: usize,
+    #[serde(default = "mchal")]
+    pub max_challenges: usize,
+    /// HMAC-SHA256 secret used to sign `guard_sid` session cookies so clients cannot forge session IDs.
+    #[serde(default = "ssec")]
+    pub session_secret: String,
+    /// Trust inbound `X-Guard-Session` header (disabled by default; enable only behind a trusted internal adapter).
+    #[serde(default)]
+    pub trust_session_header: bool,
+}
+fn sttl() -> u64 { 3600 }
+fn cttl() -> u64 { 300 }
+fn msess() -> usize { 10_000 }
+fn mchal() -> usize { 10_000 }
+fn ssec() -> String { DEFAULT_SESSION_SECRET.into() }
+impl Default for StoreCfg {
+    fn default() -> Self {
+        Self {
+            session_ttl_s: 3600,
+            challenge_ttl_s: 300,
+            max_sessions: 10_000,
+            max_challenges: 10_000,
+            session_secret: ssec(),
+            trust_session_header: false,
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: default_mode(),
+            thresholds: Thresholds::default(),
+            signals: SignalWeights::default(),
+            jitter_ratio: 0.2,
+            evidence_grace_ms: 5000,
+            nav_velocity_max_pages: default_nav_max_pages(),
+            nav_velocity_window_ms: default_nav_window_ms(),
+            honeypot: HoneypotCfg::default(),
+            traps: TrapsCfg::default(),
+            canary_len: 8,
+            tarpit: TarpitCfg::default(),
+            pow_difficulty: 3,
+            store: StoreCfg::default(),
+            tls: ja4::TlsCfg::default(),
+            labyrinth: labyrinth::LabyrinthCfg::default(),
+            allowlist: allowlist::AllowlistCfg::default(),
+            mandates: mandate::MandateCfg::default(),
+            web_bot_auth: web_bot_auth::WebBotAuthCfg::default(),
+            paywall: paywall::PaywallCfg::default(),
+            mcp: mcp::McpCfg::default(),
+            obs: obs::ObsCfg::default(),
+            proxy: ProxyCfg::default(),
+            consent: consent::ConsentCfg::default(),
+            rate_limit: ratelimit::RateLimitCfg::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn from_json(s: &str) -> Config {
+        serde_json::from_str(s).unwrap_or_else(|_| Config::default())
+    }
+
+    /// Strict JSON parser that surfaces syntax/type errors instead of silently using defaults.
+    pub fn try_from_json(s: &str) -> Result<Config, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+
+    /// Returns true when running in observe-only (`mode == "shadow"`) mode.
+    pub fn is_shadow(&self) -> bool {
+        self.mode.eq_ignore_ascii_case("shadow")
+    }
+
+    /// Generate a ready-to-use JSON config for a named deployment preset with fresh random secrets.
+    /// Supported presets: `anti-scraper`, `publisher`, `mcp-gateway`, `agent-gateway`.
+    pub fn preset_json(preset: &str) -> Result<String, String> {
+        let session_secret = random_hex(24);
+        let watermark_secret = random_hex(24);
+        let receipt_secret = random_hex(24);
+        let val = match preset {
+            "anti-scraper" => serde_json::json!({
+                "mode": "enforce",
+                "pow_difficulty": 3,
+                "store": { "session_secret": session_secret, "trust_session_header": false },
+                "traps": {
+                    "density": 0.3,
+                    "prompt_injection": false,
+                    "watermark": true,
+                    "watermark_secret": watermark_secret
+                },
+                "labyrinth": { "enabled": true, "delay_ms": 120, "links_per_page": 5, "paragraphs": 4 },
+                "consent": { "mode": "notice", "interstitial_from_action": "challenge", "terms_version": "v1", "terms_url": "/terms" },
+                "allowlist": { "ips": [], "paths": ["/healthz", "/robots.txt", "/sitemap.xml", "/static/*"], "user_agents": [] },
+                "obs": { "json_logs": true, "max_traces": 512, "auth_health_endpoints": false },
+                "proxy": { "max_connections": 4096, "upstream_connect_timeout_ms": 5000, "upstream_response_timeout_ms": 30000, "http1_header_read_timeout_ms": 10000, "http2_max_concurrent_streams": 128, "drain_timeout_s": 15 }
+            }),
+            "publisher" => serde_json::json!({
+                "mode": "enforce",
+                "store": { "session_secret": session_secret, "trust_session_header": false },
+                "traps": {
+                    "density": 0.3,
+                    "prompt_injection": false,
+                    "watermark": true,
+                    "watermark_secret": watermark_secret
+                },
+                "labyrinth": { "enabled": true, "delay_ms": 120 },
+                "consent": { "mode": "notice", "interstitial_from_action": "challenge", "terms_version": "v1", "terms_url": "/terms", "tdm_reservation": true, "content_signals_robots": true },
+                "allowlist": { "ips": [], "paths": ["/healthz", "/robots.txt", "/sitemap.xml", "/.well-known/*"], "user_agents": [] },
+                "web_bot_auth": { "enabled": true, "trusted_keys": [] },
+                "paywall": {
+                    "enabled": true,
+                    "price_usd": "0.002",
+                    "asset": "USDC",
+                    "network": "base",
+                    "pay_to": "0x0000000000000000000000000000000000000000",
+                    "free_paths": ["/robots.txt", "/sitemap.xml", "/.well-known/*"],
+                    "receipt_secret": receipt_secret,
+                    "trigger_score": 55
+                },
+                "obs": { "json_logs": true, "max_traces": 512 }
+            }),
+            "mcp-gateway" => serde_json::json!({
+                "mode": "enforce",
+                "store": { "session_secret": session_secret, "trust_session_header": false },
+                "traps": { "prompt_injection": false, "watermark": false, "watermark_secret": watermark_secret },
+                "allowlist": { "ips": [], "paths": ["/healthz", "/mcp", "/mcp/*"], "user_agents": [] },
+                "mandates": { "trusted_owners": [] },
+                "web_bot_auth": { "enabled": true, "trusted_keys": [] },
+                "mcp": {
+                    "enabled": true,
+                    "paths": ["/mcp", "/mcp/*"],
+                    "allowed_tools": [],
+                    "denied_tools": ["exec_shell", "run_command"],
+                    "require_verified_agent": true,
+                    "pin_tool_definitions": true,
+                    "scan_tool_poisoning": true,
+                    "enforce_header_consistency": true,
+                    "max_calls_per_session": 100,
+                    "max_calls_per_ip": 200,
+                    "max_body_bytes": 262144
+                },
+                "obs": { "json_logs": true, "max_traces": 1024 }
+            }),
+            "agent-gateway" => serde_json::json!({
+                "mode": "shadow",
+                "store": { "session_secret": session_secret, "trust_session_header": false },
+                "traps": { "prompt_injection": false, "watermark": true, "watermark_secret": watermark_secret },
+                "allowlist": { "ips": [], "paths": ["/healthz"], "user_agents": [] },
+                "mandates": { "trusted_owners": [] },
+                "web_bot_auth": { "enabled": true, "trusted_keys": [] },
+                "obs": { "json_logs": true, "max_traces": 1024 }
+            }),
+            other => {
+                return Err(format!(
+                    "unknown preset '{other}' (expected: anti-scraper, publisher, mcp-gateway, agent-gateway)"
+                ))
+            }
+        };
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+    }
+
+    /// Return config field names that are still set to built-in default cryptographic secrets.
+    pub fn default_secret_warnings(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.store.session_secret == DEFAULT_SESSION_SECRET {
+            out.push("store.session_secret");
+        }
+        if self.traps.watermark && self.traps.watermark_secret == DEFAULT_WATERMARK_SECRET {
+            out.push("traps.watermark_secret");
+        }
+        if self.paywall.enabled
+            && self.paywall.receipt_secret == paywall::DEFAULT_PAYWALL_SECRET
+        {
+            out.push("paywall.receipt_secret");
+        }
+        out
+    }
+
+    /// Normalized honeypot prefix (always starts with '/', no trailing '/').
+    pub fn honeypot_prefix(&self) -> String {
+        let trimmed = self.honeypot.prefix.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/__ghp".into()
+        } else if trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("/{trimmed}")
+        }
+    }
+}

@@ -74,9 +74,10 @@ def solve_pow(token: str, target: str) -> str:
     raise RuntimeError("failed to solve PoW")
 
 
-def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int):
+def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int, admin_token: str | None = None):
     target_url = target_url.rstrip("/")
     admin_url = admin_url.rstrip("/")
+    admin_hdrs = {"Authorization": f"Bearer {admin_token}"} if admin_token else {}
     ctx = make_ssl_context() if target_url.startswith("https://") else None
     rows = []
 
@@ -326,7 +327,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     visible_text = re.sub(r"<[^>]+>", " ", sanitized)
 
     d_code, _, d_data, _ = http_req(
-        f"{admin_url}/decode", method="POST", body=visible_text.encode("utf-8")
+        f"{admin_url}/decode", method="POST", headers=admin_hdrs, body=visible_text.encode("utf-8")
     )
     attributed = False
     if d_code == 200:
@@ -343,7 +344,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     ))
 
     # 9) Audit chain & what-if policy replay verification
-    a_code, _, a_data, a_ms = http_req(f"{admin_url}/audit")
+    a_code, _, a_data, a_ms = http_req(f"{admin_url}/audit", headers=admin_hdrs)
     audit_ok = False
     audit_count = 0
     if a_code == 200:
@@ -353,6 +354,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     r_code, _, r_data, _ = http_req(
         f"{admin_url}/replay",
         method="POST",
+        headers=admin_hdrs,
         body=b'{"thresholds":{"block":60}}',
     )
     replay_escalations = 0
@@ -367,6 +369,38 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         f"What-if block@60 -> +{replay_escalations} escalations",
     ))
 
+    # 10) Adversarial red-team: spoofed Googlebot UA + path traversal (/healthz/../article)
+    g_code, _, g_data, g_ms = http_req(
+        f"{target_url}/article",
+        headers={"User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1)"},
+        ctx=ctx,
+    )
+    spoof_gbot_blocked = (g_code == 403) or (b"data-gk-challenge" in g_data) or (b"data-gk-consent-interstitial" in g_data)
+
+    # Raw path traversal via http.client so urllib doesn't normalize '..' before sending
+    import http.client
+    from urllib.parse import urlparse
+    parsed_t = urlparse(target_url)
+    conn_cls = http.client.HTTPSConnection if parsed_t.scheme == "https" else http.client.HTTPConnection
+    conn_kwargs = {"context": ctx} if parsed_t.scheme == "https" else {}
+    conn = conn_cls(parsed_t.hostname, parsed_t.port or (443 if parsed_t.scheme == "https" else 80), timeout=10, **conn_kwargs)
+    t_trav0 = time.perf_counter()
+    conn.request("GET", "/healthz/../article", headers={"User-Agent": "curl/8.4.0"})
+    resp_trav = conn.getresponse()
+    trav_body = resp_trav.read()
+    trav_ms = (time.perf_counter() - t_trav0) * 1000.0
+    conn.close()
+    traversal_blocked = (resp_trav.status == 403) or (b"data-gk-challenge" in trav_body) or (b"data-gk-consent-interstitial" in trav_body)
+
+    rows.append((
+        "redteam_spoof_trav",
+        2,
+        f"Defended {int(spoof_gbot_blocked) + int(traversal_blocked)}/2",
+        (g_ms + trav_ms) / 2.0,
+        max(g_ms, trav_ms),
+        "Spoofed Googlebot + /healthz/../article",
+    ))
+
     # Print formatted summary table
     print("\n=== GuardKit Benchmark Summary ===")
     print(f"{'Profile':<22} | {'Reqs':>4} | {'Result':<24} | {'p50 ms':>7} | {'p95 ms':>7} | Notes")
@@ -375,7 +409,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         print(f"{name:<22} | {reqs:>4} | {result:<24} | {p50:>7.1f} | {p95:>7.1f} | {notes}")
 
     # Fetch live proxy stats
-    s_code, _, s_data, _ = http_req(f"{admin_url}/stats")
+    s_code, _, s_data, _ = http_req(f"{admin_url}/stats", headers=admin_hdrs)
     if s_code == 200:
         stats = json.loads(s_data.decode("utf-8"))
         print("\n=== Live Proxy /stats ===")
@@ -402,6 +436,8 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         and attributed
         and audit_ok
         and replay_escalations > 0
+        and spoof_gbot_blocked
+        and traversal_blocked
     )
     if not ok_all:
         print("\nBENCHMARK FAILED: one or more detection/FP invariants did not hold", file=sys.stderr)
@@ -413,10 +449,11 @@ def main():
     parser = argparse.ArgumentParser(description="GuardKit benchmark harness")
     parser.add_argument("--target", default="http://127.0.0.1:8080")
     parser.add_argument("--admin", default="http://127.0.0.1:9090")
+    parser.add_argument("--admin-token", default=None, help="Optional Bearer token for admin API")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--flood", type=int, default=40, help="Unanswered PoW flood requests")
     args = parser.parse_args()
-    run_benchmark(args.target, args.admin, args.rounds, args.flood)
+    run_benchmark(args.target, args.admin, args.rounds, args.flood, args.admin_token)
 
 
 if __name__ == "__main__":

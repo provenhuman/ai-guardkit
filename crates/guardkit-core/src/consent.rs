@@ -483,12 +483,13 @@ pub fn render_interstitial_page(
     let (pow_fields, pow_script) = if let Some((tok, diff)) = pow {
         let target = "0".repeat(diff as usize);
         let safe_tok = html_escape(tok);
+        let helper = crate::traplib::JS_SHA256_HELPER;
         (
             format!(
                 r#"<input type="hidden" name="pow_token" value="{safe_tok}"><input type="hidden" name="pow_nonce" id="gk-pow-nonce" value=""><p id="gk-pow-st" style="font-size:13px;color:#94a3b8;margin:0 0 12px">{pow_status}</p>"#
             ),
             format!(
-                r#"<script>(async()=>{{const token="{safe_tok}";const target="{target}";const enc=new TextEncoder();async function sha(s){{const b=await crypto.subtle.digest("SHA-256",enc.encode(s));return Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,"0")).join("");}}for(let n=0;n<5000000;n++){{const ns=n.toString(16);if((await sha(token+ns)).startsWith(target)){{document.getElementById("gk-pow-nonce").value=ns;const st=document.getElementById("gk-pow-st");if(st)st.textContent="OK";break;}}}}}})();</script>"#
+                r#"<script>(async()=>{{const token="{safe_tok}";const target="{target}";{helper}for(let n=0;n<5000000;n++){{const ns=n.toString(16);if((await hashHex(token+ns)).startsWith(target)){{document.getElementById("gk-pow-nonce").value=ns;const st=document.getElementById("gk-pow-st");if(st)st.textContent="OK";break;}}if((n&1023)===0)await new Promise(r=>setTimeout(r,0));}}}})();</script>"#
             ),
         )
     } else {

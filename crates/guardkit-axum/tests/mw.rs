@@ -356,3 +356,36 @@ fn solve_verifies_pow_and_grants_grace() {
     assert_eq!(next.status().as_u16(), 200);
     assert_eq!(body_string(next), "ok-inner");
 }
+
+#[test]
+fn axum_hardening_blocks_path_traversal_untrusted_xff_and_honors_shadow_mode() {
+    let mut cfg = Config::default();
+    cfg.allowlist.paths.push("/healthz".into());
+    cfg.allowlist.ips.push("10.0.0.1".into());
+    let svc = mk(GuardCore::new(Some(cfg)));
+
+    // 1) Traversal /healthz/../secret must NOT bypass via /healthz allowlist
+    let r_trav = run(&svc, get("/healthz/../secret", &[("user-agent", "curl/8.4.0")]));
+    assert!(body_string(r_trav).contains("data-gk-challenge"));
+
+    // 2) Spoofed X-Forwarded-For: 10.0.0.1 must NOT bypass IP allowlist when trust_proxy_headers=false
+    let r_xff = run(
+        &svc,
+        get(
+            "/secret",
+            &[("user-agent", "curl/8.4.0"), ("x-forwarded-for", "10.0.0.1")],
+        ),
+    );
+    assert!(body_string(r_xff).contains("data-gk-challenge"));
+
+    // 3) Shadow mode forwards curl without challenge/block
+    let mut sh_cfg = Config {
+        mode: "shadow".into(),
+        ..Default::default()
+    };
+    sh_cfg.thresholds.block = 60;
+    let sh_svc = mk(GuardCore::new(Some(sh_cfg)));
+    let r_sh = run(&sh_svc, get("/secret", &[("user-agent", "curl/8.4.0")]));
+    assert_eq!(r_sh.status().as_u16(), 200);
+    assert_eq!(body_string(r_sh), "ok-inner");
+}

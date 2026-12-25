@@ -72,14 +72,16 @@ impl RateLimiter {
         let max_tokens = cfg.burst as f64;
         let cap = cfg.max_buckets.max(64);
         if self.buckets.len() >= cap && !self.buckets.contains_key(key) {
-            // Evict oldest 25% of buckets to remain bounded under spoofed-IP floods
-            let evict_n = (cap / 4).max(1);
+            // Evict oldest 25% of buckets in O(N) time to remain bounded under spoofed-IP floods
+            let evict_n = (cap / 4).max(1).min(self.buckets.len());
             let mut by_age: Vec<(String, u64)> = self
                 .buckets
                 .iter()
                 .map(|(k, b)| (k.clone(), b.last_refill_ms))
                 .collect();
-            by_age.sort_by_key(|(_, ts)| *ts);
+            if evict_n < by_age.len() {
+                by_age.select_nth_unstable_by_key(evict_n, |(_, ts)| *ts);
+            }
             for (k, _) in by_age.into_iter().take(evict_n) {
                 self.buckets.remove(&k);
             }

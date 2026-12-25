@@ -4,7 +4,7 @@
 //! Domain-separated canonical JSON signing:
 //! `guardkit/mandate/v1/<kind>\n<canonical_sorted_json>`
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,9 @@ pub struct MandateCfg {
     pub clock_skew_s: u64,
     /// Maximum tamper-evident audit rows kept in memory (default: 4096).
     pub max_audit_rows: usize,
+    /// Minimum risk score required before `"inspect"` rows are cryptographically signed into the
+    /// audit log (default: 0 = audit every request; raise e.g. to 20 on high-RPS nodes).
+    pub audit_inspect_min_score: u32,
     /// Optional preloaded signed mandates from config file.
     pub preloaded: Vec<SignedMandate>,
 }
@@ -36,6 +39,7 @@ impl Default for MandateCfg {
             trusted_owners: Vec::new(),
             clock_skew_s: 60,
             max_audit_rows: 4096,
+            audit_inspect_min_score: 0,
             preloaded: Vec::new(),
         }
     }
@@ -78,7 +82,8 @@ pub struct MandateEntry {
     pub signed: SignedMandate,
     pub used: u64,
     pub revoked: bool,
-    pub seen_nonces: HashSet<String>,
+    /// Seen nonces mapped to their replay-protection expiry unix timestamp (`ts_s + clock_skew_s`).
+    pub seen_nonces: HashMap<String, u64>,
 }
 
 /// Outcome of verifying agent mandate headers on an incoming HTTP request.
@@ -146,7 +151,7 @@ pub struct MandateEngine {
     pub gate_pk_hex: String,
     pub prev_hash: String,
     pub next_seq: u64,
-    pub rows: Vec<AuditRow>,
+    pub rows: VecDeque<AuditRow>,
     max_rows: usize,
 }
 
@@ -161,7 +166,7 @@ impl MandateEngine {
             gate_pk_hex,
             prev_hash: "genesis".to_string(),
             next_seq: 1,
-            rows: Vec::new(),
+            rows: VecDeque::new(),
             max_rows: cfg.max_audit_rows.max(1),
         };
         for sm in &cfg.preloaded {
@@ -198,10 +203,18 @@ impl MandateEngine {
                 signed,
                 used: 0,
                 revoked: false,
-                seen_nonces: HashSet::new(),
+                seen_nonces: HashMap::new(),
             },
         );
         Ok(id)
+    }
+
+    /// Update audit ring capacity on hot config reload.
+    pub fn set_max_rows(&mut self, max_rows: usize) {
+        self.max_rows = max_rows.max(1);
+        while self.rows.len() > self.max_rows {
+            self.rows.pop_front();
+        }
     }
 
     /// Revoke an active mandate immediately (future requests fail with `"revoked"`).
@@ -300,7 +313,7 @@ impl MandateEngine {
                 reason: "path_denied",
             };
         }
-        if entry.seen_nonces.contains(&nonce) {
+        if entry.seen_nonces.contains_key(&nonce) {
             return MandateOutcome::Denied {
                 mandate_id,
                 reason: "replay",
@@ -327,10 +340,23 @@ impl MandateEngine {
             };
         }
 
+        let nonce_exp = ts_s.saturating_add(clock_skew_s);
         if entry.seen_nonces.len() >= MAX_NONCES_PER_MANDATE {
-            entry.seen_nonces.clear();
+            entry.seen_nonces.retain(|_, exp| *exp >= now);
+            if entry.seen_nonces.len() >= MAX_NONCES_PER_MANDATE {
+                let evict_n = (MAX_NONCES_PER_MANDATE / 4).max(1);
+                let mut by_exp: Vec<(String, u64)> = entry
+                    .seen_nonces
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect();
+                by_exp.sort_by_key(|(_, exp)| *exp);
+                for (k, _) in by_exp.into_iter().take(evict_n) {
+                    entry.seen_nonces.remove(&k);
+                }
+            }
         }
-        entry.seen_nonces.insert(nonce);
+        entry.seen_nonces.insert(nonce, nonce_exp);
         entry.used += 1;
 
         MandateOutcome::Allowed {
@@ -396,21 +422,21 @@ impl MandateEngine {
             gate_sig,
             row_hash,
         };
-        if self.rows.len() >= self.max_rows {
-            let drain_n = self.rows.len() - self.max_rows + 1;
-            self.rows.drain(0..drain_n);
+        while self.rows.len() >= self.max_rows {
+            self.rows.pop_front();
         }
-        self.rows.push(row);
+        self.rows.push_back(row);
     }
 
     /// Export the current audit log along with the gate public key and self-verification status.
     pub fn audit_bundle(&self) -> AuditBundle {
-        let verified = verify_audit_chain(&self.rows, &self.gate_pk_hex).is_ok();
+        let rows: Vec<AuditRow> = self.rows.iter().cloned().collect();
+        let verified = verify_audit_chain(&rows, &self.gate_pk_hex).is_ok();
         AuditBundle {
             gate_pk: self.gate_pk_hex.clone(),
-            count: self.rows.len(),
+            count: rows.len(),
             verified,
-            rows: self.rows.clone(),
+            rows,
         }
     }
 }
@@ -510,7 +536,7 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
         *old_actions.entry(row.action.clone()).or_insert(0) += 1;
 
         let new_score = score_signals(&row.signals, candidate);
-        let new_act = action_for_thresholds(new_score, &candidate.thresholds);
+        let new_act = action_for_candidate(new_score, candidate);
         *new_actions.entry(new_act.to_string()).or_insert(0) += 1;
 
         if new_act != row.action {
@@ -550,18 +576,23 @@ fn score_signals(signals: &[String], cfg: &Config) -> u32 {
             "headless_js" => w.headless_js,
             "cross_surface" => w.cross_surface,
             "clock_skew_js" => w.clock_skew_js,
+            "consent_misrepresentation" => w.consent_misrepresentation,
+            "nav_velocity_linear" => w.nav_velocity_linear,
             _ => 0,
         })
         .sum();
     sum.min(100)
 }
 
-fn action_for_thresholds(score: u32, th: &crate::Thresholds) -> &'static str {
+fn action_for_candidate(score: u32, cfg: &Config) -> &'static str {
+    let th = &cfg.thresholds;
     let s = score.min(100);
     if s >= th.block {
         "block"
     } else if s >= th.trap {
         "trap"
+    } else if cfg.paywall.enabled && cfg.paywall.trigger_score.is_some_and(|t| s >= t) {
+        "paywall"
     } else if s >= th.challenge {
         "challenge"
     } else if s >= th.tarpit {
@@ -578,9 +609,10 @@ fn action_rank(action: &str) -> u8 {
         "allow" => 0,
         "warn" => 1,
         "tarpit" => 2,
-        "challenge" => 3,
-        "trap" => 4,
-        "block" => 5,
+        "paywall" => 3,
+        "challenge" => 4,
+        "trap" => 5,
+        "block" => 6,
         _ => 0,
     }
 }

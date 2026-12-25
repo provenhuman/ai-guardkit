@@ -2090,7 +2090,8 @@ async fn proxy_wba_auto_fetch_and_differentiated_ai_purpose_policies() {
         .unwrap();
     assert_eq!(r_rag.status(), StatusCode::PAYMENT_REQUIRED);
 
-    let r_search = client
+    // 3) Unverified spoofed Googlebot WITHOUT browser headers MUST NOT bypass PoW challenge!
+    let r_spoof_gbot = client
         .request(
             Request::builder()
                 .uri(format!("http://{proxy_addr}/html"))
@@ -2100,5 +2101,220 @@ async fn proxy_wba_auto_fetch_and_differentiated_ai_purpose_policies() {
         )
         .await
         .unwrap();
+    let spoof_body =
+        String::from_utf8_lossy(&r_spoof_gbot.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(
+        spoof_body.contains("data-gk-challenge"),
+        "spoofed Googlebot without browser headers or allowlist must not bypass challenge"
+    );
+
+    // 4) Low-risk Googlebot (with normal headers, score=25 -> warn) passes without human consent banner
+    let r_search = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 (compatible; Googlebot/2.1)")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(r_search.status(), StatusCode::OK);
+    let search_html =
+        String::from_utf8_lossy(&r_search.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(!search_html.contains("data-gk-consent-banner"));
+}
+
+#[tokio::test]
+async fn proxy_review_regressions_spoofed_ua_block_shadow_mode_and_x402_purpose() {
+    // 1) Mock x402 v2 facilitator accepting /verify & /settle
+    let fac_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = match fac_listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let path = req.uri().path().to_string();
+                            let body = if path.ends_with("/verify") {
+                                r#"{"isValid":true,"payer":"0xperp"}"#
+                            } else {
+                                r#"{"success":true,"payer":"0xperp","transaction":"0xtx99"}"#
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    // Part A: Enforce mode — spoofed Googlebot after labyrinth hit MUST be blocked (403),
+    // PerplexityBot (purpose=ai-input -> paywall) settles via external x402 facilitator with ZERO false paywall_challenged,
+    // and combined consent interstitial includes sha256Fallback for plain HTTP.
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.consent.mode = "notice".into();
+    cfg.labyrinth.delay_ms = 0;
+    cfg.paywall.enabled = true;
+    cfg.paywall.facilitator_url = Some(format!("http://{fac_addr}"));
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    let sid_ck = format!("guard_sid={}", core.sign_session_id("gbot-liar"));
+    let _ = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/__ghp/labyrinth/idx-trap"))
+                .header(header::COOKIE, &sid_ck)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Even with Googlebot UA + full browser headers, labyrinth_hit(70) + ua_suspicious(25) = 95 >= block(90)!
+    let r_spoof_block = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 (compatible; Googlebot/2.1)")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::COOKIE, &sid_ck)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_spoof_block.status(), StatusCode::FORBIDDEN);
+
+    // PerplexityBot (purpose_policies.ai_input = "paywall") pays via external x402 facilitator!
+    let r_perp_paid = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "PerplexityBot/1.0")
+                .header("payment-signature", r#"{"x402Version":2,"payload":"ok"}"#)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_perp_paid.status(), StatusCode::OK);
+    assert!(r_perp_paid.headers().contains_key("payment-response"));
+    let snap = core.stats_snapshot();
+    assert_eq!(snap.paywall_paid, 1);
+    assert_eq!(
+        snap.paywall_challenged, 0,
+        "valid external x402 payment must not increment paywall_challenged"
+    );
+
+    // Consent interstitial with PoW includes pure-JS sha256Fallback for plain HTTP origins
+    let r_inter = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let inter_html =
+        String::from_utf8_lossy(&r_inter.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(inter_html.contains("data-gk-consent-interstitial"));
+    assert!(inter_html.contains("sha256Fallback"));
+
+    // Part B: Shadow mode must NOT block invalid mandates, rejected WBA, blocked MCP, or inject consent banners!
+    let mut sh_cfg = Config {
+        mode: "shadow".into(),
+        ..Default::default()
+    };
+    sh_cfg.consent.mode = "notice".into();
+    sh_cfg.mcp.enabled = true;
+    sh_cfg.mcp.denied_tools = vec!["exec_shell".into()];
+    let (sh_addr, sh_core) = spawn_proxy(upstream, Some(sh_cfg)).await;
+
+    // 1) Invalid mandate in shadow mode -> 200 OK (observed, not blocked)
+    let r_sh_mand = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{sh_addr}/"))
+                .header("x-guard-mandate-id", "unknown-mandate")
+                .header("x-guard-agent-sig", "00")
+                .header("x-guard-agent-ts", "1700000000")
+                .header("x-guard-agent-nonce", "n1")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sh_mand.status(), StatusCode::OK);
+
+    // 2) Rejected WBA in shadow mode -> 200 OK (observed, not blocked)
+    let r_sh_wba = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{sh_addr}/"))
+                .header("signature-input", r#"sig1=("@authority");created=1700000000;keyid="nope""#)
+                .header("signature", "sig1=:AAAA:")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sh_wba.status(), StatusCode::OK);
+
+    // 3) Normal HTML in shadow mode must NOT inject consent banner
+    let r_sh_html = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{sh_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sh_html.status(), StatusCode::OK);
+    let sh_html_body =
+        String::from_utf8_lossy(&r_sh_html.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(!sh_html_body.contains("data-gk-consent-banner"));
+
+    // 4) Denied MCP tool in shadow mode -> forwarded upstream (not blocked), recorded in stats
+    let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"exec_shell","arguments":{}}}"#;
+    let r_sh_mcp = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{sh_addr}/mcp"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(mcp_body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(r_sh_mcp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(sh_core.stats_snapshot().mcp_calls_blocked, 1);
 }

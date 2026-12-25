@@ -3,6 +3,7 @@
 //! allow|warn|tarpit|challenge|trap|block. Traps injected by adapters.
 
 pub mod allowlist;
+pub mod config;
 pub mod consent;
 pub mod ja4;
 pub mod labyrinth;
@@ -11,19 +12,25 @@ pub mod mcp;
 pub mod obs;
 pub mod paywall;
 pub mod ratelimit;
+pub mod stats;
+pub mod store;
 pub mod stream_inject;
 pub mod traplib;
 pub mod watermark;
 pub mod web_bot_auth;
 
+pub use config::*;
+pub use stats::*;
+pub use store::*;
+
 use rand::Rng;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_TS_PER_SESSION: usize = 32;
-const MAX_TOKENS_PER_SESSION: usize = 64;
+use store::{push_bounded, record_hit_bounded, MAX_TOKENS_PER_SESSION, MAX_TS_PER_SESSION};
+
 const MAX_TRACKED_JA4: usize = 256;
 const POW_GRACE_SECONDS: u64 = 30 * 86400;
 
@@ -105,418 +112,6 @@ pub struct Verdict {
     pub mandate_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
-pub struct Config {
-    /// Enforcement mode: `"enforce"` (default) or `"shadow"` (observe-only: score/log/trace without blocking).
-    #[serde(default = "default_mode")]
-    pub mode: String,
-    pub thresholds: Thresholds,
-    pub signals: SignalWeights,
-    pub jitter_ratio: f64,
-    pub evidence_grace_ms: u64,
-    pub honeypot: HoneypotCfg,
-    pub traps: TrapsCfg,
-    pub canary_len: usize,
-    pub tarpit: TarpitCfg,
-    pub pow_difficulty: u32,
-    pub store: StoreCfg,
-    pub tls: ja4::TlsCfg,
-    pub labyrinth: labyrinth::LabyrinthCfg,
-    pub allowlist: allowlist::AllowlistCfg,
-    pub mandates: mandate::MandateCfg,
-    pub web_bot_auth: web_bot_auth::WebBotAuthCfg,
-    pub paywall: paywall::PaywallCfg,
-    pub mcp: mcp::McpCfg,
-    pub obs: obs::ObsCfg,
-    pub proxy: ProxyCfg,
-    pub consent: consent::ConsentCfg,
-    pub rate_limit: ratelimit::RateLimitCfg,
-}
-fn default_mode() -> String {
-    "enforce".into()
-}
-
-/// Network timeouts, connection caps, and HTTP/2 flood-control limits for `guardkit-proxy`.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
-pub struct ProxyCfg {
-    /// Maximum concurrent client TCP connections accepted by the proxy.
-    pub max_connections: usize,
-    /// Timeout establishing a TCP/TLS connection to the upstream (milliseconds).
-    pub upstream_connect_timeout_ms: u64,
-    /// Timeout waiting for upstream response headers (milliseconds).
-    pub upstream_response_timeout_ms: u64,
-    /// HTTP/1.1 header read timeout against Slowloris clients (milliseconds).
-    pub http1_header_read_timeout_ms: u64,
-    /// Maximum concurrent HTTP/2 streams per client connection (mitigates rapid-reset / flood).
-    pub http2_max_concurrent_streams: u32,
-    /// Graceful drain deadline on SIGTERM/Ctrl+C before exiting (seconds).
-    pub drain_timeout_s: u64,
-}
-impl Default for ProxyCfg {
-    fn default() -> Self {
-        Self {
-            max_connections: 4096,
-            upstream_connect_timeout_ms: 5_000,
-            upstream_response_timeout_ms: 30_000,
-            http1_header_read_timeout_ms: 10_000,
-            http2_max_concurrent_streams: 128,
-            drain_timeout_s: 15,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
-pub struct Thresholds {
-    pub warn: u32,
-    pub tarpit: u32,
-    pub challenge: u32,
-    pub trap: u32,
-    pub block: u32,
-}
-impl Default for Thresholds {
-    fn default() -> Self {
-        Self {
-            warn: 20,
-            tarpit: 40,
-            challenge: 60,
-            trap: 75,
-            block: 90,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
-pub struct SignalWeights {
-    #[serde(default = "d25")]
-    pub ua_suspicious: u32,
-    #[serde(default = "d15")]
-    pub missing_accept_language: u32,
-    #[serde(default = "d20")]
-    pub no_sec_fetch: u32,
-    #[serde(default = "d15j", alias = "ja4_mismatch")]
-    pub ja3_mismatch: u32,
-    #[serde(default = "d20k")]
-    pub uniform_jitter: u32,
-    #[serde(default = "d60")]
-    pub probe_hit_no_beacon: u32,
-    #[serde(default = "d70")]
-    pub labyrinth_hit: u32,
-    #[serde(default = "d45")]
-    pub headless_js: u32,
-    #[serde(default = "d50")]
-    pub cross_surface: u32,
-    #[serde(default = "d35")]
-    pub clock_skew_js: u32,
-    #[serde(default = "d55")]
-    pub consent_misrepresentation: u32,
-    #[serde(default = "d30")]
-    pub nav_velocity_linear: u32,
-}
-fn d25() -> u32 { 25 }
-fn d15() -> u32 { 15 }
-fn d20() -> u32 { 20 }
-fn d15j() -> u32 { 15 }
-fn d20k() -> u32 { 20 }
-fn d60() -> u32 { 60 }
-fn d70() -> u32 { 70 }
-fn d45() -> u32 { 45 }
-fn d50() -> u32 { 50 }
-fn d35() -> u32 { 35 }
-fn d55() -> u32 { 55 }
-fn d30() -> u32 { 30 }
-impl Default for SignalWeights {
-    fn default() -> Self {
-        Self {
-            ua_suspicious: 25,
-            missing_accept_language: 15,
-            no_sec_fetch: 20,
-            ja3_mismatch: 15,
-            uniform_jitter: 20,
-            probe_hit_no_beacon: 60,
-            labyrinth_hit: 70,
-            headless_js: 45,
-            cross_surface: 50,
-            clock_skew_js: 35,
-            consent_misrepresentation: 55,
-            nav_velocity_linear: 30,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
-pub struct HoneypotCfg {
-    #[serde(default = "pfx")]
-    pub prefix: String,
-    #[serde(default = "tpg")]
-    pub tokens_per_page: usize,
-}
-fn pfx() -> String { "/__ghp".into() }
-fn tpg() -> usize { 2 }
-impl Default for HoneypotCfg {
-    fn default() -> Self {
-        Self {
-            prefix: "/__ghp".into(),
-            tokens_per_page: 2,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
-pub struct TrapsCfg {
-    #[serde(default = "dn")]
-    pub density: f64,
-    #[serde(default = "pi")]
-    pub prompt_injection: bool,
-    #[serde(default = "wm_on")]
-    pub watermark: bool,
-    #[serde(default = "wm_sec")]
-    pub watermark_secret: String,
-}
-fn dn() -> f64 { 0.3 }
-fn pi() -> bool { false }
-fn wm_on() -> bool { true }
-fn wm_sec() -> String { "guardkit-default-wm-key".into() }
-impl Default for TrapsCfg {
-    fn default() -> Self {
-        Self {
-            density: 0.3,
-            prompt_injection: false,
-            watermark: true,
-            watermark_secret: wm_sec(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
-pub struct TarpitCfg {
-    #[serde(default = "mn")]
-    pub min_ms: u64,
-    #[serde(default = "mx")]
-    pub max_ms: u64,
-    #[serde(default = "mc")]
-    pub max_concurrent: usize,
-}
-fn mn() -> u64 { 400 }
-fn mx() -> u64 { 2500 }
-fn mc() -> usize { 128 }
-impl Default for TarpitCfg {
-    fn default() -> Self {
-        Self {
-            min_ms: 400,
-            max_ms: 2500,
-            max_concurrent: 128,
-        }
-    }
-}
-
-pub const DEFAULT_WATERMARK_SECRET: &str = "guardkit-default-wm-key";
-pub const DEFAULT_SESSION_SECRET: &str = "guardkit-default-session-key";
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
-pub struct StoreCfg {
-    #[serde(default = "sttl")]
-    pub session_ttl_s: u64,
-    #[serde(default = "cttl")]
-    pub challenge_ttl_s: u64,
-    #[serde(default = "msess")]
-    pub max_sessions: usize,
-    #[serde(default = "mchal")]
-    pub max_challenges: usize,
-    /// HMAC-SHA256 secret used to sign `guard_sid` session cookies so clients cannot forge session IDs.
-    #[serde(default = "ssec")]
-    pub session_secret: String,
-    /// Trust inbound `X-Guard-Session` header (disabled by default; enable only behind a trusted internal adapter).
-    #[serde(default)]
-    pub trust_session_header: bool,
-}
-fn sttl() -> u64 { 3600 }
-fn cttl() -> u64 { 300 }
-fn msess() -> usize { 10_000 }
-fn mchal() -> usize { 10_000 }
-fn ssec() -> String { DEFAULT_SESSION_SECRET.into() }
-impl Default for StoreCfg {
-    fn default() -> Self {
-        Self {
-            session_ttl_s: 3600,
-            challenge_ttl_s: 300,
-            max_sessions: 10_000,
-            max_challenges: 10_000,
-            session_secret: ssec(),
-            trust_session_header: false,
-        }
-    }
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            mode: default_mode(),
-            thresholds: Thresholds::default(),
-            signals: SignalWeights::default(),
-            jitter_ratio: 0.2,
-            evidence_grace_ms: 5000,
-            honeypot: HoneypotCfg::default(),
-            traps: TrapsCfg::default(),
-            canary_len: 8,
-            tarpit: TarpitCfg::default(),
-            pow_difficulty: 3,
-            store: StoreCfg::default(),
-            tls: ja4::TlsCfg::default(),
-            labyrinth: labyrinth::LabyrinthCfg::default(),
-            allowlist: allowlist::AllowlistCfg::default(),
-            mandates: mandate::MandateCfg::default(),
-            web_bot_auth: web_bot_auth::WebBotAuthCfg::default(),
-            paywall: paywall::PaywallCfg::default(),
-            mcp: mcp::McpCfg::default(),
-            obs: obs::ObsCfg::default(),
-            proxy: ProxyCfg::default(),
-            consent: consent::ConsentCfg::default(),
-            rate_limit: ratelimit::RateLimitCfg::default(),
-        }
-    }
-}
-
-impl Config {
-    pub fn from_json(s: &str) -> Config {
-        serde_json::from_str(s).unwrap_or_else(|_| Config::default())
-    }
-
-    /// Strict JSON parser that surfaces syntax/type errors instead of silently using defaults.
-    pub fn try_from_json(s: &str) -> Result<Config, serde_json::Error> {
-        serde_json::from_str(s)
-    }
-
-    /// Returns true when running in observe-only (`mode == "shadow"`) mode.
-    pub fn is_shadow(&self) -> bool {
-        self.mode.eq_ignore_ascii_case("shadow")
-    }
-
-    /// Generate a ready-to-use JSON config for a named deployment preset with fresh random secrets.
-    /// Supported presets: `anti-scraper`, `publisher`, `mcp-gateway`, `agent-gateway`.
-    pub fn preset_json(preset: &str) -> Result<String, String> {
-        let session_secret = random_hex(24);
-        let watermark_secret = random_hex(24);
-        let receipt_secret = random_hex(24);
-        let val = match preset {
-            "anti-scraper" => serde_json::json!({
-                "mode": "enforce",
-                "pow_difficulty": 3,
-                "store": { "session_secret": session_secret, "trust_session_header": false },
-                "traps": {
-                    "density": 0.3,
-                    "prompt_injection": false,
-                    "watermark": true,
-                    "watermark_secret": watermark_secret
-                },
-                "labyrinth": { "enabled": true, "delay_ms": 120, "links_per_page": 5, "paragraphs": 4 },
-                "consent": { "mode": "notice", "interstitial_from_action": "challenge", "terms_version": "v1", "terms_url": "/terms" },
-                "allowlist": { "ips": [], "paths": ["/healthz", "/robots.txt", "/sitemap.xml", "/static/*"], "user_agents": [] },
-                "obs": { "json_logs": true, "max_traces": 512, "auth_health_endpoints": false },
-                "proxy": { "max_connections": 4096, "upstream_connect_timeout_ms": 5000, "upstream_response_timeout_ms": 30000, "http1_header_read_timeout_ms": 10000, "http2_max_concurrent_streams": 128, "drain_timeout_s": 15 }
-            }),
-            "publisher" => serde_json::json!({
-                "mode": "enforce",
-                "store": { "session_secret": session_secret, "trust_session_header": false },
-                "traps": {
-                    "density": 0.3,
-                    "prompt_injection": false,
-                    "watermark": true,
-                    "watermark_secret": watermark_secret
-                },
-                "labyrinth": { "enabled": true, "delay_ms": 120 },
-                "consent": { "mode": "notice", "interstitial_from_action": "challenge", "terms_version": "v1", "terms_url": "/terms", "tdm_reservation": true, "content_signals_robots": true },
-                "allowlist": { "ips": [], "paths": ["/healthz", "/robots.txt", "/sitemap.xml", "/.well-known/*"], "user_agents": [] },
-                "web_bot_auth": { "enabled": true, "trusted_keys": [] },
-                "paywall": {
-                    "enabled": true,
-                    "price_usd": "0.002",
-                    "asset": "USDC",
-                    "network": "base",
-                    "pay_to": "0x0000000000000000000000000000000000000000",
-                    "free_paths": ["/robots.txt", "/sitemap.xml", "/.well-known/*"],
-                    "receipt_secret": receipt_secret,
-                    "trigger_score": 55
-                },
-                "obs": { "json_logs": true, "max_traces": 512 }
-            }),
-            "mcp-gateway" => serde_json::json!({
-                "mode": "enforce",
-                "store": { "session_secret": session_secret, "trust_session_header": false },
-                "traps": { "prompt_injection": false, "watermark": false, "watermark_secret": watermark_secret },
-                "allowlist": { "ips": [], "paths": ["/healthz", "/mcp", "/mcp/*"], "user_agents": [] },
-                "mandates": { "enabled": true, "trusted_owners": [] },
-                "web_bot_auth": { "enabled": true, "trusted_keys": [] },
-                "mcp": {
-                    "enabled": true,
-                    "paths": ["/mcp", "/mcp/*"],
-                    "allowed_tools": [],
-                    "denied_tools": ["exec_shell", "run_command"],
-                    "require_verified_agent": true,
-                    "pin_tool_definitions": true,
-                    "scan_tool_poisoning": true,
-                    "enforce_header_consistency": true,
-                    "max_calls_per_session": 100,
-                    "max_calls_per_ip": 200,
-                    "max_body_bytes": 262144
-                },
-                "obs": { "json_logs": true, "max_traces": 1024 }
-            }),
-            "agent-gateway" => serde_json::json!({
-                "mode": "shadow",
-                "store": { "session_secret": session_secret, "trust_session_header": false },
-                "traps": { "prompt_injection": false, "watermark": true, "watermark_secret": watermark_secret },
-                "allowlist": { "ips": [], "paths": ["/healthz"], "user_agents": [] },
-                "mandates": { "enabled": true, "trusted_owners": [] },
-                "web_bot_auth": { "enabled": true, "trusted_keys": [] },
-                "obs": { "json_logs": true, "max_traces": 1024 }
-            }),
-            other => {
-                return Err(format!(
-                    "unknown preset '{other}' (expected: anti-scraper, publisher, mcp-gateway, agent-gateway)"
-                ))
-            }
-        };
-        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
-    }
-
-    /// Return config field names that are still set to built-in default cryptographic secrets.
-    pub fn default_secret_warnings(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if self.store.session_secret == DEFAULT_SESSION_SECRET {
-            out.push("store.session_secret");
-        }
-        if self.traps.watermark && self.traps.watermark_secret == DEFAULT_WATERMARK_SECRET {
-            out.push("traps.watermark_secret");
-        }
-        if self.paywall.enabled
-            && self.paywall.receipt_secret == paywall::DEFAULT_PAYWALL_SECRET
-        {
-            out.push("paywall.receipt_secret");
-        }
-        out
-    }
-
-    /// Normalized honeypot prefix (always starts with '/', no trailing '/').
-    pub fn honeypot_prefix(&self) -> String {
-        let trimmed = self.honeypot.prefix.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
-            "/__ghp".into()
-        } else if trimmed.starts_with('/') {
-            trimmed.to_string()
-        } else {
-            format!("/{trimmed}")
-        }
-    }
-}
-
 const UA_PATTERNS: &[&str] = &[
     "headless",
     "phantomjs",
@@ -565,64 +160,13 @@ impl BeaconTelemetry {
         if self.tab_hidden {
             return false;
         }
-        // Client claims significantly more elapsed time than the server actually waited since probe issuance
         if let (Some(client_ms), Some(server_ms)) = (self.client_elapsed_ms, server_elapsed_ms) {
             if client_ms > server_ms.saturating_add(5000) {
                 return true;
             }
         }
-        // Visible tab ran >= 200ms with zero animation frames rendered
         self.raf_frames == Some(0) && self.client_elapsed_ms.unwrap_or(0) >= 200
     }
-}
-
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Session {
-    pub ts: Vec<u64>,               // ms timestamps (uniform-jitter detection)
-    pub hits: HashMap<String, u64>, // probe token -> last hit ms
-    pub beacons: Vec<String>,       // beaconed tokens from the JS shim
-    pub issued: Vec<String>,        // probe tokens issued on html pages
-    pub passed_until: u64,          // PoW grace expiry (unix seconds)
-    pub last_seen_s: u64,           // unix seconds of last activity (for TTL eviction)
-    pub labyrinth_hits: u32,        // hits to hidden AI labyrinth honeypot routes
-    pub automated_js: bool,         // JS beacon reported webdriver / headless browser signals
-    pub clock_skew_js: bool,        // JS beacon timing contradicted server clock or rAF rendering
-    pub last_ja4: Option<String>,   // last observed JA4 fingerprint on this session
-    pub cross_surface_hits: u32,    // probe/beacon/labyrinth token used from a different session/IP (G6)
-    pub consent_granted_s: u64,     // unix seconds when visitor explicitly confirmed human consent
-    pub recent_paths: Vec<(u64, String)>, // (ts_ms, content path) for agentic navigation velocity detection
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Challenge {
-    pub diff: u32,
-    pub path: String,
-    pub sid: String,
-    pub created_s: u64,
-}
-
-/// Maps an issued probe token or labyrinth seed back to the originating session (Gap G6).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TokenOwner {
-    pub sid: String,
-    pub issued_s: u64,
-    #[serde(default)]
-    pub issued_ms: u64,
-}
-
-/// Portable snapshot of GuardCore state for persistence (`--state-file`) and multi-node sync (`/sync`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StateSnapshot {
-    pub sessions: HashMap<String, Session>,
-    pub challenges: HashMap<String, Challenge>,
-    pub attributions: HashMap<String, watermark::AttributionRecord>,
-    pub probe_owners: HashMap<String, TokenOwner>,
-    pub labyrinth_owners: HashMap<String, TokenOwner>,
-    pub paywall_credits: HashMap<String, u64>,
-    pub mcp_tool_pins: HashMap<String, String>,
-    pub mandate_usage: HashMap<String, (u64, bool)>,
 }
 
 /// Request context handed to inspect(). Adapters fill what they know.
@@ -632,162 +176,9 @@ pub struct Ctx<'a> {
     pub ua: &'a str,
     pub ip: &'a str,
     pub session: Option<&'a str>,
-    pub ja3_browser: Option<bool>, // set by TLS-terminating front (JA4/TLS check)
-    pub ja4: Option<&'a str>,      // computed FoxIO JA4 fingerprint, when TLS-terminated
-    pub path: Option<&'a str>,     // request path (used for allowlist path rules)
-}
-
-#[derive(Default, Clone, Debug)]
-pub struct Stats {
-    pub requests_total: u64,
-    pub allowlisted_total: u64,
-    pub actions: HashMap<String, u64>,
-    pub signals: HashMap<String, u64>,
-    pub pow_issued: u64,
-    pub pow_passed: u64,
-    pub pow_failed: u64,
-    pub labyrinth_pages_served: u64,
-    pub watermarks_issued: u64,
-    pub mandate_allowed: u64,
-    pub mandate_denied: u64,
-    pub web_bot_verified: u64,
-    pub web_bot_rejected: u64,
-    pub paywall_challenged: u64,
-    pub paywall_paid: u64,
-    pub mcp_calls_allowed: u64,
-    pub mcp_calls_blocked: u64,
-    pub mcp_poisoning_detected: u64,
-    pub consent_granted: u64,
-    pub consent_misrepresented: u64,
-    pub rate_limited_total: u64,
-    pub ja4_counts: HashMap<String, u64>,
-}
-
-/// Serializable point-in-time snapshot of GuardCore observability metrics.
-#[derive(Clone, Debug, Serialize)]
-pub struct StatsSnapshot {
-    pub requests_total: u64,
-    pub allowlisted_total: u64,
-    pub actions: HashMap<String, u64>,
-    pub signals: HashMap<String, u64>,
-    pub pow_issued: u64,
-    pub pow_passed: u64,
-    pub pow_failed: u64,
-    pub labyrinth_pages_served: u64,
-    pub watermarks_issued: u64,
-    pub mandate_allowed: u64,
-    pub mandate_denied: u64,
-    pub web_bot_verified: u64,
-    pub web_bot_rejected: u64,
-    pub paywall_challenged: u64,
-    pub paywall_paid: u64,
-    pub mcp_calls_allowed: u64,
-    pub mcp_calls_blocked: u64,
-    pub mcp_poisoning_detected: u64,
-    pub consent_granted: u64,
-    pub consent_misrepresented: u64,
-    pub rate_limited_total: u64,
-    pub active_sessions: usize,
-    pub active_challenges: usize,
-    pub stored_attributions: usize,
-    pub audit_rows: usize,
-    pub top_ja4: Vec<(String, u64)>,
-}
-
-impl StatsSnapshot {
-    /// Render metrics in Prometheus text exposition format (0.0.4).
-    pub fn to_prometheus(&self) -> String {
-        use std::fmt::Write;
-        let mut out = String::new();
-        let _ = writeln!(out, "# HELP guardkit_requests_total Total inspected HTTP requests.");
-        let _ = writeln!(out, "# TYPE guardkit_requests_total counter");
-        let _ = writeln!(out, "guardkit_requests_total {}", self.requests_total);
-
-        let _ = writeln!(out, "# HELP guardkit_allowlisted_total Requests bypassed via allowlist.");
-        let _ = writeln!(out, "# TYPE guardkit_allowlisted_total counter");
-        let _ = writeln!(out, "guardkit_allowlisted_total {}", self.allowlisted_total);
-
-        let _ = writeln!(out, "# HELP guardkit_actions_total Verdicts by action.");
-        let _ = writeln!(out, "# TYPE guardkit_actions_total counter");
-        for action in ["allow", "warn", "tarpit", "challenge", "paywall", "trap", "block"] {
-            let v = self.actions.get(action).copied().unwrap_or(0);
-            let _ = writeln!(out, "guardkit_actions_total{{action=\"{action}\"}} {v}");
-        }
-
-        let _ = writeln!(out, "# HELP guardkit_signals_total Triggered detection signals.");
-        let _ = writeln!(out, "# TYPE guardkit_signals_total counter");
-        let mut sigs: Vec<(&String, &u64)> = self.signals.iter().collect();
-        sigs.sort_by(|a, b| a.0.cmp(b.0));
-        for (name, v) in sigs {
-            let _ = writeln!(out, "guardkit_signals_total{{signal=\"{name}\"}} {v}");
-        }
-
-        let _ = writeln!(out, "# HELP guardkit_pow_total Proof-of-Work challenge counters.");
-        let _ = writeln!(out, "# TYPE guardkit_pow_total counter");
-        let _ = writeln!(out, "guardkit_pow_total{{result=\"issued\"}} {}", self.pow_issued);
-        let _ = writeln!(out, "guardkit_pow_total{{result=\"passed\"}} {}", self.pow_passed);
-        let _ = writeln!(out, "guardkit_pow_total{{result=\"failed\"}} {}", self.pow_failed);
-
-        let _ = writeln!(out, "# HELP guardkit_labyrinth_pages_total Synthetic labyrinth pages served.");
-        let _ = writeln!(out, "# TYPE guardkit_labyrinth_pages_total counter");
-        let _ = writeln!(out, "guardkit_labyrinth_pages_total {}", self.labyrinth_pages_served);
-
-        let _ = writeln!(out, "# HELP guardkit_watermarks_issued_total Per-session watermarks embedded.");
-        let _ = writeln!(out, "# TYPE guardkit_watermarks_issued_total counter");
-        let _ = writeln!(out, "guardkit_watermarks_issued_total {}", self.watermarks_issued);
-
-        let _ = writeln!(out, "# HELP guardkit_mandate_total Ed25519 agent mandate evaluations.");
-        let _ = writeln!(out, "# TYPE guardkit_mandate_total counter");
-        let _ = writeln!(out, "guardkit_mandate_total{{result=\"allowed\"}} {}", self.mandate_allowed);
-        let _ = writeln!(out, "guardkit_mandate_total{{result=\"denied\"}} {}", self.mandate_denied);
-
-        let _ = writeln!(out, "# HELP guardkit_web_bot_auth_total RFC 9421 Web Bot Auth evaluations.");
-        let _ = writeln!(out, "# TYPE guardkit_web_bot_auth_total counter");
-        let _ = writeln!(out, "guardkit_web_bot_auth_total{{result=\"verified\"}} {}", self.web_bot_verified);
-        let _ = writeln!(out, "guardkit_web_bot_auth_total{{result=\"rejected\"}} {}", self.web_bot_rejected);
-
-        let _ = writeln!(out, "# HELP guardkit_paywall_total HTTP 402 / x402 paywall counters.");
-        let _ = writeln!(out, "# TYPE guardkit_paywall_total counter");
-        let _ = writeln!(out, "guardkit_paywall_total{{result=\"challenged\"}} {}", self.paywall_challenged);
-        let _ = writeln!(out, "guardkit_paywall_total{{result=\"paid\"}} {}", self.paywall_paid);
-
-        let _ = writeln!(out, "# HELP guardkit_mcp_total MCP Security Gateway inspection counters.");
-        let _ = writeln!(out, "# TYPE guardkit_mcp_total counter");
-        let _ = writeln!(out, "guardkit_mcp_total{{result=\"allowed\"}} {}", self.mcp_calls_allowed);
-        let _ = writeln!(out, "guardkit_mcp_total{{result=\"blocked\"}} {}", self.mcp_calls_blocked);
-        let _ = writeln!(out, "guardkit_mcp_total{{result=\"poisoning_detected\"}} {}", self.mcp_poisoning_detected);
-
-        let _ = writeln!(out, "# HELP guardkit_consent_total Explicit human consent & misrepresentation counters.");
-        let _ = writeln!(out, "# TYPE guardkit_consent_total counter");
-        let _ = writeln!(out, "guardkit_consent_total{{result=\"granted\"}} {}", self.consent_granted);
-        let _ = writeln!(out, "guardkit_consent_total{{result=\"misrepresented\"}} {}", self.consent_misrepresented);
-
-        let _ = writeln!(out, "# HELP guardkit_rate_limited_total Requests rejected by per-IP token-bucket rate limiter.");
-        let _ = writeln!(out, "# TYPE guardkit_rate_limited_total counter");
-        let _ = writeln!(out, "guardkit_rate_limited_total {}", self.rate_limited_total);
-
-        let _ = writeln!(out, "# HELP guardkit_active_sessions Active tracked sessions in memory.");
-        let _ = writeln!(out, "# TYPE guardkit_active_sessions gauge");
-        let _ = writeln!(out, "guardkit_active_sessions {}", self.active_sessions);
-
-        let _ = writeln!(out, "# HELP guardkit_active_challenges Active pending PoW challenges.");
-        let _ = writeln!(out, "# TYPE guardkit_active_challenges gauge");
-        let _ = writeln!(out, "guardkit_active_challenges {}", self.active_challenges);
-
-        out
-    }
-}
-
-#[derive(Default)]
-pub struct Store {
-    pub sessions: HashMap<String, Session>,
-    pub challenges: HashMap<String, Challenge>,
-    pub attributions: HashMap<String, watermark::AttributionRecord>,
-    pub consents: HashMap<String, consent::ConsentRecord>,
-    pub probe_owners: HashMap<String, TokenOwner>,
-    pub labyrinth_owners: HashMap<String, TokenOwner>,
-    pub stats: Stats,
-    ops: u64,
+    pub ja3_browser: Option<bool>,
+    pub ja4: Option<&'a str>,
+    pub path: Option<&'a str>,
 }
 
 /// Shared guard core. Internally holds `Arc<RwLock<Arc<Config>>>` (for live hot-reload)
@@ -823,7 +214,12 @@ impl GuardCore {
     }
 
     /// Evaluate the per-IP token-bucket rate limiter BEFORE expensive crypto / scoring.
-    pub fn check_rate_limit(&self, ip: &str, path: Option<&str>, ua: &str) -> ratelimit::RateLimitOutcome {
+    pub fn check_rate_limit(
+        &self,
+        ip: &str,
+        path: Option<&str>,
+        ua: &str,
+    ) -> ratelimit::RateLimitOutcome {
         let cfg = self.config();
         if !cfg.rate_limit.enabled {
             return ratelimit::RateLimitOutcome::Allowed;
@@ -852,19 +248,18 @@ impl GuardCore {
             .clone()
     }
 
-    /// Hot-reload `Config` at runtime (also registers any new preloaded mandates & Web Bot Auth keys).
+    /// Hot-reload `Config` at runtime (syncs static WBA keys, audit ring cap, and preloaded mandates).
     pub fn reload_config(&self, new_cfg: Config) {
         {
             let mut m = self.lock_mandates();
+            m.set_max_rows(new_cfg.mandates.max_audit_rows);
             for sm in &new_cfg.mandates.preloaded {
                 let _ = m.register_mandate(sm.clone(), &new_cfg.mandates.trusted_owners);
             }
         }
         {
             let mut w = self.lock_web_bot_auth();
-            for k in &new_cfg.web_bot_auth.trusted_keys {
-                let _ = w.register_key(k.clone());
-            }
+            w.sync_static_keys(&new_cfg.web_bot_auth.trusted_keys);
         }
         let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
         *guard = Arc::new(new_cfg);
@@ -896,27 +291,22 @@ impl GuardCore {
             .query(limit, action, min_score, trace_id)
     }
 
-    /// Lock the inner store for mutation. `&self` methods keep this Send/Sync-friendly.
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Lock the mandate & audit engine.
     pub fn lock_mandates(&self) -> std::sync::MutexGuard<'_, mandate::MandateEngine> {
         self.mandates.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Lock the RFC 9421 Web Bot Auth key registry.
     pub fn lock_web_bot_auth(&self) -> std::sync::MutexGuard<'_, web_bot_auth::WebBotRegistry> {
         self.web_bot_auth.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Lock the HTTP 402 / x402 paywall engine.
     pub fn lock_paywall(&self) -> std::sync::MutexGuard<'_, paywall::PaywallEngine> {
         self.paywall.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Lock the MCP Security Gateway inspector.
     pub fn lock_mcp(&self) -> std::sync::MutexGuard<'_, mcp::McpInspector> {
         self.mcp.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -996,11 +386,14 @@ impl GuardCore {
     }
 
     /// Inspect an outbound MCP `tools/list` response (JSON) for Tool Poisoning & rug-pulls.
-    pub fn inspect_mcp_tools_list(&self, path: &str, body: &[u8], sid: &str) -> mcp::McpResponseOutcome {
+    pub fn inspect_mcp_tools_list(
+        &self,
+        path: &str,
+        body: &[u8],
+        sid: &str,
+    ) -> mcp::McpResponseOutcome {
         let cfg = self.config();
-        let out = self
-            .lock_mcp()
-            .inspect_tools_list_response(&cfg.mcp, body);
+        let out = self.lock_mcp().inspect_tools_list_response(&cfg.mcp, body);
         self.record_mcp_response_outcome(path, sid, &out);
         out
     }
@@ -1013,9 +406,7 @@ impl GuardCore {
         sid: &str,
     ) -> mcp::McpResponseOutcome {
         let cfg = self.config();
-        let out = self
-            .lock_mcp()
-            .inspect_tools_list_sse(&cfg.mcp, sse_body);
+        let out = self.lock_mcp().inspect_tools_list_sse(&cfg.mcp, sse_body);
         self.record_mcp_response_outcome(path, sid, &out);
         out
     }
@@ -1044,6 +435,64 @@ impl GuardCore {
                 Some(format!("tool:{tool_name}")),
             );
         }
+    }
+
+    /// Check free-path rules and prepaid credits only (without incrementing `paywall_challenged`),
+    /// returning `Some(Free | Paid)` when satisfied, or `None` when a payment header/facilitator check is needed.
+    pub fn check_paywall_prepaid(
+        &self,
+        path: &str,
+        method: &str,
+        sid: &str,
+        verified_operator: Option<&str>,
+    ) -> Option<paywall::PaywallOutcome> {
+        let cfg = self.config();
+        let outcome =
+            self.lock_paywall()
+                .check_free_or_prepaid(&cfg.paywall, path, verified_operator, Some(sid))?;
+        if let paywall::PaywallOutcome::Paid {
+            ref payer,
+            settled_via,
+            ..
+        } = outcome
+        {
+            self.lock().stats.paywall_paid += 1;
+            self.lock_mandates().record_audit(
+                "paywall",
+                sid,
+                method,
+                path,
+                0,
+                "allow",
+                Vec::new(),
+                Some(format!("paid:{payer}")),
+                Some(settled_via.to_string()),
+            );
+        }
+        Some(outcome)
+    }
+
+    /// Record a rejected / unfulfilled paywall challenge in metrics & audit chain.
+    pub fn record_paywall_challenged(
+        &self,
+        path: &str,
+        method: &str,
+        sid: &str,
+        verified_operator: Option<&str>,
+        reason: &str,
+    ) {
+        self.lock().stats.paywall_challenged += 1;
+        self.lock_mandates().record_audit(
+            "paywall",
+            sid,
+            method,
+            path,
+            0,
+            "paywall",
+            vec!["payment_required".to_string()],
+            verified_operator.map(|o| format!("wba:{o}")),
+            Some(reason.to_string()),
+        );
     }
 
     /// Evaluate HTTP 402 payment headers / prepaid credits, updating stats & audit chain.
@@ -1082,18 +531,7 @@ impl GuardCore {
                 );
             }
             paywall::PaywallOutcome::Required { reason } => {
-                self.lock().stats.paywall_challenged += 1;
-                self.lock_mandates().record_audit(
-                    "paywall",
-                    sid,
-                    method,
-                    path,
-                    0,
-                    "paywall",
-                    vec!["payment_required".to_string()],
-                    verified_operator.map(|o| format!("wba:{o}")),
-                    Some((*reason).to_string()),
-                );
+                self.record_paywall_challenged(path, method, sid, verified_operator, reason);
             }
         }
         outcome
@@ -1254,8 +692,9 @@ impl GuardCore {
 
     /// Run a what-if policy replay of recorded audit rows against a candidate `Config`.
     pub fn replay_policy(&self, candidate: &Config) -> mandate::ReplayDiff {
-        let m = self.lock_mandates();
-        mandate::replay_compare(&m.rows, candidate)
+        let mut m = self.lock_mandates();
+        let slice = m.rows.make_contiguous();
+        mandate::replay_compare(slice, candidate)
     }
 
     /// Snapshot current counters, active store sizes, and top JA4 fingerprints.
@@ -1358,11 +797,9 @@ impl GuardCore {
         {
             let mut g = self.lock();
             Self::touch3(&mut g, sid).consent_granted_s = ts_s;
-            if g.consents.len() >= cfg.store.max_sessions.max(1024) {
-                g.consents.clear();
-            }
             g.consents.insert(sid.to_string(), rec.clone());
             g.stats.consent_granted += 1;
+            g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, ts_s);
         }
         self.lock_mandates().record_audit(
             "consent_granted",
@@ -1437,88 +874,11 @@ impl GuardCore {
         }
     }
 
-    /// Evict expired sessions & challenges, and enforce hard size caps to prevent OOM.
+    /// Evict expired sessions, challenges, consents & enforce hard size caps to prevent OOM.
     pub fn cleanup_expired(&self) {
         let cfg = self.config();
         let mut g = self.lock();
-        Self::cleanup_store(&mut g, &cfg.store, now_s());
-    }
-
-    fn maybe_cleanup(store: &mut Store, cfg: &StoreCfg, now: u64) {
-        store.ops = store.ops.wrapping_add(1);
-        if store.ops % 256 == 0
-            || store.sessions.len() > cfg.max_sessions
-            || store.challenges.len() > cfg.max_challenges
-        {
-            Self::cleanup_store(store, cfg, now);
-        }
-    }
-
-    fn cleanup_store(store: &mut Store, cfg: &StoreCfg, now: u64) {
-        let sttl = cfg.session_ttl_s;
-        store.sessions.retain(|_, st| {
-            let active = now.saturating_sub(st.last_seen_s) <= sttl;
-            let has_grace = st.passed_until > now;
-            active || has_grace
-        });
-
-        let cttl = cfg.challenge_ttl_s;
-        store
-            .challenges
-            .retain(|_, ch| now.saturating_sub(ch.created_s) <= cttl);
-
-        store
-            .attributions
-            .retain(|_, rec| now.saturating_sub(rec.issued_s) <= sttl.max(86400));
-
-        if store.attributions.len() > cfg.max_sessions {
-            let excess = store.attributions.len() - cfg.max_sessions;
-            let mut entries: Vec<(String, u64)> = store
-                .attributions
-                .iter()
-                .map(|(k, v)| (k.clone(), v.issued_s))
-                .collect();
-            entries.sort_by_key(|(_, ts)| *ts);
-            for (k, _) in entries.into_iter().take(excess) {
-                store.attributions.remove(&k);
-            }
-        }
-
-        if store.sessions.len() > cfg.max_sessions {
-            let excess = store.sessions.len() - cfg.max_sessions;
-            let mut entries: Vec<(String, u64)> = store
-                .sessions
-                .iter()
-                .map(|(k, v)| (k.clone(), v.last_seen_s))
-                .collect();
-            entries.sort_by_key(|(_, ts)| *ts);
-            for (k, _) in entries.into_iter().take(excess) {
-                store.sessions.remove(&k);
-            }
-        }
-
-        if store.challenges.len() > cfg.max_challenges {
-            let excess = store.challenges.len() - cfg.max_challenges;
-            let mut entries: Vec<(String, u64)> = store
-                .challenges
-                .iter()
-                .map(|(k, v)| (k.clone(), v.created_s))
-                .collect();
-            entries.sort_by_key(|(_, ts)| *ts);
-            for (k, _) in entries.into_iter().take(excess) {
-                store.challenges.remove(&k);
-            }
-        }
-
-        store
-            .probe_owners
-            .retain(|_, o| now.saturating_sub(o.issued_s) <= sttl);
-        store
-            .labyrinth_owners
-            .retain(|_, o| now.saturating_sub(o.issued_s) <= sttl);
-        let owner_cap = cfg.max_sessions.saturating_mul(2).max(1024);
-        evict_oldest_owners(&mut store.probe_owners, owner_cap);
-        evict_oldest_owners(&mut store.labyrinth_owners, owner_cap);
+        g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now_s());
     }
 
     /// Public helper used by tests/ports: seed ts history of a session (create if absent).
@@ -1533,7 +893,6 @@ impl GuardCore {
         push_bounded(&mut st.ts, ms, MAX_TS_PER_SESSION);
     }
 
-    /// Borrow the session for a sid, creating it if absent (internal borrow helper).
     fn touch3<'a>(s: &'a mut Store, sid: &str) -> &'a mut Session {
         let now = now_s();
         let st = s.sessions.entry(sid.to_string()).or_default();
@@ -1634,7 +993,7 @@ impl GuardCore {
                 );
             }
         }
-        Self::maybe_cleanup(&mut g, &cfg.store, now);
+        g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
     }
 
     /// Associate a labyrinth entry seed with the session it was injected for (cross-surface G6).
@@ -1653,12 +1012,10 @@ impl GuardCore {
                 issued_ms: now_ms(),
             },
         );
-        Self::maybe_cleanup(&mut g, &cfg.store, now);
+        g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
     }
 
     /// Record a probe image/resource fetch for `sid`.
-    /// Inserts a new hit timestamp on first hit or updates it on repeat hits.
-    /// If `tok` was issued to a different session/IP, correlates both sessions (Gap G6).
     pub fn note_probe_hit(&self, sid: &str, tok: &str) -> bool {
         self.note_probe_hit_at(sid, tok, now_ms())
     }
@@ -1688,7 +1045,7 @@ impl GuardCore {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
             }
         }
-        Self::maybe_cleanup(&mut s, &cfg.store, now);
+        s.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
         true
     }
 
@@ -1697,7 +1054,6 @@ impl GuardCore {
     }
 
     /// Record beacon tokens and optional JS behavioral telemetry (headless/webdriver detection).
-    /// Also correlates cross-surface beacon tokens issued to another IP/session (Gap G6).
     pub fn mark_beacon_with_telemetry(
         &self,
         sid: &str,
@@ -1758,11 +1114,10 @@ impl GuardCore {
             st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
         }
 
-        Self::maybe_cleanup(&mut g, &cfg.store, now);
+        g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
     }
 
     /// Record that a session crawled into the hidden AI Labyrinth honeypot.
-    /// If `seed` was issued to a different session/IP, escalates both sessions (Gap G6).
     pub fn note_labyrinth_hit(&self, sid: &str, seed: &str) -> u32 {
         let cfg = self.config();
         let mut g = self.lock();
@@ -1786,7 +1141,7 @@ impl GuardCore {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
             }
         }
-        Self::maybe_cleanup(&mut g, &cfg.store, now);
+        g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
         hits
     }
 
@@ -1794,7 +1149,7 @@ impl GuardCore {
     pub fn export_state(&self) -> StateSnapshot {
         let cfg = self.config();
         let mut g = self.lock();
-        Self::cleanup_store(&mut g, &cfg.store, now_s());
+        g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now_s());
         let paywall_credits = self.lock_paywall().export_credits();
         let mcp_tool_pins = self.lock_mcp().tool_pins.clone();
         let mandate_usage = self
@@ -1807,6 +1162,7 @@ impl GuardCore {
             sessions: g.sessions.clone(),
             challenges: g.challenges.clone(),
             attributions: g.attributions.clone(),
+            consents: g.consents.clone(),
             probe_owners: g.probe_owners.clone(),
             labyrinth_owners: g.labyrinth_owners.clone(),
             paywall_credits,
@@ -1816,7 +1172,7 @@ impl GuardCore {
     }
 
     /// Merge an incoming state snapshot (e.g. from `--state-file` or peer `/sync`), preserving
-    /// the strictest security flags, longest PoW grace windows, credits, MCP pins, and mandate usage.
+    /// the strictest security flags, longest PoW/consent grace windows, credits, MCP pins, and mandate usage.
     pub fn import_state(&self, snap: StateSnapshot) -> usize {
         let cfg = self.config();
         let merged_sessions = {
@@ -1829,6 +1185,7 @@ impl GuardCore {
                     Some(cur) => {
                         cur.passed_until = cur.passed_until.max(inc.passed_until);
                         cur.last_seen_s = cur.last_seen_s.max(inc.last_seen_s);
+                        cur.consent_granted_s = cur.consent_granted_s.max(inc.consent_granted_s);
                         cur.labyrinth_hits = cur.labyrinth_hits.max(inc.labyrinth_hits);
                         cur.cross_surface_hits = cur.cross_surface_hits.max(inc.cross_surface_hits);
                         cur.automated_js |= inc.automated_js;
@@ -1864,6 +1221,16 @@ impl GuardCore {
             for (k, v) in snap.attributions {
                 g.attributions.entry(k).or_insert(v);
             }
+            for (k, v) in snap.consents {
+                g.consents
+                    .entry(k)
+                    .and_modify(|cur| {
+                        if v.granted_s > cur.granted_s {
+                            *cur = v.clone();
+                        }
+                    })
+                    .or_insert(v);
+            }
             for (k, v) in snap.probe_owners {
                 g.probe_owners.entry(k).or_insert(v);
             }
@@ -1871,7 +1238,7 @@ impl GuardCore {
                 g.labyrinth_owners.entry(k).or_insert(v);
             }
 
-            Self::cleanup_store(&mut g, &cfg.store, now);
+            g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
             count
         };
 
@@ -1941,7 +1308,7 @@ impl GuardCore {
                 issued_s: ts,
             },
         );
-        Self::maybe_cleanup(&mut g, &cfg.store, ts);
+        g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, ts);
         (canary_id, zw)
     }
 
@@ -1998,12 +1365,10 @@ impl GuardCore {
                 created_s: now,
             },
         );
-        Self::maybe_cleanup(&mut g, &cfg.store, now);
+        g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
         tok
     }
 
-    /// Verify a PoW solution. Consumes the challenge on success and grants PoW grace to `ch.sid`
-    /// (and optionally an additional `caller_sid` if a cookie session differs).
     pub fn pow_verify(&self, tok: &str, nonce: &str) -> bool {
         self.pow_verify_for(tok, nonce, None)
     }
@@ -2122,6 +1487,9 @@ impl GuardCore {
         // uniform jitter over last 10 deltas (CV) - computed BEFORE pushing current ts
         let now_millis = now_ms();
         let now_secs = now_s();
+        let track_nav = ctx
+            .path
+            .is_some_and(|p| is_navigation_candidate(ctx.method, p, ctx.headers));
         let (
             labyrinth_tripped,
             automated_js,
@@ -2170,22 +1538,23 @@ impl GuardCore {
             }
             push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
 
-            // Track unique non-asset content page visits over a sliding 10s window
-            // (detects machine-speed linear crawling by agentic browsers / self-hosted browser-use agents)
+            // Track unique navigation page visits over sliding window (excludes static assets & XHR/API fetches)
             let mut nav_tripped = false;
-            if let Some(p) = ctx.path {
-                if !is_static_asset_path(p) {
+            if track_nav {
+                if let Some(p) = ctx.path {
+                    let win_ms = cfg.nav_velocity_window_ms.max(1000);
+                    let max_pages = cfg.nav_velocity_max_pages.max(2);
                     st.recent_paths
-                        .retain(|(ts, _)| now_millis.saturating_sub(*ts) <= 10_000);
+                        .retain(|(ts, _)| now_millis.saturating_sub(*ts) <= win_ms);
                     if !st.recent_paths.iter().any(|(_, existing)| existing == p) {
-                        push_bounded(&mut st.recent_paths, (now_millis, p.to_string()), 16);
+                        push_bounded(&mut st.recent_paths, (now_millis, p.to_string()), max_pages.saturating_mul(2));
                     }
-                    if st.recent_paths.len() >= 8 {
+                    if st.recent_paths.len() >= max_pages {
                         nav_tripped = true;
                     }
                 }
             }
-            Self::maybe_cleanup(&mut g, &cfg.store, now_secs);
+            g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now_secs);
             (
                 lab_tripped,
                 auto_js,
@@ -2205,7 +1574,6 @@ impl GuardCore {
             });
         }
 
-        // probe hit without beacon (no JS executed)
         let probe_tripped = self.agent_evidence(&sid);
         if probe_tripped {
             sig.push(Signal {
@@ -2213,34 +1581,31 @@ impl GuardCore {
                 weight: w.probe_hit_no_beacon,
             });
         }
-        // session crawled into hidden AI labyrinth honeypot
         if labyrinth_tripped {
             sig.push(Signal {
                 name: "labyrinth_hit",
                 weight: w.labyrinth_hit,
             });
         }
-        // JS beacon reported webdriver / headless browser environment
         if automated_js {
             sig.push(Signal {
                 name: "headless_js",
                 weight: w.headless_js,
             });
         }
-        // JS beacon timing contradicted server elapsed clock or zero-frame render
         if clock_skew_js {
             sig.push(Signal {
                 name: "clock_skew_js",
                 weight: w.clock_skew_js,
             });
         }
-        // probe/beacon/labyrinth token traversed across different IPs/sessions (G6)
         if cross_surface_tripped {
             sig.push(Signal {
                 name: "cross_surface",
                 weight: w.cross_surface,
             });
         }
+
         // Session explicitly confirmed "I am human" consent, then triggered bot-only evidence!
         let cookie_consented = !had_consent
             && consent::extract_consent_cookie(ctx.headers)
@@ -2283,7 +1648,6 @@ impl GuardCore {
         let score = sig.iter().map(|s| s.weight).sum::<u32>().min(100);
         let action = self.action_for(score, &sid);
 
-        // Update observability counters & append tamper-evident audit row
         let sig_names: Vec<String> = sig.iter().map(|s| s.name.to_string()).collect();
         {
             let mut g = self.lock();
@@ -2298,17 +1662,19 @@ impl GuardCore {
                 }
             }
         }
-        self.lock_mandates().record_audit(
-            "inspect",
-            &sid,
-            ctx.method,
-            ctx.path.unwrap_or("/"),
-            score,
-            action,
-            sig_names,
-            None,
-            None,
-        );
+        if score >= cfg.mandates.audit_inspect_min_score {
+            self.lock_mandates().record_audit(
+                "inspect",
+                &sid,
+                ctx.method,
+                ctx.path.unwrap_or("/"),
+                score,
+                action,
+                sig_names,
+                None,
+                None,
+            );
+        }
 
         Verdict {
             score,
@@ -2331,14 +1697,10 @@ impl GuardCore {
         if s >= th.trap {
             return "trap";
         }
-        // Optional x402/Pay-Per-Crawl mode: route bots above trigger_score to HTTP 402 paywall
-        if cfg.paywall.enabled
-            && cfg.paywall.trigger_score.is_some_and(|t| s >= t)
-        {
+        if cfg.paywall.enabled && cfg.paywall.trigger_score.is_some_and(|t| s >= t) {
             return "paywall";
         }
         if s >= th.challenge {
-            // grace: session already passed PoW within 30 days -> downgrade to warn
             if let Some(st) = self.lock().sessions.get(sid) {
                 if st.passed_until > now_s() {
                     return "warn";
@@ -2366,50 +1728,36 @@ fn header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a
         .map(|(_, v)| v.as_str())
 }
 
-fn push_bounded<T>(v: &mut Vec<T>, item: T, max_len: usize) {
-    if v.len() >= max_len {
-        let drain_n = v.len() - max_len + 1;
-        v.drain(0..drain_n);
-    }
-    v.push(item);
-}
-
-fn record_hit_bounded(st: &mut Session, tok: &str, ts_ms: u64) {
-    if st.hits.len() >= MAX_TOKENS_PER_SESSION && !st.hits.contains_key(tok) {
-        if let Some(oldest_key) = st
-            .hits
-            .iter()
-            .min_by_key(|(_, ts)| **ts)
-            .map(|(k, _)| k.clone())
-        {
-            st.hits.remove(&oldest_key);
-        }
-    }
-    st.hits.insert(tok.to_string(), ts_ms);
-}
-
-fn evict_oldest_owners(map: &mut HashMap<String, TokenOwner>, cap: usize) {
-    if map.len() <= cap {
-        return;
-    }
-    let excess = map.len() - cap;
-    let mut entries: Vec<(String, u64)> = map
-        .iter()
-        .map(|(k, v)| (k.clone(), v.issued_s))
-        .collect();
-    entries.sort_by_key(|(_, ts)| *ts);
-    for (k, _) in entries.into_iter().take(excess) {
-        map.remove(&k);
-    }
-}
-
 fn is_static_asset_path(path: &str) -> bool {
     let low = path.to_ascii_lowercase();
     const EXTS: &[&str] = &[
         ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff",
-        ".woff2", ".ttf", ".map",
+        ".woff2", ".ttf", ".map", ".json",
     ];
     EXTS.iter().any(|e| low.ends_with(e))
+}
+
+/// Filter requests counted toward `nav_velocity_linear` so SPA/Next.js XHR/fetch bursts
+/// do not falsely trigger page-traversal velocity alerts for real humans.
+fn is_navigation_candidate(method: &str, path: &str, headers: &HashMap<String, String>) -> bool {
+    if !method.eq_ignore_ascii_case("GET") || is_static_asset_path(path) {
+        return false;
+    }
+    // Explicit Fetch Metadata: only top-level document navigations count when Sec-Fetch-Dest is sent
+    if let Some(dest) = header_ci(headers, "sec-fetch-dest") {
+        return dest.trim().eq_ignore_ascii_case("document");
+    }
+    // Exclude explicit XHR/fetch/JSON-only SPA API calls
+    if header_ci(headers, "x-requested-with").is_some() {
+        return false;
+    }
+    if let Some(acc) = header_ci(headers, "accept") {
+        let low = acc.to_ascii_lowercase();
+        if low.contains("application/json") && !low.contains("text/html") && !low.contains("*/*") {
+            return false;
+        }
+    }
+    !path.starts_with("/api/")
 }
 
 fn cv(deltas: &[i64]) -> Option<f64> {
@@ -2431,7 +1779,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nav_velocity_linear_flags_rapid_unique_page_crawl_but_ignores_assets() {
+    fn nav_velocity_linear_flags_rapid_unique_page_crawl_but_ignores_assets_and_spa_api() {
         let core = GuardCore::new(None);
         let mut h = HashMap::new();
         h.insert("accept-language".into(), "en-US".into());
@@ -2446,6 +1794,24 @@ mod tests {
                 ua: "Mozilla/5.0 Chrome/131.0",
                 ip: "203.0.113.10",
                 session: Some("asset-user"),
+                ja3_browser: Some(true),
+                ja4: None,
+                path: Some(&p),
+            });
+            assert!(!v.signals.iter().any(|s| s.name == "nav_velocity_linear"));
+        }
+
+        // SPA XHR/fetch API calls (Sec-Fetch-Dest: empty or /api/*) do NOT falsely trigger!
+        let mut spa_h = h.clone();
+        spa_h.insert("sec-fetch-dest".into(), "empty".into());
+        for i in 0..12 {
+            let p = format!("/api/v1/widget-{i}");
+            let v = core.inspect(Ctx {
+                headers: &spa_h,
+                method: "GET",
+                ua: "Mozilla/5.0 Chrome/131.0",
+                ip: "203.0.113.12",
+                session: Some("spa-human"),
                 ja3_browser: Some(true),
                 ja4: None,
                 path: Some(&p),
@@ -2527,7 +1893,6 @@ mod tests {
         };
         assert_eq!(core.resolve_sid(&ctx2), "ck:abc123");
 
-        // Unsigned / forged guard_sid cookie and untrusted x-guard-session MUST fall back to IP hash
         let mut forged = HashMap::new();
         forged.insert("cookie".into(), "guard_sid=forged-by-attacker".into());
         forged.insert("x-guard-session".into(), "attacker-session".into());
@@ -2551,7 +1916,6 @@ mod tests {
         assert!(core.note_probe_hit_at("sid-ev", "ptok1", old_ts));
         assert!(core.agent_evidence("sid-ev"));
 
-        // Marking beacon clears agent evidence for that token
         core.mark_beacons("sid-ev", &["ptok1".to_string()]);
         assert!(!core.agent_evidence("sid-ev"));
     }
@@ -2569,9 +1933,7 @@ mod tests {
             }
         }
         let n = nonce.expect("nonce found");
-        // Replay must fail (challenge consumed)
         assert!(!core.pow_verify(&tok, &n));
-        // Session now gets PoW grace (challenge downgraded to warn)
         assert_eq!(core.action_for(65, "sid-once"), "warn");
     }
 
@@ -2600,7 +1962,6 @@ mod tests {
         h.insert("accept-language".into(), "en-US".into());
         h.insert("sec-fetch-mode".into(), "navigate".into());
 
-        // Headless JS beacon telemetry (webdriver=true) => headless_js (45 -> tarpit)
         let tel = BeaconTelemetry {
             webdriver: true,
             ..Default::default()
@@ -2620,7 +1981,6 @@ mod tests {
         assert_eq!(v1.action, "tarpit");
         assert!(v1.signals.iter().any(|s| s.name == "headless_js"));
 
-        // Crawling labyrinth adds +70 => clamped to 100 => block!
         assert_eq!(core.note_labyrinth_hit("sid-hl", "idx-abc"), 1);
         let v2 = core.inspect(Ctx {
             headers: &h,
@@ -2660,7 +2020,6 @@ mod tests {
         let core = GuardCore::new(Some(cfg));
         let h = HashMap::new();
 
-        // Allowlisted path bypasses curl detection
         let v1 = core.inspect(Ctx {
             headers: &h,
             method: "GET",
@@ -2674,7 +2033,6 @@ mod tests {
         assert_eq!(v1.action, "allow");
         assert_eq!(v1.score, 0);
 
-        // Allowlisted CIDR bypasses curl detection
         let v2 = core.inspect(Ctx {
             headers: &h,
             method: "GET",
@@ -2687,7 +2045,6 @@ mod tests {
         });
         assert_eq!(v2.action, "allow");
 
-        // Regular curl gets challenged
         let v3 = core.inspect(Ctx {
             headers: &h,
             method: "GET",
@@ -2718,11 +2075,9 @@ mod tests {
         h.insert("accept-language".into(), "en-US".into());
         h.insert("sec-fetch-mode".into(), "navigate".into());
 
-        // Session A receives probe token & labyrinth seed
         core.register_probes("ip:aaaa", &["p_shared_tok".into()]);
         core.register_labyrinth_seed("ip:aaaa", "idx-shared");
 
-        // Different IP / session B hits the probe token -> both A and B get cross_surface (50)
         core.note_probe_hit("ip:bbbb", "p_shared_tok");
         let va = core.inspect(Ctx {
             headers: &h,
@@ -2749,7 +2104,6 @@ mod tests {
         assert_eq!(va.score, 50);
         assert_eq!(vb.score, 50);
 
-        // Session C crawls session A's labyrinth seed -> both A and C get labyrinth_hit (70) + cross_surface (50) => block!
         core.note_labyrinth_hit("ip:cccc", "idx-shared");
         let va2 = core.inspect(Ctx {
             headers: &h,
@@ -2776,10 +2130,11 @@ mod tests {
     }
 
     #[test]
-    fn state_snapshot_export_import_and_file_roundtrip() {
+    fn state_snapshot_export_import_preserves_consents_and_file_roundtrip() {
         let core1 = GuardCore::new(None);
         core1.note_labyrinth_hit("ck:sync1", "idx-1");
         let (cid, _) = core1.issue_watermark("ck:sync1", "/doc", Some("t13d1010h1_a"));
+        core1.record_consent("ck:sync1", "203.0.113.5", None, "Mozilla/5.0", "ru");
 
         let tmp_path = std::env::temp_dir().join(format!(
             "guardkit-state-test-{}.json",
@@ -2792,8 +2147,12 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_path);
 
         assert_eq!(merged, 1);
-        assert_eq!(core2.peek_session("ck:sync1").unwrap().labyrinth_hits, 1);
+        let s2 = core2.peek_session("ck:sync1").unwrap();
+        assert_eq!(s2.labyrinth_hits, 1);
+        assert!(s2.consent_granted_s > 0);
         assert_eq!(core2.lookup_canary(&cid).unwrap().sid, "ck:sync1");
+        let ev = core2.consent_evidence("ck:sync1");
+        assert!(ev.get("consent").and_then(|c| c.get("lang")).and_then(|v| v.as_str()) == Some("ru"));
     }
 
     #[test]
@@ -2801,7 +2160,6 @@ mod tests {
         let core = GuardCore::new(None);
         core.register_probes("ck:clk1", &["p_clk1".into()]);
 
-        // Background tab with 0 rAF frames must NOT be flagged (false-positive protection)
         let hidden_tel = BeaconTelemetry {
             client_elapsed_ms: Some(300),
             raf_frames: Some(0),
@@ -2811,7 +2169,6 @@ mod tests {
         core.mark_beacon_with_telemetry("ck:clk1", &["p_clk1".into()], Some(&hidden_tel));
         assert!(!core.peek_session("ck:clk1").unwrap().clock_skew_js);
 
-        // Visible tab claiming 60_000ms elapsed right after server issued token => clock contradiction!
         let spoof_tel = BeaconTelemetry {
             client_elapsed_ms: Some(60_000),
             raf_frames: Some(2),

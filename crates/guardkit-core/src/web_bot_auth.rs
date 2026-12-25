@@ -8,7 +8,7 @@
 //! - Anti-replay nonce tracking, `created`/`expires` clock validation, and per-operator policies
 //!   (`allow` | `paywall` | `tarpit` | `block`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 use crate::now_s;
 
 const MAX_REPLAY_NONCES: usize = 8192;
+const MAX_KEYS_PER_DIRECTORY: usize = 32;
+const MAX_DYNAMIC_KEYS: usize = 2048;
 
 /// Configuration for RFC 9421 Web Bot Auth verification.
 #[derive(Clone, Debug, Deserialize)]
@@ -126,7 +128,10 @@ pub enum WebBotOutcome {
 /// Runtime key store & replay cache for RFC 9421 Web Bot Auth.
 pub struct WebBotRegistry {
     keys: HashMap<String, WebBotKey>,
-    seen_nonces: HashSet<String>,
+    /// Tracks insertion timestamp (unix s) for dynamically fetched keys so they can be capped.
+    dynamic_keys: HashMap<String, u64>,
+    /// Seen `(keyid|nonce)` mapped to expiry unix timestamp (`u64`) for TTL-aware eviction.
+    seen_nonces: HashMap<String, u64>,
 }
 
 impl WebBotRegistry {
@@ -139,7 +144,20 @@ impl WebBotRegistry {
         }
         Self {
             keys,
-            seen_nonces: HashSet::new(),
+            dynamic_keys: HashMap::new(),
+            seen_nonces: HashMap::new(),
+        }
+    }
+
+    /// Replace static trusted keys on hot config reload (preserving dynamically fetched keys).
+    pub fn sync_static_keys(&mut self, trusted_keys: &[WebBotKey]) {
+        self.keys
+            .retain(|id, _| self.dynamic_keys.contains_key(id));
+        for k in trusted_keys {
+            if parse_vk_hex(&k.public_key_hex).is_ok() && !k.keyid.is_empty() {
+                self.dynamic_keys.remove(&k.keyid);
+                self.keys.insert(k.keyid.clone(), k.clone());
+            }
         }
     }
 
@@ -150,6 +168,7 @@ impl WebBotRegistry {
         }
         parse_vk_hex(&key.public_key_hex).map_err(|_| "invalid_ed25519_key")?;
         let id = key.keyid.clone();
+        self.dynamic_keys.remove(&id);
         self.keys.insert(id.clone(), key);
         Ok(id)
     }
@@ -161,10 +180,56 @@ impl WebBotRegistry {
         operator: &str,
         policy: &str,
     ) -> Result<Vec<String>, String> {
-        let parsed = parse_jwk_directory(jwks_json, operator, policy)?;
+        self.register_jwk_directory_internal(jwks_json, operator, policy, false)
+    }
+
+    /// Bounded variant used by dynamic `Signature-Agent` auto-fetch to prevent memory exhaustion.
+    pub fn register_jwk_directory_dynamic(
+        &mut self,
+        jwks_json: &str,
+        operator: &str,
+        policy: &str,
+    ) -> Result<Vec<String>, String> {
+        self.register_jwk_directory_internal(jwks_json, operator, policy, true)
+    }
+
+    fn register_jwk_directory_internal(
+        &mut self,
+        jwks_json: &str,
+        operator: &str,
+        policy: &str,
+        is_dynamic: bool,
+    ) -> Result<Vec<String>, String> {
+        let mut parsed = parse_jwk_directory(jwks_json, operator, policy)?;
+        if is_dynamic && parsed.len() > MAX_KEYS_PER_DIRECTORY {
+            parsed.truncate(MAX_KEYS_PER_DIRECTORY);
+        }
+        let now = now_s();
+        if is_dynamic && self.dynamic_keys.len().saturating_add(parsed.len()) > MAX_DYNAMIC_KEYS {
+            let evict_n = (MAX_DYNAMIC_KEYS / 4).max(parsed.len());
+            let mut by_age: Vec<(String, u64)> = self
+                .dynamic_keys
+                .iter()
+                .map(|(k, &ts)| (k.clone(), ts))
+                .collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in by_age.into_iter().take(evict_n) {
+                self.dynamic_keys.remove(&k);
+                self.keys.remove(&k);
+            }
+        }
         let mut ids = Vec::with_capacity(parsed.len());
         for k in parsed {
             let id = k.keyid.clone();
+            if is_dynamic && self.keys.contains_key(&id) && !self.dynamic_keys.contains_key(&id) {
+                // Never allow a remote dynamic directory to overwrite a statically pinned admin key
+                continue;
+            }
+            if is_dynamic {
+                self.dynamic_keys.insert(id.clone(), now);
+            } else {
+                self.dynamic_keys.remove(&id);
+            }
             self.keys.insert(id.clone(), k);
             ids.push(id);
         }
@@ -194,15 +259,27 @@ impl WebBotRegistry {
             }
         };
 
-        let parsed_input = match parse_signature_input(sig_input_hdr) {
-            Some(p) => p,
-            None => {
-                return WebBotOutcome::Rejected {
-                    keyid: None,
-                    reason: "malformed_signature_input",
-                }
-            }
-        };
+        let candidates = parse_all_signature_inputs(sig_input_hdr);
+        if candidates.is_empty() {
+            return WebBotOutcome::Rejected {
+                keyid: None,
+                reason: "malformed_signature_input",
+            };
+        }
+        // Pick the member whose keyid is known & label exists in Signature; else first matching label; else first member
+        let parsed_input = candidates
+            .iter()
+            .position(|c| {
+                c.keyid.as_deref().is_some_and(|kid| self.keys.contains_key(kid))
+                    && extract_signature_bytes(sig_hdr, &c.label).is_some()
+            })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .position(|c| extract_signature_bytes(sig_hdr, &c.label).is_some())
+            })
+            .unwrap_or(0);
+        let parsed_input = candidates.into_iter().nth(parsed_input).unwrap();
 
         if cfg.require_authority_covered
             && !parsed_input.components.iter().any(|c| c == "@authority")
@@ -220,6 +297,14 @@ impl WebBotRegistry {
                     reason: "unsupported_algorithm",
                 };
             }
+        }
+
+        // RFC 9421 / Web Bot Auth freshness requirement: at least one of `created` or `expires` must be present
+        if parsed_input.created.is_none() && parsed_input.expires.is_none() {
+            return WebBotOutcome::Rejected {
+                keyid: parsed_input.keyid,
+                reason: "missing_timestamp",
+            };
         }
 
         let now = now_s();
@@ -264,7 +349,7 @@ impl WebBotRegistry {
 
         if let Some(ref nonce) = parsed_input.nonce {
             let replay_key = format!("{keyid}|{nonce}");
-            if self.seen_nonces.contains(&replay_key) {
+            if self.seen_nonces.contains_key(&replay_key) {
                 return WebBotOutcome::Rejected {
                     keyid: Some(keyid.clone()),
                     reason: "signature_replay",
@@ -317,10 +402,26 @@ impl WebBotRegistry {
         }
 
         if let Some(ref nonce) = parsed_input.nonce {
+            let nonce_exp = parsed_input
+                .expires
+                .unwrap_or_else(|| parsed_input.created.unwrap_or(now).saturating_add(cfg.clock_skew_s))
+                .saturating_add(cfg.clock_skew_s);
             if self.seen_nonces.len() >= MAX_REPLAY_NONCES {
-                self.seen_nonces.clear();
+                self.seen_nonces.retain(|_, exp| *exp > now);
+                if self.seen_nonces.len() >= MAX_REPLAY_NONCES {
+                    let evict_n = (MAX_REPLAY_NONCES / 4).max(1);
+                    let mut by_exp: Vec<(String, u64)> = self
+                        .seen_nonces
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
+                    by_exp.sort_by_key(|(_, exp)| *exp);
+                    for (k, _) in by_exp.into_iter().take(evict_n) {
+                        self.seen_nonces.remove(&k);
+                    }
+                }
             }
-            self.seen_nonces.insert(format!("{keyid}|{nonce}"));
+            self.seen_nonces.insert(format!("{keyid}|{nonce}"), nonce_exp);
         }
 
         let signature_agent = header_ci(req.headers, "signature-agent")
@@ -454,16 +555,21 @@ struct ParsedSigInput {
     tag: Option<String>,
 }
 
-fn parse_signature_input(header_val: &str) -> Option<ParsedSigInput> {
-    // Take first dictionary member: `label=(...);k=v;...`
-    let eq = header_val.find('=')?;
-    let label = header_val[..eq].trim().to_string();
+fn parse_all_signature_inputs(header_val: &str) -> Vec<ParsedSigInput> {
+    split_top_level_commas(header_val)
+        .into_iter()
+        .filter_map(parse_single_signature_input)
+        .collect()
+}
+
+fn parse_single_signature_input(member: &str) -> Option<ParsedSigInput> {
+    let member = member.trim();
+    let eq = member.find('=')?;
+    let label = member[..eq].trim().to_string();
     if label.is_empty() {
         return None;
     }
-    let rest = header_val[eq + 1..].trim();
-    // Handle multi-signature dictionary separated by comma outside quotes/parens
-    let member_val = split_top_level_comma(rest).trim();
+    let member_val = member[eq + 1..].trim();
     if !member_val.starts_with('(') {
         return None;
     }
@@ -523,19 +629,27 @@ fn parse_signature_input(header_val: &str) -> Option<ParsedSigInput> {
     })
 }
 
-fn split_top_level_comma(s: &str) -> &str {
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
     let mut in_quotes = false;
     let mut in_parens = false;
+    let mut start = 0;
     for (idx, ch) in s.char_indices() {
         match ch {
             '"' => in_quotes = !in_quotes,
             '(' if !in_quotes => in_parens = true,
             ')' if !in_quotes => in_parens = false,
-            ',' if !in_quotes && !in_parens => return &s[..idx],
+            ',' if !in_quotes && !in_parens => {
+                out.push(&s[start..idx]);
+                start = idx + 1;
+            }
             _ => {}
         }
     }
-    s
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
 }
 
 fn split_params(s: &str) -> Vec<&str> {
@@ -826,6 +940,29 @@ mod tests {
             reg2.verify(&bad_host_req, &cfg),
             WebBotOutcome::Rejected {
                 reason: "invalid_signature",
+                ..
+            }
+        ));
+
+        // Signature missing both `created` and `expires` must be rejected (no eternal signatures)
+        let mut no_ts_hdrs = HashMap::new();
+        no_ts_hdrs.insert(
+            "signature-input".into(),
+            format!(r#"sig1=("@authority");keyid="{keyid}";alg="ed25519""#),
+        );
+        no_ts_hdrs.insert("signature".into(), "sig1=:AAAA:".into());
+        let no_ts_req = HttpSigRequest {
+            method: "GET",
+            authority: "example.com",
+            scheme: "https",
+            path: "/article",
+            query: None,
+            headers: &no_ts_hdrs,
+        };
+        assert!(matches!(
+            reg2.verify(&no_ts_req, &cfg),
+            WebBotOutcome::Rejected {
+                reason: "missing_timestamp",
                 ..
             }
         ));
