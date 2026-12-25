@@ -580,3 +580,160 @@ async fn proxy_cross_surface_and_admin_state_sync() {
         .unwrap();
     assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn proxy_mandate_gateway_audit_chain_and_policy_replay() {
+    use guardkit_core::mandate::{
+        generate_keypair, sign_agent_request, sign_mandate, verify_audit_chain, AgentRequestClaim,
+        AuditBundle, Mandate,
+    };
+    use guardkit_core::now_s;
+
+    let upstream = spawn_mock_upstream().await;
+    let (owner_pk, owner_sk) = generate_keypair();
+    let (agent_pk, agent_sk) = generate_keypair();
+
+    let mut cfg = Config::default();
+    cfg.mandates.trusted_owners.push(owner_pk.clone());
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let ac = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin_listener, ac).await;
+    });
+
+    let client = http_client();
+
+    // 1) Register a signed Ed25519 mandate with quota = 1 on /echo
+    let now = now_s();
+    let signed = sign_mandate(
+        Mandate {
+            version: 1,
+            id: "m-e2e-01".into(),
+            owner_pk,
+            agent_pk,
+            allowed_paths: vec!["/echo".into()],
+            allowed_methods: vec!["GET".into()],
+            max_requests: 1,
+            not_before_s: now.saturating_sub(60),
+            expires_s: now + 3600,
+        },
+        &owner_sk,
+    )
+    .unwrap();
+
+    let reg = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/mandates"))
+                .body(Full::new(Bytes::from(serde_json::to_vec(&signed).unwrap())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::OK);
+
+    // 2) Signed agent request with curl UA bypasses PoW and succeeds!
+    let claim1 = AgentRequestClaim {
+        mandate_id: "m-e2e-01".into(),
+        method: "GET".into(),
+        path: "/echo".into(),
+        ts_s: now_s(),
+        nonce: "nonce-1".into(),
+    };
+    let sig1 = sign_agent_request(&claim1, &agent_sk).unwrap();
+    let ok_res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/echo?ok=1"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header("x-guard-mandate-id", &claim1.mandate_id)
+                .header("x-guard-agent-ts", claim1.ts_s.to_string())
+                .header("x-guard-agent-nonce", &claim1.nonce)
+                .header("x-guard-agent-sig", &sig1)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+
+    // 3) Second signed request exceeds quota -> 429 Too Many Requests
+    let claim2 = AgentRequestClaim {
+        mandate_id: "m-e2e-01".into(),
+        method: "GET".into(),
+        path: "/echo".into(),
+        ts_s: now_s(),
+        nonce: "nonce-2".into(),
+    };
+    let sig2 = sign_agent_request(&claim2, &agent_sk).unwrap();
+    let over_res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/echo"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header("x-guard-mandate-id", &claim2.mandate_id)
+                .header("x-guard-agent-ts", claim2.ts_s.to_string())
+                .header("x-guard-agent-nonce", &claim2.nonce)
+                .header("x-guard-agent-sig", &sig2)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(over_res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 4) Unauthenticated curl hits / -> challenge (recorded in audit log)
+    let _ = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 5) Fetch /audit and independently verify Ed25519 hash-chain
+    let audit_res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/audit"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_res.status(), StatusCode::OK);
+    let bundle: AuditBundle = serde_json::from_slice(
+        &audit_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert!(bundle.verified);
+    assert_eq!(bundle.count, 3);
+    assert_eq!(verify_audit_chain(&bundle.rows, &bundle.gate_pk), Ok(3));
+
+    // 6) What-if replay via POST /replay: tighten block threshold to 60 => challenge escalates to block
+    let replay_res = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/replay"))
+                .body(Full::new(Bytes::from(r#"{"thresholds":{"block":60}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_res.status(), StatusCode::OK);
+    let diff: serde_json::Value = serde_json::from_slice(
+        &replay_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(diff["total_inspected"], 1);
+    assert_eq!(diff["changed"], 1);
+    assert_eq!(diff["escalations"], 1);
+}

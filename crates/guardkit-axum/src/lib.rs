@@ -167,6 +167,32 @@ where
                 }
             }
 
+            // --- 1.5) Ed25519 agent mandate check (AI Gateway mode) ---
+            let prelim_sid = core.resolve_sid(&guardkit_core::Ctx {
+                headers: &headers,
+                method: method.as_str(),
+                ua: &ua,
+                ip: &ip,
+                session: None,
+                ja3_browser: None,
+                ja4: None,
+                path: Some(uri.path()),
+            });
+            match core.check_mandate(&headers, method.as_str(), uri.path(), &prelim_sid) {
+                guardkit_core::mandate::MandateOutcome::Allowed { .. } => {
+                    return S::call(&mut inner, req).await;
+                }
+                guardkit_core::mandate::MandateOutcome::Denied { reason, .. } => {
+                    let status = if reason == "quota_exceeded" {
+                        StatusCode::TOO_MANY_REQUESTS
+                    } else {
+                        StatusCode::FORBIDDEN
+                    };
+                    return Ok(plain_response(status, reason));
+                }
+                guardkit_core::mandate::MandateOutcome::NotPresent => {}
+            }
+
             // --- 2) inspect -> action ---
             let ctx = guardkit_core::Ctx {
                 headers: &headers,

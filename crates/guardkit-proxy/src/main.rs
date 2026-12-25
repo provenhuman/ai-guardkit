@@ -5,9 +5,11 @@ use guardkit_proxy::proxy;
 
 fn print_usage() {
     eprintln!(
-        "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH] [--tls-cert PEM --tls-key PEM] [--admin-listen ADDR] [--trust-proxy]\n\
+        "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH] [--tls-cert PEM --tls-key PEM] [--admin-listen ADDR] [--state-file PATH] [--trust-proxy]\n\
          \x20      guardkit --decode-watermark TEXT [--config PATH]\n\
          \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
+         \x20      guardkit --keygen\n\
+         \x20      guardkit --verify-audit FILE\n\
          \n\
          Options:\n\
          \x20 --listen ADDR               Bind address (default: 0.0.0.0:8080)\n\
@@ -15,11 +17,13 @@ fn print_usage() {
          \x20 --config PATH               Optional JSON config file for guardkit-core\n\
          \x20 --tls-cert PATH             TLS certificate chain PEM (enables TLS termination + JA4)\n\
          \x20 --tls-key PATH              TLS private key PEM (requires --tls-cert)\n\
-         \x20 --admin-listen ADDR         Optional internal admin/metrics address (/healthz, /stats, /metrics, /decode, /state, /sync)\n\
+         \x20 --admin-listen ADDR         Internal admin/metrics address (/healthz, /stats, /metrics, /decode, /state, /sync, /audit, /mandates, /replay)\n\
          \x20 --state-file PATH           Optional JSON file for persisting session/attribution state across restarts\n\
          \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
          \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
-         \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries"
+         \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries\n\
+         \x20 --keygen                    Generate a fresh Ed25519 keypair (JSON) for agent mandates\n\
+         \x20 --verify-audit FILE         Verify an exported /audit JSON hash-chain offline"
     );
 }
 
@@ -35,6 +39,8 @@ fn main() {
     let mut trust_proxy = false;
     let mut decode_text: Option<String> = None;
     let mut decode_file: Option<String> = None;
+    let mut keygen = false;
+    let mut verify_audit_file: Option<String> = None;
 
     let mut it = args.into_iter().skip(1);
     while let Some(arg) = it.next() {
@@ -94,6 +100,13 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--keygen" => keygen = true,
+            "--verify-audit" => {
+                verify_audit_file = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --verify-audit requires a path");
+                    std::process::exit(2);
+                }));
+            }
             "-h" | "--help" => {
                 print_usage();
                 return;
@@ -102,6 +115,37 @@ fn main() {
                 eprintln!("error: unknown argument: {other}");
                 print_usage();
                 std::process::exit(2);
+            }
+        }
+    }
+
+    if keygen {
+        let (pk, sk) = guardkit_core::mandate::generate_keypair();
+        println!(
+            "{}",
+            serde_json::json!({ "public_hex": pk, "secret_hex": sk })
+        );
+        return;
+    }
+
+    if let Some(path) = verify_audit_file {
+        let txt = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("error: failed to read '{path}': {e}");
+            std::process::exit(1);
+        });
+        let bundle: guardkit_core::mandate::AuditBundle =
+            serde_json::from_str(&txt).unwrap_or_else(|e| {
+                eprintln!("error: invalid audit bundle JSON: {e}");
+                std::process::exit(1);
+            });
+        match guardkit_core::mandate::verify_audit_chain(&bundle.rows, &bundle.gate_pk) {
+            Ok(n) => {
+                println!("audit chain VALID ({n} rows, gate_pk={})", bundle.gate_pk);
+                return;
+            }
+            Err(e) => {
+                eprintln!("audit chain INVALID: {e}");
+                std::process::exit(1);
             }
         }
     }

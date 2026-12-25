@@ -5,6 +5,7 @@
 pub mod allowlist;
 pub mod ja4;
 pub mod labyrinth;
+pub mod mandate;
 pub mod stream_inject;
 pub mod traplib;
 pub mod watermark;
@@ -61,6 +62,10 @@ pub struct Verdict {
     pub signals: Vec<Signal>,
     pub session_id: String,
     pub ja4: Option<String>,
+    /// Observation channels unavailable for this request (honest uncertainty per Pixel methodology).
+    pub unknowns: Vec<&'static str>,
+    /// Verified Ed25519 mandate ID when request was authorized via an agent mandate.
+    pub mandate_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -79,6 +84,7 @@ pub struct Config {
     pub tls: ja4::TlsCfg,
     pub labyrinth: labyrinth::LabyrinthCfg,
     pub allowlist: allowlist::AllowlistCfg,
+    pub mandates: mandate::MandateCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -123,6 +129,8 @@ pub struct SignalWeights {
     pub headless_js: u32,
     #[serde(default = "d50")]
     pub cross_surface: u32,
+    #[serde(default = "d35")]
+    pub clock_skew_js: u32,
 }
 fn d25() -> u32 { 25 }
 fn d15() -> u32 { 15 }
@@ -133,6 +141,7 @@ fn d60() -> u32 { 60 }
 fn d70() -> u32 { 70 }
 fn d45() -> u32 { 45 }
 fn d50() -> u32 { 50 }
+fn d35() -> u32 { 35 }
 impl Default for SignalWeights {
     fn default() -> Self {
         Self {
@@ -145,6 +154,7 @@ impl Default for SignalWeights {
             labyrinth_hit: 70,
             headless_js: 45,
             cross_surface: 50,
+            clock_skew_js: 35,
         }
     }
 }
@@ -261,6 +271,7 @@ impl Default for Config {
             tls: ja4::TlsCfg::default(),
             labyrinth: labyrinth::LabyrinthCfg::default(),
             allowlist: allowlist::AllowlistCfg::default(),
+            mandates: mandate::MandateCfg::default(),
         }
     }
 }
@@ -295,7 +306,8 @@ const UA_PATTERNS: &[&str] = &[
     "wget/",
 ];
 
-/// Behavioral telemetry sent by the JS beacon shim to detect headless / automated browsers.
+/// Behavioral telemetry sent by the JS beacon shim to detect headless / automated browsers
+/// and cross-check client elapsed/rAF timing against independent server clocks.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct BeaconTelemetry {
@@ -307,12 +319,37 @@ pub struct BeaconTelemetry {
     pub empty_plugins: bool,
     #[serde(alias = "zs")]
     pub zero_screen: bool,
+    /// Client-measured elapsed milliseconds across rAF frames (`performance.now()`).
+    #[serde(alias = "el")]
+    pub client_elapsed_ms: Option<u64>,
+    /// Number of `requestAnimationFrame` ticks observed during measurement.
+    #[serde(alias = "rf")]
+    pub raf_frames: Option<u32>,
+    /// True when `document.hidden === true` (exempts rAF throttling from false positives).
+    #[serde(alias = "hd")]
+    pub tab_hidden: bool,
 }
 
 impl BeaconTelemetry {
     /// Returns true when the JS environment exhibits strong headless/automation signals.
     pub fn is_automated(&self) -> bool {
         self.webdriver || self.zero_screen || (self.headless_env && self.empty_plugins)
+    }
+
+    /// Two-channel clock/render contradiction check against server-measured elapsed ms.
+    /// Respects `tab_hidden` so background tabs are never falsely flagged.
+    pub fn has_clock_contradiction(&self, server_elapsed_ms: Option<u64>) -> bool {
+        if self.tab_hidden {
+            return false;
+        }
+        // Client claims significantly more elapsed time than the server actually waited since probe issuance
+        if let (Some(client_ms), Some(server_ms)) = (self.client_elapsed_ms, server_elapsed_ms) {
+            if client_ms > server_ms.saturating_add(5000) {
+                return true;
+            }
+        }
+        // Visible tab ran >= 200ms with zero animation frames rendered
+        self.raf_frames == Some(0) && self.client_elapsed_ms.unwrap_or(0) >= 200
     }
 }
 
@@ -327,6 +364,7 @@ pub struct Session {
     pub last_seen_s: u64,           // unix seconds of last activity (for TTL eviction)
     pub labyrinth_hits: u32,        // hits to hidden AI labyrinth honeypot routes
     pub automated_js: bool,         // JS beacon reported webdriver / headless browser signals
+    pub clock_skew_js: bool,        // JS beacon timing contradicted server clock or rAF rendering
     pub last_ja4: Option<String>,   // last observed JA4 fingerprint on this session
     pub cross_surface_hits: u32,    // probe/beacon/labyrinth token used from a different session/IP (G6)
 }
@@ -344,6 +382,8 @@ pub struct Challenge {
 pub struct TokenOwner {
     pub sid: String,
     pub issued_s: u64,
+    #[serde(default)]
+    pub issued_ms: u64,
 }
 
 /// Portable snapshot of GuardCore state for persistence (`--state-file`) and multi-node sync (`/sync`).
@@ -380,6 +420,8 @@ pub struct Stats {
     pub pow_failed: u64,
     pub labyrinth_pages_served: u64,
     pub watermarks_issued: u64,
+    pub mandate_allowed: u64,
+    pub mandate_denied: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
@@ -395,9 +437,12 @@ pub struct StatsSnapshot {
     pub pow_failed: u64,
     pub labyrinth_pages_served: u64,
     pub watermarks_issued: u64,
+    pub mandate_allowed: u64,
+    pub mandate_denied: u64,
     pub active_sessions: usize,
     pub active_challenges: usize,
     pub stored_attributions: usize,
+    pub audit_rows: usize,
     pub top_ja4: Vec<(String, u64)>,
 }
 
@@ -443,6 +488,11 @@ impl StatsSnapshot {
         let _ = writeln!(out, "# TYPE guardkit_watermarks_issued_total counter");
         let _ = writeln!(out, "guardkit_watermarks_issued_total {}", self.watermarks_issued);
 
+        let _ = writeln!(out, "# HELP guardkit_mandate_total Ed25519 agent mandate evaluations.");
+        let _ = writeln!(out, "# TYPE guardkit_mandate_total counter");
+        let _ = writeln!(out, "guardkit_mandate_total{{result=\"allowed\"}} {}", self.mandate_allowed);
+        let _ = writeln!(out, "guardkit_mandate_total{{result=\"denied\"}} {}", self.mandate_denied);
+
         let _ = writeln!(out, "# HELP guardkit_active_sessions Active tracked sessions in memory.");
         let _ = writeln!(out, "# TYPE guardkit_active_sessions gauge");
         let _ = writeln!(out, "guardkit_active_sessions {}", self.active_sessions);
@@ -466,25 +516,114 @@ pub struct Store {
     ops: u64,
 }
 
-/// Shared guard core. Internally holds `Arc<Config>` and `Arc<Mutex<Store>>`,
-/// so `GuardCore` itself is cheaply `Clone + Send + Sync` (no outer `Arc<Mutex<_>>` needed).
+/// Shared guard core. Internally holds `Arc<Config>`, `Arc<Mutex<Store>>`, and
+/// `Arc<Mutex<MandateEngine>>`, so `GuardCore` itself is cheaply `Clone + Send + Sync`.
 #[derive(Clone)]
 pub struct GuardCore {
     pub cfg: Arc<Config>,
     pub store: Arc<Mutex<Store>>,
+    pub mandates: Arc<Mutex<mandate::MandateEngine>>,
 }
 
 impl GuardCore {
     pub fn new(cfg: Option<Config>) -> Self {
+        let c = cfg.unwrap_or_default();
+        let m_eng = mandate::MandateEngine::new(&c.mandates);
         Self {
-            cfg: Arc::new(cfg.unwrap_or_default()),
+            cfg: Arc::new(c),
             store: Arc::new(Mutex::new(Store::default())),
+            mandates: Arc::new(Mutex::new(m_eng)),
         }
     }
 
     /// Lock the inner store for mutation. `&self` methods keep this Send/Sync-friendly.
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lock the mandate & audit engine.
+    pub fn lock_mandates(&self) -> std::sync::MutexGuard<'_, mandate::MandateEngine> {
+        self.mandates.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Register a signed Ed25519 agent mandate (verifies owner signature against `trusted_owners`).
+    pub fn register_mandate(&self, signed: mandate::SignedMandate) -> Result<String, &'static str> {
+        self.lock_mandates()
+            .register_mandate(signed, &self.cfg.mandates.trusted_owners)
+    }
+
+    /// Revoke a registered mandate immediately.
+    pub fn revoke_mandate(&self, mandate_id: &str) -> bool {
+        self.lock_mandates().revoke_mandate(mandate_id)
+    }
+
+    /// Verify incoming Ed25519 agent mandate headers, update stats & hash-chained audit log.
+    pub fn check_mandate(
+        &self,
+        headers: &HashMap<String, String>,
+        method: &str,
+        path: &str,
+        sid: &str,
+    ) -> mandate::MandateOutcome {
+        let outcome = self.lock_mandates().verify_request_headers(
+            headers,
+            method,
+            path,
+            self.cfg.mandates.clock_skew_s,
+        );
+        match &outcome {
+            mandate::MandateOutcome::NotPresent => {}
+            mandate::MandateOutcome::Allowed { mandate_id, .. } => {
+                {
+                    let mut g = self.lock();
+                    g.stats.requests_total += 1;
+                    g.stats.mandate_allowed += 1;
+                    *g.stats.actions.entry("allow".to_string()).or_insert(0) += 1;
+                }
+                self.lock_mandates().record_audit(
+                    "mandate",
+                    sid,
+                    method,
+                    path,
+                    0,
+                    "allow",
+                    Vec::new(),
+                    Some(mandate_id.clone()),
+                    None,
+                );
+            }
+            mandate::MandateOutcome::Denied { mandate_id, reason } => {
+                {
+                    let mut g = self.lock();
+                    g.stats.requests_total += 1;
+                    g.stats.mandate_denied += 1;
+                    *g.stats.actions.entry("block".to_string()).or_insert(0) += 1;
+                }
+                self.lock_mandates().record_audit(
+                    "mandate",
+                    sid,
+                    method,
+                    path,
+                    100,
+                    "block",
+                    vec!["mandate_denied".to_string()],
+                    Some(mandate_id.clone()),
+                    Some((*reason).to_string()),
+                );
+            }
+        }
+        outcome
+    }
+
+    /// Export the Ed25519-signed hash-chained audit log.
+    pub fn audit_bundle(&self) -> mandate::AuditBundle {
+        self.lock_mandates().audit_bundle()
+    }
+
+    /// Run a what-if policy replay of recorded audit rows against a candidate `Config`.
+    pub fn replay_policy(&self, candidate: &Config) -> mandate::ReplayDiff {
+        let m = self.lock_mandates();
+        mandate::replay_compare(&m.rows, candidate)
     }
 
     /// Snapshot current counters, active store sizes, and top JA4 fingerprints.
@@ -499,6 +638,7 @@ impl GuardCore {
         top_ja4.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         top_ja4.truncate(20);
 
+        let audit_rows = self.lock_mandates().rows.len();
         StatsSnapshot {
             requests_total: g.stats.requests_total,
             allowlisted_total: g.stats.allowlisted_total,
@@ -509,9 +649,12 @@ impl GuardCore {
             pow_failed: g.stats.pow_failed,
             labyrinth_pages_served: g.stats.labyrinth_pages_served,
             watermarks_issued: g.stats.watermarks_issued,
+            mandate_allowed: g.stats.mandate_allowed,
+            mandate_denied: g.stats.mandate_denied,
             active_sessions: g.sessions.len(),
             active_challenges: g.challenges.len(),
             stored_attributions: g.attributions.len(),
+            audit_rows,
             top_ja4,
         }
     }
@@ -680,6 +823,7 @@ impl GuardCore {
                 }
             }
         }
+        let now_millis = now_ms();
         for t in tokens {
             if !t.is_empty() {
                 g.probe_owners.insert(
@@ -687,6 +831,7 @@ impl GuardCore {
                     TokenOwner {
                         sid: sid.to_string(),
                         issued_s: now,
+                        issued_ms: now_millis,
                     },
                 );
             }
@@ -706,6 +851,7 @@ impl GuardCore {
             TokenOwner {
                 sid: sid.to_string(),
                 issued_s: now,
+                issued_ms: now_ms(),
             },
         );
         Self::maybe_cleanup(&mut g, &self.cfg.store, now);
@@ -760,16 +906,24 @@ impl GuardCore {
     ) {
         let mut g = self.lock();
         let now = now_s();
+        let now_millis = now_ms();
         let automated = telemetry.map(|t| t.is_automated()).unwrap_or(false);
 
         let mut cross_origins: Vec<(String, String)> = Vec::new();
+        let mut server_elapsed_ms: Option<u64> = None;
         for t in tokens {
             if let Some(owner) = g.probe_owners.get(t) {
+                if owner.issued_ms > 0 {
+                    server_elapsed_ms = Some(now_millis.saturating_sub(owner.issued_ms));
+                }
                 if owner.sid != sid {
                     cross_origins.push((owner.sid.clone(), t.clone()));
                 }
             }
         }
+        let clock_contradiction = telemetry
+            .map(|t| t.has_clock_contradiction(server_elapsed_ms))
+            .unwrap_or(false);
 
         {
             let st = Self::touch3(&mut g, sid);
@@ -780,6 +934,9 @@ impl GuardCore {
             }
             if automated {
                 st.automated_js = true;
+            }
+            if clock_contradiction {
+                st.clock_skew_js = true;
             }
             if !cross_origins.is_empty() {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
@@ -793,6 +950,9 @@ impl GuardCore {
             }
             if automated {
                 st.automated_js = true;
+            }
+            if clock_contradiction {
+                st.clock_skew_js = true;
             }
             st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
         }
@@ -856,6 +1016,7 @@ impl GuardCore {
                     cur.labyrinth_hits = cur.labyrinth_hits.max(inc.labyrinth_hits);
                     cur.cross_surface_hits = cur.cross_surface_hits.max(inc.cross_surface_hits);
                     cur.automated_js |= inc.automated_js;
+                    cur.clock_skew_js |= inc.clock_skew_js;
                     if cur.last_ja4.is_none() {
                         cur.last_ja4 = inc.last_ja4;
                     }
@@ -1070,6 +1231,8 @@ impl GuardCore {
                 signals: Vec::new(),
                 session_id: sid,
                 ja4: ctx.ja4.map(str::to_string),
+                unknowns: Vec::new(),
+                mandate_id: None,
             };
         }
 
@@ -1117,15 +1280,21 @@ impl GuardCore {
         // uniform jitter over last 10 deltas (CV) - computed BEFORE pushing current ts
         let now_millis = now_ms();
         let now_secs = now_s();
-        let (labyrinth_tripped, automated_js, cross_surface_tripped) = {
+        let (labyrinth_tripped, automated_js, clock_skew_js, cross_surface_tripped, ts_len, js_observed) = {
             let mut g = self.lock();
             let mut lab_tripped = false;
             let mut auto_js = false;
+            let mut clk_skew = false;
             let mut cross_tripped = false;
+            let mut prev_ts_len = 0usize;
+            let mut has_js_obs = false;
             if let Some(st) = g.sessions.get(&sid) {
                 lab_tripped = st.labyrinth_hits > 0;
                 auto_js = st.automated_js;
+                clk_skew = st.clock_skew_js;
                 cross_tripped = st.cross_surface_hits > 0;
+                prev_ts_len = st.ts.len();
+                has_js_obs = !st.beacons.is_empty() || !st.hits.is_empty();
                 if st.ts.len() >= 6 {
                     let recent = &st.ts[st.ts.len().saturating_sub(10)..];
                     let deltas: Vec<i64> = recent
@@ -1148,7 +1317,7 @@ impl GuardCore {
             }
             push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
             Self::maybe_cleanup(&mut g, &self.cfg.store, now_secs);
-            (lab_tripped, auto_js, cross_tripped)
+            (lab_tripped, auto_js, clk_skew, cross_tripped, prev_ts_len, has_js_obs)
         };
 
         // probe hit without beacon (no JS executed)
@@ -1172,6 +1341,13 @@ impl GuardCore {
                 weight: w.headless_js,
             });
         }
+        // JS beacon timing contradicted server elapsed clock or zero-frame render
+        if clock_skew_js {
+            sig.push(Signal {
+                name: "clock_skew_js",
+                weight: w.clock_skew_js,
+            });
+        }
         // probe/beacon/labyrinth token traversed across different IPs/sessions (G6)
         if cross_surface_tripped {
             sig.push(Signal {
@@ -1180,10 +1356,23 @@ impl GuardCore {
             });
         }
 
+        // Honest uncertainty tracking (Pixel methodology): explicitly note unobserved channels
+        let mut unknowns = Vec::new();
+        if ctx.ja4.is_none() {
+            unknowns.push("tls_unterminated");
+        }
+        if !js_observed {
+            unknowns.push("js_unobserved");
+        }
+        if ts_len < 6 {
+            unknowns.push("timing_insufficient");
+        }
+
         let score = sig.iter().map(|s| s.weight).sum::<u32>().min(100);
         let action = self.action_for(score, &sid);
 
-        // Update observability counters
+        // Update observability counters & append tamper-evident audit row
+        let sig_names: Vec<String> = sig.iter().map(|s| s.name.to_string()).collect();
         {
             let mut g = self.lock();
             g.stats.requests_total += 1;
@@ -1197,6 +1386,17 @@ impl GuardCore {
                 }
             }
         }
+        self.lock_mandates().record_audit(
+            "inspect",
+            &sid,
+            ctx.method,
+            ctx.path.unwrap_or("/"),
+            score,
+            action,
+            sig_names,
+            None,
+            None,
+        );
 
         Verdict {
             score,
@@ -1204,6 +1404,8 @@ impl GuardCore {
             signals: sig,
             session_id: sid,
             ja4: ctx.ja4.map(str::to_string),
+            unknowns,
+            mandate_id: None,
         }
     }
 
@@ -1590,5 +1792,47 @@ mod tests {
         assert_eq!(merged, 1);
         assert_eq!(core2.peek_session("ck:sync1").unwrap().labyrinth_hits, 1);
         assert_eq!(core2.lookup_canary(&cid).unwrap().sid, "ck:sync1");
+    }
+
+    #[test]
+    fn two_channel_beacon_clock_contradiction_flags_session_but_respects_hidden_tab() {
+        let core = GuardCore::new(None);
+        core.register_probes("ck:clk1", &["p_clk1".into()]);
+
+        // Background tab with 0 rAF frames must NOT be flagged (false-positive protection)
+        let hidden_tel = BeaconTelemetry {
+            client_elapsed_ms: Some(300),
+            raf_frames: Some(0),
+            tab_hidden: true,
+            ..Default::default()
+        };
+        core.mark_beacon_with_telemetry("ck:clk1", &["p_clk1".into()], Some(&hidden_tel));
+        assert!(!core.peek_session("ck:clk1").unwrap().clock_skew_js);
+
+        // Visible tab claiming 60_000ms elapsed right after server issued token => clock contradiction!
+        let spoof_tel = BeaconTelemetry {
+            client_elapsed_ms: Some(60_000),
+            raf_frames: Some(2),
+            tab_hidden: false,
+            ..Default::default()
+        };
+        core.mark_beacon_with_telemetry("ck:clk1", &["p_clk1".into()], Some(&spoof_tel));
+        assert!(core.peek_session("ck:clk1").unwrap().clock_skew_js);
+
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+        let v = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/126.0",
+            ip: "1.2.3.4",
+            session: Some("ck:clk1"),
+            ja3_browser: None,
+            ja4: None,
+            path: Some("/"),
+        });
+        assert!(v.signals.iter().any(|s| s.name == "clock_skew_js"));
+        assert!(v.unknowns.contains(&"tls_unterminated"));
     }
 }

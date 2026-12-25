@@ -291,8 +291,8 @@ async fn handle(
         return plain_response(StatusCode::NOT_FOUND, "Not Found");
     }
 
-    // --- 2) inspect -> action ---
-    let ctx = guardkit_core::Ctx {
+    // --- 1.5) Ed25519 agent mandate check (AI Gateway mode) ---
+    let prelim_sid = h.core.resolve_sid(&guardkit_core::Ctx {
         headers: &headers,
         method: method.as_str(),
         ua: &ua,
@@ -301,8 +301,53 @@ async fn handle(
         ja3_browser: tls_meta.map(|m| m.is_browser),
         ja4: tls_meta.map(|m| m.ja4.as_str()),
         path: Some(uri.path()),
+    });
+    let verified_mandate = match h
+        .core
+        .check_mandate(&headers, method.as_str(), uri.path(), &prelim_sid)
+    {
+        guardkit_core::mandate::MandateOutcome::Allowed { mandate_id, .. } => Some(mandate_id),
+        guardkit_core::mandate::MandateOutcome::Denied { reason, .. } => {
+            let status = if reason == "quota_exceeded" {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("x-guard-reason", reason)
+                .body(full_body(reason))
+                .unwrap();
+        }
+        guardkit_core::mandate::MandateOutcome::NotPresent => None,
     };
-    let verdict = h.core.inspect(ctx);
+
+    // --- 2) inspect -> action ---
+    let verdict = if let Some(ref mid) = verified_mandate {
+        guardkit_core::Verdict {
+            score: 0,
+            action: "allow",
+            signals: Vec::new(),
+            session_id: prelim_sid,
+            ja4: tls_meta.map(|m| m.ja4.clone()),
+            unknowns: Vec::new(),
+            mandate_id: Some(mid.clone()),
+        }
+    } else {
+        let ctx = guardkit_core::Ctx {
+            headers: &headers,
+            method: method.as_str(),
+            ua: &ua,
+            ip: &ip,
+            session: None,
+            ja3_browser: tls_meta.map(|m| m.is_browser),
+            ja4: tls_meta.map(|m| m.ja4.as_str()),
+            path: Some(uri.path()),
+        };
+        h.core.inspect(ctx)
+    };
     let sid = verdict.session_id.clone();
 
     match verdict.action {
@@ -417,6 +462,8 @@ fn build_upstream_request(
     parts.headers.remove("x-guard-tls-browser");
     parts.headers.remove("x-guard-score");
     parts.headers.remove("x-guard-action");
+    parts.headers.remove("x-guard-agent");
+    parts.headers.remove("x-guard-unknowns");
 
     if let Some(auth) = target_uri.authority() {
         if let Ok(host_val) = HeaderValue::from_str(auth.as_str()) {
@@ -449,6 +496,20 @@ fn build_upstream_request(
         parts
             .headers
             .insert(HeaderName::from_static("x-guard-action"), v);
+    }
+    if let Some(ref mid) = verdict.mandate_id {
+        if let Ok(v) = HeaderValue::from_str(&format!("verified:{mid}")) {
+            parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-agent"), v);
+        }
+    }
+    if !verdict.unknowns.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&verdict.unknowns.join(",")) {
+            parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-unknowns"), v);
+        }
     }
     if let Some(meta) = tls_meta {
         if let Ok(v) = HeaderValue::from_str(&meta.ja4) {
@@ -793,6 +854,69 @@ async fn handle_admin(req: Request<Incoming>, core: &GuardCore) -> Response<Prox
                 }
                 Err(e) => plain_response(StatusCode::BAD_REQUEST, format!("Invalid snapshot: {e}")),
             }
+        }
+        ("GET", "/audit") => {
+            let bundle = core.audit_bundle();
+            let json = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
+        }
+        ("POST", "/mandates") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(col) => col.to_bytes(),
+                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            };
+            let signed: guardkit_core::mandate::SignedMandate = match serde_json::from_slice(&bytes) {
+                Ok(m) => m,
+                Err(e) => return plain_response(StatusCode::BAD_REQUEST, format!("Invalid mandate JSON: {e}")),
+            };
+            match core.register_mandate(signed) {
+                Ok(id) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(full_body(serde_json::json!({ "mandate_id": id }).to_string()))
+                    .unwrap(),
+                Err(reason) => plain_response(StatusCode::FORBIDDEN, reason),
+            }
+        }
+        ("POST", "/mandates/revoke") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(col) => col.to_bytes(),
+                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            };
+            let v: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return plain_response(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")),
+            };
+            let id = v.get("mandate_id").and_then(|x| x.as_str()).unwrap_or("");
+            let revoked = core.revoke_mandate(id);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(full_body(serde_json::json!({ "revoked": revoked }).to_string()))
+                .unwrap()
+        }
+        ("POST", "/replay") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(col) => col.to_bytes(),
+                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            };
+            let candidate: guardkit_core::Config = match serde_json::from_slice(&bytes) {
+                Ok(c) => c,
+                Err(e) => return plain_response(StatusCode::BAD_REQUEST, format!("Invalid config JSON: {e}")),
+            };
+            let diff = core.replay_policy(&candidate);
+            let json = serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
         }
         _ => plain_response(StatusCode::NOT_FOUND, "Not Found"),
     }
