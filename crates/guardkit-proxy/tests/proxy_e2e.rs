@@ -1628,3 +1628,197 @@ async fn proxy_consent_dual_channel_interstitial_misrepresentation_and_evidence(
             .is_some_and(|s| s.iter().any(|x| x == "consent_misrepresentation"))
     }));
 }
+
+#[tokio::test]
+async fn proxy_x402_facilitator_and_hybrid_topup_credits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let upstream = spawn_mock_upstream().await;
+
+    // Local mock x402 v2 facilitator supporting POST /verify and POST /settle
+    let settle_calls = Arc::new(AtomicUsize::new(0));
+    let sc = settle_calls.clone();
+    let fac_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = match fac_listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            let sc_inner = sc.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let sc_req = sc_inner.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let auth_ok = req
+                                    .headers()
+                                    .get(header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok())
+                                    == Some("Bearer fac-secret");
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let v: serde_json::Value =
+                                    serde_json::from_slice(&body_bytes).unwrap_or_default();
+                                let good_sig = v["paymentPayload"] == "valid-usdc-eip3009-payload";
+                                let resp_body = if !auth_ok {
+                                    r#"{"isValid":false,"success":false}"#.to_string()
+                                } else if path == "/verify" {
+                                    serde_json::json!({
+                                        "isValid": good_sig,
+                                        "payer": "0xAbC1234567890"
+                                    })
+                                    .to_string()
+                                } else if path == "/settle" && good_sig {
+                                    sc_req.fetch_add(1, Ordering::SeqCst);
+                                    serde_json::json!({
+                                        "success": true,
+                                        "payer": "0xAbC1234567890",
+                                        "transaction": "0xdeadbeef1234"
+                                    })
+                                    .to_string()
+                                } else {
+                                    r#"{"success":false}"#.to_string()
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(resp_body)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.002".into();
+    cfg.paywall.trigger_score = Some(55);
+    cfg.paywall.facilitator_url = Some(format!("http://{fac_addr}"));
+    cfg.paywall.facilitator_auth_bearer = Some("fac-secret".into());
+    cfg.paywall.topup_pack_credits = 2;
+    cfg.paywall.topup_price_usd = "0.05".into();
+
+    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    // 1) Invalid payment payload rejected by facilitator -> 402
+    let r_bad = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header("payment-signature", "bogus-payload")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), StatusCode::PAYMENT_REQUIRED);
+
+    // 2) Valid per-request x402 payment verified & settled via facilitator -> 200 OK + PAYMENT-RESPONSE!
+    let r_ok = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header("payment-signature", "valid-usdc-eip3009-payload")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    assert!(r_ok.headers().contains_key("payment-response"));
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+
+    // 3) Hybrid x402 Top-Up: POST /__ghp/topup without payment -> 402 with topup price 0.05
+    let r_t402 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/__ghp/topup"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_t402.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(
+        r_t402.headers().get("crawler-price").unwrap().to_str().unwrap(),
+        "0.05"
+    );
+
+    // 4) Pay once via POST /__ghp/topup -> receives signed guard_sid + 2 local prepaid credits!
+    let r_topup = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/__ghp/topup"))
+                .header("payment-signature", "valid-usdc-eip3009-payload")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_topup.status(), StatusCode::OK);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 2);
+    let sid_cookie = r_topup
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let topup_json: serde_json::Value =
+        serde_json::from_slice(&r_topup.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(topup_json["credits_added"], 2);
+    assert_eq!(topup_json["balance"], 2);
+
+    // 5) Next 2 curl requests spend local credits at 0ms with NO extra facilitator calls; 3rd returns 402!
+    for _ in 0..2 {
+        let r_c = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{proxy_addr}/"))
+                    .header(header::USER_AGENT, "curl/8.4.0")
+                    .header(header::COOKIE, &sid_cookie)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_c.status(), StatusCode::OK);
+    }
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 2); // still 2! zero facilitator calls!
+
+    let r_empty = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header(header::COOKIE, &sid_cookie)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), StatusCode::PAYMENT_REQUIRED);
+}

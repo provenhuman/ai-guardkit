@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use guardkit_core::ja4::tls_handshake_record_len;
 use guardkit_core::GuardCore;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -88,18 +89,15 @@ pub fn build_tls_acceptor_from_pem(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<TlsAcceptor, String> {
-    let mut cert_reader = io::Cursor::new(cert_pem);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid PEM certificate: {e}"))?;
     if certs.is_empty() {
         return Err("no certificates found in PEM".into());
     }
 
-    let mut key_reader = io::Cursor::new(key_pem);
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| format!("invalid PEM private key: {e}"))?
-        .ok_or_else(|| "no private key found in PEM".to_string())?;
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|e| format!("invalid PEM private key: {e}"))?;
 
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());

@@ -6,13 +6,12 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build-binaries:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +37,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build release binary
-        run: cargo build -p guardkit-proxy --release --target ${{ matrix.target }}
+        run: cargo build -p guardkit-proxy --release --locked --target ${{ matrix.target }}
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
@@ -60,6 +59,10 @@ jobs:
 
   publish-release:
     needs: build-binaries
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -93,6 +96,11 @@ jobs:
 
   publish-docker:
     needs: build-binaries
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

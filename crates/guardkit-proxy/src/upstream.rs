@@ -17,7 +17,9 @@ use tower_service::Service;
 #[cfg(feature = "tls")]
 use std::sync::Arc;
 #[cfg(feature = "tls")]
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+#[cfg(feature = "tls")]
+use rustls::pki_types::{CertificateDer, ServerName};
 #[cfg(feature = "tls")]
 use tokio_rustls::TlsConnector;
 
@@ -144,8 +146,7 @@ fn build_tls_connector(extra_ca_pem: Option<&[u8]>) -> Result<TlsConnector, Stri
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
     if let Some(pem) = extra_ca_pem {
-        let mut reader = io::Cursor::new(pem);
-        let certs = rustls_pemfile::certs(&mut reader)
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("invalid upstream CA PEM: {e}"))?;
         if certs.is_empty() {

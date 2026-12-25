@@ -1018,11 +1018,12 @@ impl GuardCore {
         verified_operator: Option<&str>,
     ) -> paywall::PaywallOutcome {
         let cfg = self.config();
-        let outcome = self.lock_paywall().check_payment(
+        let outcome = self.lock_paywall().check_payment_with_sid(
             &cfg.paywall,
             path,
             headers,
             verified_operator,
+            Some(sid),
         );
         match &outcome {
             paywall::PaywallOutcome::Free => {}
@@ -1058,6 +1059,29 @@ impl GuardCore {
             }
         }
         outcome
+    }
+
+    /// Record a successful external x402 facilitator settlement (e.g. Base/Solana USDC).
+    pub fn record_external_paywall_settlement(
+        &self,
+        path: &str,
+        method: &str,
+        sid: &str,
+        payer: &str,
+        tx_hash: Option<&str>,
+    ) {
+        self.lock().stats.paywall_paid += 1;
+        self.lock_mandates().record_audit(
+            "paywall",
+            sid,
+            method,
+            path,
+            0,
+            "allow",
+            vec!["x402_facilitator".to_string()],
+            Some(payer.to_string()),
+            tx_hash.map(|t| format!("tx:{t}")),
+        );
     }
 
     /// Verify RFC 9421 Web Bot Auth headers, updating metrics and tamper-evident audit log.

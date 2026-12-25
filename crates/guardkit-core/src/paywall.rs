@@ -39,6 +39,17 @@ pub struct PaywallCfg {
     pub receipt_secret: String,
     /// Optional risk-score threshold that triggers `paywall` (402) instead of `challenge`.
     pub trigger_score: Option<u32>,
+    /// Optional external x402 v2 facilitator base URL (e.g. `https://x402.org/facilitator`)
+    /// supporting `POST /verify` and `POST /settle` for on-chain USDC settlement.
+    pub facilitator_url: Option<String>,
+    /// Optional Bearer token sent to the x402 facilitator (`Authorization: Bearer ...`).
+    pub facilitator_auth_bearer: Option<String>,
+    /// Timeout for facilitator `/verify` and `/settle` HTTP calls (milliseconds, default: 5000).
+    pub facilitator_timeout_ms: u64,
+    /// Number of local prepaid credits granted per hybrid `POST /__ghp/topup` x402 payment.
+    pub topup_pack_credits: u64,
+    /// Price in USD for one hybrid `POST /__ghp/topup` credit pack (e.g. `"0.10"`).
+    pub topup_price_usd: String,
 }
 
 impl Default for PaywallCfg {
@@ -57,6 +68,11 @@ impl Default for PaywallCfg {
             protected_paths: Vec::new(),
             receipt_secret: DEFAULT_PAYWALL_SECRET.to_string(),
             trigger_score: None,
+            facilitator_url: None,
+            facilitator_auth_bearer: None,
+            facilitator_timeout_ms: 5_000,
+            topup_pack_credits: 100,
+            topup_price_usd: "0.10".to_string(),
         }
     }
 }
@@ -133,13 +149,26 @@ impl PaywallEngine {
     }
 
     /// Check if `path` is exempt or subject to paywall, then verify `PAYMENT-SIGNATURE`
-    /// or deduct a prepaid credit for `verified_operator`.
+    /// or deduct a prepaid credit for `verified_operator` (or `session_id` after x402 top-up).
     pub fn check_payment(
         &mut self,
         cfg: &PaywallCfg,
         path: &str,
         headers: &HashMap<String, String>,
         verified_operator: Option<&str>,
+    ) -> PaywallOutcome {
+        self.check_payment_with_sid(cfg, path, headers, verified_operator, None)
+    }
+
+    /// Same as `check_payment`, also checking prepaid credit balances held by `session_id`
+    /// (populated via hybrid `POST /__ghp/topup`).
+    pub fn check_payment_with_sid(
+        &mut self,
+        cfg: &PaywallCfg,
+        path: &str,
+        headers: &HashMap<String, String>,
+        verified_operator: Option<&str>,
+        session_id: Option<&str>,
     ) -> PaywallOutcome {
         if path_matches_any(path, &cfg.free_paths) {
             return PaywallOutcome::Free;
@@ -148,9 +177,9 @@ impl PaywallEngine {
             return PaywallOutcome::Free;
         }
 
-        // 1) Check prepaid credit balance for a cryptographically verified operator (Web Bot Auth)
-        if let Some(op) = verified_operator {
-            if let Some(bal) = self.credits.get_mut(op) {
+        // 1) Check prepaid credit balance for a verified operator OR a topped-up session ID
+        for candidate in [verified_operator, session_id].into_iter().flatten() {
+            if let Some(bal) = self.credits.get_mut(candidate) {
                 if *bal > 0 {
                     *bal -= 1;
                     let remaining = *bal;
@@ -158,13 +187,13 @@ impl PaywallEngine {
                         "x402Version": 2,
                         "settled": true,
                         "method": "prepaid_credits",
-                        "payer": op,
+                        "payer": candidate,
                         "remainingCredits": remaining,
                         "resource": path,
                     })
                     .to_string();
                     return PaywallOutcome::Paid {
-                        payer: op.to_string(),
+                        payer: candidate.to_string(),
                         settled_via: "prepaid_credits",
                         payment_response_b64: base64_std_encode(resp_json.as_bytes()),
                     };
@@ -270,6 +299,31 @@ impl PaywallEngine {
 
 /// Build an x402 v2 + Pay-Per-Crawl HTTP 402 Payment Required challenge.
 pub fn build_challenge(cfg: &PaywallCfg, path: &str, reason: &str) -> PaymentChallenge {
+    build_challenge_with_price(
+        cfg,
+        path,
+        &cfg.price_usd,
+        reason,
+        "Automated access requires x402 payment or prepaid operator credits",
+    )
+}
+
+/// Build an x402 v2 HTTP 402 challenge for purchasing a hybrid credit pack via `POST /__ghp/topup`.
+pub fn build_topup_challenge(cfg: &PaywallCfg, topup_path: &str, reason: &str) -> PaymentChallenge {
+    let desc = format!(
+        "Purchase a pack of {} local crawl credits via x402",
+        cfg.topup_pack_credits
+    );
+    build_challenge_with_price(cfg, topup_path, &cfg.topup_price_usd, reason, &desc)
+}
+
+fn build_challenge_with_price(
+    cfg: &PaywallCfg,
+    path: &str,
+    amount: &str,
+    reason: &str,
+    description: &str,
+) -> PaymentChallenge {
     let payload = serde_json::json!({
         "x402Version": 2,
         "error": reason,
@@ -277,19 +331,80 @@ pub fn build_challenge(cfg: &PaywallCfg, path: &str, reason: &str) -> PaymentCha
             "scheme": "exact",
             "network": cfg.network,
             "asset": cfg.asset,
-            "amount": cfg.price_usd,
+            "amount": amount,
             "payTo": cfg.pay_to,
             "resource": path,
-            "description": "Automated access requires x402 payment or prepaid operator credits"
+            "description": description,
+            "topupPackCredits": cfg.topup_pack_credits,
+            "topupPriceUsd": cfg.topup_price_usd
         }]
     });
     let body_json = payload.to_string();
     let payment_required_b64 = base64_std_encode(body_json.as_bytes());
     PaymentChallenge {
         payment_required_b64,
-        crawler_price: cfg.price_usd.clone(),
+        crawler_price: amount.to_string(),
         body_json,
     }
+}
+
+/// Build the standard x402 v2 facilitator `/verify` or `/settle` JSON request body.
+pub fn build_facilitator_request_json(
+    cfg: &PaywallCfg,
+    path: &str,
+    amount: &str,
+    raw_payment_signature: &str,
+) -> String {
+    let decoded_payload: serde_json::Value = base64url_decode(raw_payment_signature.trim())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .or_else(|| serde_json::from_str(raw_payment_signature.trim()).ok())
+        .unwrap_or_else(|| serde_json::Value::String(raw_payment_signature.trim().to_string()));
+
+    serde_json::json!({
+        "x402Version": 2,
+        "paymentPayload": decoded_payload,
+        "paymentRequirements": {
+            "scheme": "exact",
+            "network": cfg.network,
+            "asset": cfg.asset,
+            "amount": amount,
+            "payTo": cfg.pay_to,
+            "resource": path,
+        }
+    })
+    .to_string()
+}
+
+/// Build a base64 `PAYMENT-RESPONSE` header for an externally settled x402 facilitator transaction.
+pub fn build_facilitator_response_b64(
+    cfg: &PaywallCfg,
+    path: &str,
+    amount: &str,
+    payer: &str,
+    tx_hash: Option<&str>,
+) -> String {
+    let resp_json = serde_json::json!({
+        "x402Version": 2,
+        "settled": true,
+        "method": "x402_facilitator",
+        "payer": payer,
+        "amount": amount,
+        "asset": cfg.asset,
+        "network": cfg.network,
+        "resource": path,
+        "transaction": tx_hash,
+    })
+    .to_string();
+    base64_std_encode(resp_json.as_bytes())
+}
+
+/// Extract raw `PAYMENT-SIGNATURE` (or legacy `X-Payment`) header from a request header map.
+pub fn extract_payment_signature(headers: &HashMap<String, String>) -> Option<&str> {
+    header_ci(headers, "payment-signature")
+        .or_else(|| header_ci(headers, "x-payment"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Mint a signed self-hosted `PAYMENT-SIGNATURE` token for testing or billing facilitators.

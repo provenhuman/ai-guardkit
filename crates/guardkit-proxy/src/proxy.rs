@@ -849,21 +849,58 @@ async fn handle(
                         None
                     }
                     guardkit_core::paywall::PaywallOutcome::Required { reason } => {
-                        let ch = guardkit_core::paywall::build_challenge(
-                            &cfg.paywall,
-                            &norm_path,
-                            reason,
-                        );
-                        Some(
-                            Response::builder()
-                                .status(StatusCode::PAYMENT_REQUIRED)
-                                .header(header::CONTENT_TYPE, "application/json")
-                                .header(header::CACHE_CONTROL, "no-store")
-                                .header("payment-required", ch.payment_required_b64)
-                                .header("crawler-price", ch.crawler_price)
-                                .body(full_body(ch.body_json))
-                                .unwrap(),
-                        )
+                        let mut settled_via_fac = false;
+                        let mut final_reason = reason;
+                        if cfg.paywall.facilitator_url.is_some() {
+                            if let Some(raw_sig) =
+                                guardkit_core::paywall::extract_payment_signature(&headers)
+                            {
+                                match crate::x402::verify_and_settle(
+                                    &h.buffered_client,
+                                    &cfg.paywall,
+                                    &norm_path,
+                                    &cfg.paywall.price_usd,
+                                    raw_sig,
+                                )
+                                .await
+                                {
+                                    Ok(s) => {
+                                        h.core.record_external_paywall_settlement(
+                                            &norm_path,
+                                            method.as_str(),
+                                            &sid,
+                                            &s.payer,
+                                            s.transaction.as_deref(),
+                                        );
+                                        payment_response_header = Some(s.payment_response_b64);
+                                        paid_payer_header = Some(s.payer);
+                                        settled_via_fac = true;
+                                    }
+                                    Err(err_reason) => {
+                                        final_reason = err_reason;
+                                    }
+                                }
+                            }
+                        }
+                        if settled_via_fac {
+                            None
+                        } else {
+                            let ch = guardkit_core::paywall::build_challenge(
+                                &cfg.paywall,
+                                &norm_path,
+                                final_reason,
+                            );
+                            Some(
+                                Response::builder()
+                                    .status(StatusCode::PAYMENT_REQUIRED)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .header(header::CACHE_CONTROL, "no-store")
+                                    .header("payment-required", ch.payment_required_b64)
+                                    .header("crawler-price", ch.crawler_price)
+                                    .body(full_body(ch.body_json))
+                                    .unwrap(),
+                            )
+                        }
                     }
                 }
             }
@@ -1523,6 +1560,119 @@ async fn try_guard_route(
                 .body(full_body(page))
                 .unwrap(),
         );
+    }
+
+    if subpath == "/topup" && cfg.paywall.enabled {
+        let topup_path = format!("{prefix}/topup");
+        let raw_sig = guardkit_core::paywall::extract_payment_signature(headers);
+        let Some(sig) = raw_sig else {
+            let ch = guardkit_core::paywall::build_topup_challenge(
+                &cfg.paywall,
+                &topup_path,
+                "topup_payment_required",
+            );
+            return Some(
+                Response::builder()
+                    .status(StatusCode::PAYMENT_REQUIRED)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("payment-required", ch.payment_required_b64)
+                    .header("crawler-price", ch.crawler_price)
+                    .body(full_body(ch.body_json))
+                    .unwrap(),
+            );
+        };
+
+        // Try external x402 facilitator first (if configured), else self-hosted HMAC receipt for topup_price_usd
+        let settlement: Result<(String, Option<String>, String), &'static str> =
+            if cfg.paywall.facilitator_url.is_some() {
+                crate::x402::verify_and_settle(
+                    &h.buffered_client,
+                    &cfg.paywall,
+                    &topup_path,
+                    &cfg.paywall.topup_price_usd,
+                    sig,
+                )
+                .await
+                .map(|s| (s.payer, s.transaction, s.payment_response_b64))
+            } else {
+                let mut topup_cfg = cfg.paywall.clone();
+                topup_cfg.price_usd = cfg.paywall.topup_price_usd.clone();
+                topup_cfg.free_paths.clear();
+                topup_cfg.protected_paths.clear();
+                match core
+                    .lock_paywall()
+                    .check_payment(&topup_cfg, &topup_path, headers, None)
+                {
+                    guardkit_core::paywall::PaywallOutcome::Paid {
+                        payer,
+                        payment_response_b64,
+                        ..
+                    } => Ok((payer, None, payment_response_b64)),
+                    guardkit_core::paywall::PaywallOutcome::Required { reason } => Err(reason),
+                    guardkit_core::paywall::PaywallOutcome::Free => Err("unexpected_free"),
+                }
+            };
+
+        match settlement {
+            Ok((payer, tx_hash, pay_resp_b64)) => {
+                let (effective_sid, set_sid_cookie) = if sid.starts_with("ck:") {
+                    (sid.clone(), None)
+                } else {
+                    let (ck_sid, signed_val) = core.mint_session_cookie();
+                    (
+                        ck_sid,
+                        Some(format!(
+                            "guard_sid={signed_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+                        )),
+                    )
+                };
+                let added = cfg.paywall.topup_pack_credits.max(1);
+                let bal = core.lock_paywall().add_credits(&effective_sid, added);
+                core.record_external_paywall_settlement(
+                    &topup_path,
+                    "POST",
+                    &effective_sid,
+                    &payer,
+                    tx_hash.as_deref(),
+                );
+                let body = serde_json::json!({
+                    "settled": true,
+                    "payer": payer,
+                    "sid": effective_sid,
+                    "credits_added": added,
+                    "balance": bal,
+                    "transaction": tx_hash,
+                })
+                .to_string();
+                let mut resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("payment-response", pay_resp_b64);
+                if let Some(ck) = set_sid_cookie {
+                    resp = resp.header(header::SET_COOKIE, ck);
+                }
+                return Some(resp.body(full_body(body)).unwrap());
+            }
+            Err(reason) => {
+                let ch = guardkit_core::paywall::build_topup_challenge(
+                    &cfg.paywall,
+                    &topup_path,
+                    reason,
+                );
+                return Some(
+                    Response::builder()
+                        .status(StatusCode::PAYMENT_REQUIRED)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .header("payment-required", ch.payment_required_b64)
+                        .header("crawler-price", ch.crawler_price)
+                        .body(full_body(ch.body_json))
+                        .unwrap(),
+                );
+            }
+        }
     }
 
     if subpath == "/consent" {

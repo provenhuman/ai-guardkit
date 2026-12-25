@@ -25,13 +25,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run full workspace tests (unit + integration + proxy/TLS e2e)
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Check HTTP-only build (--no-default-features)
-        run: cargo check -p guardkit-proxy --no-default-features
+        run: cargo check -p guardkit-proxy --no-default-features --locked
 
       - name: Run Clippy with -D warnings
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run Python and Node.js thin adapter tests (G4)
         run: |
@@ -40,7 +40,7 @@ jobs:
 
       - name: Build guardkit binary & run live lab benchmark
         run: |
-          cargo build -p guardkit-proxy --bin guardkit
+          cargo build -p guardkit-proxy --bin guardkit --locked
           python3 lab/target_app.py --host 127.0.0.1 --port 18300 &
           ORIGIN_PID=$!
           ./target/debug/guardkit \
@@ -53,10 +53,11 @@ jobs:
           sleep 1
           python3 lab/bench.py --target http://127.0.0.1:18080 --admin http://127.0.0.1:18090 --rounds 5
 
-  security-audit:
+  supply-chain-audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
+      - name: Run cargo-deny (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          arguments: --all-features
