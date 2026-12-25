@@ -123,7 +123,7 @@ impl Handler {
             Client::builder(TokioExecutor::new()).build_http();
         let buffered_client: Client<HttpConnector, Full<Bytes>> =
             Client::builder(TokioExecutor::new()).build_http();
-        let max_conc = core.cfg.tarpit.max_concurrent.max(1);
+        let max_conc = core.config().tarpit.max_concurrent.max(1);
         Self {
             upstream: upstream.trim_end_matches('/').to_string(),
             core,
@@ -133,6 +133,15 @@ impl Handler {
             trust_proxy_headers,
         }
     }
+}
+
+/// Configuration for the internal observability & administration HTTP server.
+#[derive(Clone, Debug, Default)]
+pub struct AdminOptions {
+    /// Optional Bearer / `X-Admin-Token` secret required on admin endpoints.
+    pub token: Option<String>,
+    /// Optional path to `guard.json` reloaded by `POST /reload` when body is empty.
+    pub config_path: Option<String>,
 }
 
 pub async fn serve(
@@ -277,23 +286,37 @@ async fn handle(
     tls_meta: Option<&ConnTlsMeta>,
     h: &Handler,
 ) -> Response<ProxyBody> {
+    let started_ms = guardkit_core::now_ms();
     let method = req.method().clone();
     let uri = req.uri().clone();
+    let norm_path = guardkit_core::obs::normalize_path(uri.path());
+    let proto_label = match req.version() {
+        hyper::Version::HTTP_2 => "h2",
+        hyper::Version::HTTP_3 => "h3",
+        hyper::Version::HTTP_10 => "http/1.0",
+        _ => "http/1.1",
+    };
     let headers = headers_map(req.headers());
+    let (trace_id, span_id, traceparent) =
+        guardkit_core::obs::parse_or_new_traceparent(headers.get("traceparent").map(String::as_str));
     let ua = headers.get("user-agent").cloned().unwrap_or_default();
     let ip = client_ip(&headers, peer, h.trust_proxy_headers);
-    let prefix = h.core.cfg.honeypot_prefix();
+    let cfg = h.core.config();
+    let prefix = cfg.honeypot_prefix();
 
-    // --- 1) guard routes ---
-    if let Some(subpath) = uri.path().strip_prefix(&prefix) {
+    // --- 1) guard routes (matched on normalized path) ---
+    if let Some(subpath) = norm_path.strip_prefix(&prefix) {
         if let Some(resp) =
-            try_guard_route(h, &prefix, &headers, &ua, &ip, uri.path(), subpath, tls_meta, req)
+            try_guard_route(h, &prefix, &headers, &ua, &ip, &norm_path, subpath, tls_meta, req)
                 .await
         {
-            return resp;
+            return attach_trace_headers(resp, &trace_id, &traceparent);
         }
-        // Unmatched guard subpath -> cannot reuse consumed `req`? Handled only when subpath matches!
-        return plain_response(StatusCode::NOT_FOUND, "Not Found");
+        return attach_trace_headers(
+            plain_response(StatusCode::NOT_FOUND, "Not Found"),
+            &trace_id,
+            &traceparent,
+        );
     }
 
     // --- 1.5) Ed25519 agent mandate check (AI Gateway mode) ---
@@ -305,11 +328,11 @@ async fn handle(
         session: None,
         ja3_browser: tls_meta.map(|m| m.is_browser),
         ja4: tls_meta.map(|m| m.ja4.as_str()),
-        path: Some(uri.path()),
+        path: Some(&norm_path),
     });
     let verified_mandate = match h
         .core
-        .check_mandate(&headers, method.as_str(), uri.path(), &prelim_sid)
+        .check_mandate(&headers, method.as_str(), &norm_path, &prelim_sid)
     {
         guardkit_core::mandate::MandateOutcome::Allowed { mandate_id, .. } => Some(mandate_id),
         guardkit_core::mandate::MandateOutcome::Denied { reason, .. } => {
@@ -318,13 +341,34 @@ async fn handle(
             } else {
                 StatusCode::FORBIDDEN
             };
-            return Response::builder()
+            h.core.record_trace(guardkit_core::obs::TraceRecord {
+                trace_id: trace_id.clone(),
+                span_id,
+                ts_ms: started_ms,
+                duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                method: method.to_string(),
+                path: norm_path,
+                status: status.as_u16(),
+                client_ip: ip,
+                sid: prelim_sid,
+                proto: proto_label.to_string(),
+                ja4: tls_meta.map(|m| m.ja4.clone()),
+                score: 100,
+                action: "block".to_string(),
+                signals: vec![reason.to_string()],
+                agent: None,
+                payment: None,
+                mcp_tool: None,
+                unknowns: Vec::new(),
+            });
+            let resp = Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                 .header(header::CACHE_CONTROL, "no-store")
                 .header("x-guard-reason", reason)
                 .body(full_body(reason))
                 .unwrap();
+            return attach_trace_headers(resp, &trace_id, &traceparent);
         }
         guardkit_core::mandate::MandateOutcome::NotPresent => None,
     };
@@ -353,13 +397,34 @@ async fn handle(
         match h.core.check_web_bot_auth(&wba_req, &prelim_sid) {
             guardkit_core::web_bot_auth::WebBotOutcome::NotPresent => {}
             guardkit_core::web_bot_auth::WebBotOutcome::Rejected { reason, .. } => {
-                return Response::builder()
+                h.core.record_trace(guardkit_core::obs::TraceRecord {
+                    trace_id: trace_id.clone(),
+                    span_id,
+                    ts_ms: started_ms,
+                    duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                    method: method.to_string(),
+                    path: norm_path,
+                    status: 403,
+                    client_ip: ip,
+                    sid: prelim_sid,
+                    proto: proto_label.to_string(),
+                    ja4: tls_meta.map(|m| m.ja4.clone()),
+                    score: 100,
+                    action: "block".to_string(),
+                    signals: vec![reason.to_string()],
+                    agent: None,
+                    payment: None,
+                    mcp_tool: None,
+                    unknowns: Vec::new(),
+                });
+                let resp = Response::builder()
                     .status(StatusCode::FORBIDDEN)
                     .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                     .header(header::CACHE_CONTROL, "no-store")
                     .header("x-guard-reason", reason)
                     .body(full_body(reason))
                     .unwrap();
+                return attach_trace_headers(resp, &trace_id, &traceparent);
             }
             guardkit_core::web_bot_auth::WebBotOutcome::Verified {
                 operator, policy, ..
@@ -398,7 +463,7 @@ async fn handle(
             session: None,
             ja3_browser: tls_meta.map(|m| m.is_browser),
             ja4: tls_meta.map(|m| m.ja4.as_str()),
-            path: Some(uri.path()),
+            path: Some(&norm_path),
         };
         h.core.inspect(ctx)
     };
@@ -407,17 +472,17 @@ async fn handle(
     let mut payment_response_header: Option<String> = None;
     let mut paid_payer_header: Option<String> = None;
 
-    match verdict.action {
-        "block" => return plain_response(StatusCode::FORBIDDEN, "Forbidden"),
+    let mut resp = match verdict.action {
+        "block" => Some(plain_response(StatusCode::FORBIDDEN, "Forbidden")),
         "paywall" => {
             match h.core.check_paywall(
-                uri.path(),
+                &norm_path,
                 method.as_str(),
                 &headers,
                 &sid,
                 verified_wba_operator.as_deref(),
             ) {
-                guardkit_core::paywall::PaywallOutcome::Free => {}
+                guardkit_core::paywall::PaywallOutcome::Free => None,
                 guardkit_core::paywall::PaywallOutcome::Paid {
                     payer,
                     payment_response_b64,
@@ -425,21 +490,24 @@ async fn handle(
                 } => {
                     payment_response_header = Some(payment_response_b64);
                     paid_payer_header = Some(payer);
+                    None
                 }
                 guardkit_core::paywall::PaywallOutcome::Required { reason } => {
                     let ch = guardkit_core::paywall::build_challenge(
-                        &h.core.cfg.paywall,
-                        uri.path(),
+                        &cfg.paywall,
+                        &norm_path,
                         reason,
                     );
-                    return Response::builder()
-                        .status(StatusCode::PAYMENT_REQUIRED)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .header(header::CACHE_CONTROL, "no-store")
-                        .header("payment-required", ch.payment_required_b64)
-                        .header("crawler-price", ch.crawler_price)
-                        .body(full_body(ch.body_json))
-                        .unwrap();
+                    Some(
+                        Response::builder()
+                            .status(StatusCode::PAYMENT_REQUIRED)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .header("payment-required", ch.payment_required_b64)
+                            .header("crawler-price", ch.crawler_price)
+                            .body(full_body(ch.body_json))
+                            .unwrap(),
+                    )
                 }
             }
         }
@@ -448,22 +516,48 @@ async fn handle(
                 .path_and_query()
                 .map(|pq| pq.as_str())
                 .unwrap_or("/");
-            return challenge_response(&h.core, &prefix, &sid, target_path);
+            Some(challenge_response(&h.core, &prefix, &sid, target_path))
         }
         "tarpit" => {
             if let Ok(_permit) = h.tarpit_sem.try_acquire() {
                 let delay = h.core.tarpit_delay_ms();
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
+            None
         }
-        _ => {}
+        _ => None,
+    };
+
+    if let Some(early) = resp.take() {
+        let status = early.status().as_u16();
+        h.core.record_trace(guardkit_core::obs::TraceRecord {
+            trace_id: trace_id.clone(),
+            span_id,
+            ts_ms: started_ms,
+            duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+            method: method.to_string(),
+            path: norm_path,
+            status,
+            client_ip: ip,
+            sid,
+            proto: proto_label.to_string(),
+            ja4: verdict.ja4.clone(),
+            score: verdict.score,
+            action: verdict.action.to_string(),
+            signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
+            agent: verified_agent_header,
+            payment: paid_payer_header.map(|p| format!("paid:{p}")),
+            mcp_tool: None,
+            unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+        });
+        return attach_trace_headers(early, &trace_id, &traceparent);
     }
 
     // --- 2.5) MCP Security Gateway inspection (OWASP MCP Top 10) ---
     if method == hyper::Method::POST
-        && guardkit_core::mcp::McpInspector::matches_path(&h.core.cfg.mcp, uri.path())
+        && guardkit_core::mcp::McpInspector::matches_path(&cfg.mcp, &norm_path)
     {
-        return handle_mcp_request(
+        let (mcp_resp, mcp_tool) = handle_mcp_request(
             req,
             peer,
             tls_meta,
@@ -471,9 +565,36 @@ async fn handle(
             verified_agent_header.as_deref(),
             paid_payer_header.as_deref(),
             payment_response_header.as_deref(),
+            &traceparent,
             h,
         )
         .await;
+        let status = mcp_resp.status().as_u16();
+        h.core.record_trace(guardkit_core::obs::TraceRecord {
+            trace_id: trace_id.clone(),
+            span_id,
+            ts_ms: started_ms,
+            duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+            method: method.to_string(),
+            path: norm_path,
+            status,
+            client_ip: ip,
+            sid,
+            proto: proto_label.to_string(),
+            ja4: verdict.ja4.clone(),
+            score: verdict.score,
+            action: if status >= 400 {
+                "block".to_string()
+            } else {
+                verdict.action.to_string()
+            },
+            signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
+            agent: verified_agent_header,
+            payment: paid_payer_header.map(|p| format!("paid:{p}")),
+            mcp_tool,
+            unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+        });
+        return attach_trace_headers(mcp_resp, &trace_id, &traceparent);
     }
 
     // --- 3) forward upstream via hyper-util client ---
@@ -481,9 +602,23 @@ async fn handle(
         Ok(r) => r,
         Err(e) => {
             eprintln!("bad upstream request: {e}");
-            return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
+            return attach_trace_headers(
+                plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+                &trace_id,
+                &traceparent,
+            );
         }
     };
+    if let Ok(v) = HeaderValue::from_str(&traceparent) {
+        upstream_req
+            .headers_mut()
+            .insert(HeaderName::from_static("traceparent"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&trace_id) {
+        upstream_req
+            .headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), v);
+    }
     if let Some(ref payer) = paid_payer_header {
         if let Ok(v) = HeaderValue::from_str(&format!("paid:{payer}")) {
             upstream_req
@@ -496,7 +631,28 @@ async fn handle(
         Ok(res) => res,
         Err(e) => {
             eprintln!("upstream error: {e}");
-            return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
+            let r = plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
+            h.core.record_trace(guardkit_core::obs::TraceRecord {
+                trace_id: trace_id.clone(),
+                span_id,
+                ts_ms: started_ms,
+                duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                method: method.to_string(),
+                path: norm_path,
+                status: 502,
+                client_ip: ip,
+                sid,
+                proto: proto_label.to_string(),
+                ja4: verdict.ja4.clone(),
+                score: verdict.score,
+                action: verdict.action.to_string(),
+                signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
+                agent: verified_agent_header,
+                payment: paid_payer_header.map(|p| format!("paid:{p}")),
+                mcp_tool: None,
+                unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+            });
+            return attach_trace_headers(r, &trace_id, &traceparent);
         }
     };
 
@@ -510,23 +666,44 @@ async fn handle(
                 .insert(HeaderName::from_static("payment-response"), v);
         }
     }
+    let final_status = parts.status.as_u16();
+    h.core.record_trace(guardkit_core::obs::TraceRecord {
+        trace_id: trace_id.clone(),
+        span_id,
+        ts_ms: started_ms,
+        duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+        method: method.to_string(),
+        path: norm_path.clone(),
+        status: final_status,
+        client_ip: ip,
+        sid: sid.clone(),
+        proto: proto_label.to_string(),
+        ja4: verdict.ja4.clone(),
+        score: verdict.score,
+        action: verdict.action.to_string(),
+        signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
+        agent: verified_agent_header,
+        payment: paid_payer_header.map(|p| format!("paid:{p}")),
+        mcp_tool: None,
+        unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+    });
 
     // --- 4) streaming trap injection on uncompressed text/html when action == trap (Gap G2) ---
     if verdict.action == "trap" && is_injectable_html(&parts.headers) {
-        let count = h.core.cfg.honeypot.tokens_per_page;
+        let count = cfg.honeypot.tokens_per_page;
         let toks = guardkit_core::traplib::probe_tokens(&sid, count);
         h.core.register_probes(&sid, &toks);
-        let wm_pair = if h.core.cfg.traps.watermark {
+        let wm_pair = if cfg.traps.watermark {
             Some(h.core.issue_watermark(
                 &sid,
-                uri.path(),
+                &norm_path,
                 tls_meta.map(|m| m.ja4.as_str()),
             ))
         } else {
             None
         };
-        let lab_seed = if h.core.cfg.labyrinth.enabled {
-            let s = guardkit_core::labyrinth::entry_seed(&sid, uri.path());
+        let lab_seed = if cfg.labyrinth.enabled {
+            let s = guardkit_core::labyrinth::entry_seed(&sid, &norm_path);
             h.core.register_labyrinth_seed(&sid, &s);
             Some(s)
         } else {
@@ -536,8 +713,8 @@ async fn handle(
             &guardkit_core::traplib::TrapContext {
                 prefix: &prefix,
                 tokens: &toks,
-                density: h.core.cfg.traps.density,
-                prompt_injection: h.core.cfg.traps.prompt_injection,
+                density: cfg.traps.density,
+                prompt_injection: cfg.traps.prompt_injection,
                 watermark: wm_pair.as_ref().map(|(_, zw)| zw.as_str()),
                 canary_id: wm_pair.as_ref().map(|(cid, _)| cid.as_str()),
                 labyrinth_seed: lab_seed.as_deref(),
@@ -551,11 +728,35 @@ async fn handle(
             injector,
             finished: false,
         };
-        return Response::from_parts(parts, stream_body.boxed());
+        return attach_trace_headers(
+            Response::from_parts(parts, stream_body.boxed()),
+            &trace_id,
+            &traceparent,
+        );
     }
 
     // Stream response straight through with zero extra buffering
-    Response::from_parts(parts, body.boxed())
+    attach_trace_headers(
+        Response::from_parts(parts, body.boxed()),
+        &trace_id,
+        &traceparent,
+    )
+}
+
+fn attach_trace_headers(
+    mut resp: Response<ProxyBody>,
+    trace_id: &str,
+    traceparent: &str,
+) -> Response<ProxyBody> {
+    if let Ok(v) = HeaderValue::from_str(trace_id) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(traceparent) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("traceparent"), v);
+    }
+    resp
 }
 
 fn build_upstream_request(
@@ -794,20 +995,21 @@ async fn try_guard_route(
         return Some(empty_response(StatusCode::NO_CONTENT));
     }
 
-    if core.cfg.labyrinth.enabled
+    let cfg = core.config();
+    if cfg.labyrinth.enabled
         && (subpath == "/labyrinth" || subpath.starts_with("/labyrinth/"))
     {
         let seed = subpath.strip_prefix("/labyrinth/").unwrap_or("root");
         core.note_labyrinth_hit(&sid, seed);
-        if core.cfg.labyrinth.delay_ms > 0 {
+        if cfg.labyrinth.delay_ms > 0 {
             if let Ok(_permit) = h.tarpit_sem.try_acquire() {
                 tokio::time::sleep(std::time::Duration::from_millis(
-                    core.cfg.labyrinth.delay_ms,
+                    cfg.labyrinth.delay_ms,
                 ))
                 .await;
             }
         }
-        let wm_pair = if core.cfg.traps.watermark {
+        let wm_pair = if cfg.traps.watermark {
             Some(core.issue_watermark(&sid, full_path, tls_meta.map(|m| m.ja4.as_str())))
         } else {
             None
@@ -815,7 +1017,7 @@ async fn try_guard_route(
         let page = guardkit_core::labyrinth::render_page(
             prefix,
             seed,
-            &core.cfg.labyrinth,
+            &cfg.labyrinth,
             wm_pair.as_ref().map(|(_, zw)| zw.as_str()),
             wm_pair.as_ref().map(|(cid, _)| cid.as_str()),
         );
@@ -870,7 +1072,7 @@ fn challenge_response(
     let html = guardkit_core::traplib::challenge_html(
         prefix,
         &tok,
-        core.cfg.pow_difficulty,
+        core.config().pow_difficulty,
         redirect_path,
     );
 
@@ -884,18 +1086,32 @@ fn challenge_response(
     b.body(full_body(html)).unwrap()
 }
 
-/// Bind and serve the internal observability/admin HTTP server:
-/// - `GET /healthz` -> `{"status":"ok"}`
-/// - `GET /stats`   -> JSON `StatsSnapshot`
-/// - `GET /metrics` -> Prometheus exposition format
-/// - `POST /decode` -> decode watermarks & lookup server-side canaries from raw body
+/// Bind and serve the internal observability/admin HTTP server without auth (convenience).
 pub async fn serve_admin(addr: SocketAddr, core: GuardCore) -> std::io::Result<()> {
+    serve_admin_with_options(addr, core, AdminOptions::default()).await
+}
+
+/// Bind and serve the internal observability/admin HTTP server with optional Bearer auth & reload.
+pub async fn serve_admin_with_options(
+    addr: SocketAddr,
+    core: GuardCore,
+    opts: AdminOptions,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    serve_admin_listener(listener, core).await;
+    serve_admin_listener_with_options(listener, core, opts).await;
     Ok(())
 }
 
 pub async fn serve_admin_listener(listener: TcpListener, core: GuardCore) {
+    serve_admin_listener_with_options(listener, core, AdminOptions::default()).await;
+}
+
+pub async fn serve_admin_listener_with_options(
+    listener: TcpListener,
+    core: GuardCore,
+    opts: AdminOptions,
+) {
+    let opts = Arc::new(opts);
     loop {
         let (sock, peer) = match listener.accept().await {
             Ok(x) => x,
@@ -905,14 +1121,16 @@ pub async fn serve_admin_listener(listener: TcpListener, core: GuardCore) {
             }
         };
         let c = core.clone();
+        let o = opts.clone();
         tokio::spawn(async move {
             let conn = Builder::new(TokioExecutor::new())
                 .serve_connection(
                     TokioIo::new(sock),
                     service_fn(move |req: Request<Incoming>| {
                         let cc = c.clone();
+                        let oo = o.clone();
                         async move {
-                            Ok::<_, std::convert::Infallible>(handle_admin(req, &cc).await)
+                            Ok::<_, std::convert::Infallible>(handle_admin(req, &cc, &oo).await)
                         }
                     }),
                 )
@@ -924,13 +1142,155 @@ pub async fn serve_admin_listener(listener: TcpListener, core: GuardCore) {
     }
 }
 
-async fn handle_admin(req: Request<Incoming>, core: &GuardCore) -> Response<ProxyBody> {
+fn check_admin_auth(req: &Request<Incoming>, opts: &AdminOptions, cfg: &guardkit_core::Config) -> bool {
+    let Some(ref expected) = opts.token else {
+        return true;
+    };
+    let path = req.uri().path();
+    if !cfg.obs.auth_health_endpoints && (path == "/healthz" || path == "/readyz") {
+        return true;
+    }
+    if let Some(auth) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+            if guardkit_core::obs::constant_time_eq(tok.trim().as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    if let Some(tok) = req
+        .headers()
+        .get("x-admin-token")
+        .and_then(|v| v.to_str().ok())
+    {
+        if guardkit_core::obs::constant_time_eq(tok.trim().as_bytes(), expected.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn handle_admin(
+    req: Request<Incoming>,
+    core: &GuardCore,
+    opts: &AdminOptions,
+) -> Response<ProxyBody> {
+    let cfg = core.config();
+    if !check_admin_auth(&req, opts, &cfg) {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::WWW_AUTHENTICATE, "Bearer realm=\"guardkit-admin\"")
+            .body(full_body(r#"{"error":"unauthorized"}"#))
+            .unwrap();
+    }
+
     match (req.method().as_str(), req.uri().path()) {
         ("GET", "/healthz") => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
             .body(full_body(r#"{"status":"ok"}"#))
             .unwrap(),
+        ("GET", "/readyz") => {
+            let snap = core.stats_snapshot();
+            let body = serde_json::json!({
+                "status": "ready",
+                "active_sessions": snap.active_sessions,
+                "audit_rows": snap.audit_rows,
+                "requests_total": snap.requests_total,
+            })
+            .to_string();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(body))
+                .unwrap()
+        }
+        ("GET", "/traces") => {
+            let query = req.uri().query().unwrap_or("");
+            let mut limit = 50usize;
+            let mut action: Option<String> = None;
+            let mut min_score: Option<u32> = None;
+            let mut trace_id: Option<String> = None;
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k {
+                        "limit" => {
+                            if let Ok(n) = v.parse::<usize>() {
+                                limit = n;
+                            }
+                        }
+                        "action" if !v.is_empty() => action = Some(v.to_string()),
+                        "min_score" => min_score = v.parse::<u32>().ok(),
+                        "trace_id" if !v.is_empty() => trace_id = Some(v.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            let rows = core.query_traces(
+                limit,
+                action.as_deref(),
+                min_score,
+                trace_id.as_deref(),
+            );
+            let json = serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
+        }
+        ("POST", "/reload") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(col) => col.to_bytes(),
+                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            };
+            let new_cfg = if !bytes.is_empty() {
+                match serde_json::from_slice::<guardkit_core::Config>(&bytes) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return plain_response(
+                            StatusCode::BAD_REQUEST,
+                            format!("Invalid config JSON: {e}"),
+                        )
+                    }
+                }
+            } else if let Some(ref p) = opts.config_path {
+                match std::fs::read_to_string(p) {
+                    Ok(txt) => match serde_json::from_str::<guardkit_core::Config>(&txt) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return plain_response(
+                                StatusCode::BAD_REQUEST,
+                                format!("Invalid config file '{p}': {e}"),
+                            )
+                        }
+                    },
+                    Err(e) => {
+                        return plain_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed to read config '{p}': {e}"),
+                        )
+                    }
+                }
+            } else {
+                return plain_response(
+                    StatusCode::BAD_REQUEST,
+                    "Provide config JSON in body or start with --config PATH",
+                );
+            };
+            core.reload_config(new_cfg);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(full_body(r#"{"reloaded":true}"#))
+                .unwrap()
+        }
         ("GET", "/stats") => {
             let snap = core.stats_snapshot();
             let json = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into());
@@ -1138,7 +1498,7 @@ async fn handle_admin(req: Request<Incoming>, core: &GuardCore) -> Response<Prox
             let amount = v
                 .get("amount")
                 .and_then(|x| x.as_str())
-                .unwrap_or(&core.cfg.paywall.price_usd);
+                .unwrap_or(&cfg.paywall.price_usd);
             let ttl = v.get("ttl_s").and_then(|x| x.as_u64()).unwrap_or(300);
             let nonce = v
                 .get("nonce")
@@ -1151,7 +1511,7 @@ async fn handle_admin(req: Request<Incoming>, core: &GuardCore) -> Response<Prox
                 amount,
                 guardkit_core::now_s() + ttl,
                 &nonce,
-                &core.cfg.paywall.receipt_secret,
+                &cfg.paywall.receipt_secret,
             );
             Response::builder()
                 .status(StatusCode::OK)
@@ -1215,32 +1575,44 @@ async fn handle_mcp_request(
     verified_agent: Option<&str>,
     paid_payer: Option<&str>,
     payment_response: Option<&str>,
+    traceparent: &str,
     h: &Handler,
-) -> Response<ProxyBody> {
-    let path = req.uri().path().to_string();
+) -> (Response<ProxyBody>, Option<String>) {
+    let cfg = h.core.config();
+    let path = guardkit_core::obs::normalize_path(req.uri().path());
     let (parts, body) = req.into_parts();
     let req_bytes = match body.collect().await {
         Ok(col) => col.to_bytes(),
-        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read MCP body"),
+        Err(_) => {
+            return (
+                plain_response(StatusCode::BAD_REQUEST, "Failed to read MCP body"),
+                None,
+            )
+        }
     };
-    if req_bytes.len() > h.core.cfg.mcp.max_body_bytes {
-        return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "MCP payload too large");
+    if req_bytes.len() > cfg.mcp.max_body_bytes {
+        return (
+            plain_response(StatusCode::PAYLOAD_TOO_LARGE, "MCP payload too large"),
+            None,
+        );
     }
 
-    let (rpc_method, rpc_id) = match h.core.inspect_mcp_request(
+    let (rpc_method, rpc_id, tool_name) = match h.core.inspect_mcp_request(
         &path,
         &req_bytes,
         &verdict.session_id,
         verified_agent,
     ) {
         guardkit_core::mcp::McpRequestOutcome::Allow {
-            rpc_method, rpc_id, ..
-        } => (rpc_method, rpc_id),
+            rpc_method,
+            rpc_id,
+            tool_name,
+        } => (rpc_method, rpc_id, tool_name),
         guardkit_core::mcp::McpRequestOutcome::Block {
             rpc_id,
+            tool_name,
             reason,
             quota_exceeded,
-            ..
         } => {
             let status = if quota_exceeded {
                 StatusCode::TOO_MANY_REQUESTS
@@ -1248,13 +1620,16 @@ async fn handle_mcp_request(
                 StatusCode::FORBIDDEN
             };
             let err_json = guardkit_core::mcp::jsonrpc_error_body(&rpc_id, -32001, reason);
-            return Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CACHE_CONTROL, "no-store")
-                .header("x-guard-reason", reason)
-                .body(full_body(err_json))
-                .unwrap();
+            return (
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-guard-reason", reason)
+                    .body(full_body(err_json))
+                    .unwrap(),
+                tool_name,
+            );
         }
     };
 
@@ -1267,7 +1642,7 @@ async fn handle_mcp_request(
     let target_str = format!("{}{pq}", h.upstream);
     let target_uri: Uri = match target_str.parse() {
         Ok(u) => u,
-        Err(_) => return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+        Err(_) => return (plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"), tool_name),
     };
     let mut up_parts = parts;
     strip_hop_by_hop(&mut up_parts.headers);
@@ -1280,6 +1655,11 @@ async fn handle_mcp_request(
     up_parts.headers.remove("x-guard-agent");
     up_parts.headers.remove("x-guard-payment");
     up_parts.version = hyper::Version::HTTP_11;
+    if let Ok(v) = HeaderValue::from_str(traceparent) {
+        up_parts
+            .headers
+            .insert(HeaderName::from_static("traceparent"), v);
+    }
     if let Some(auth) = target_uri.authority() {
         if let Ok(v) = HeaderValue::from_str(auth.as_str()) {
             up_parts.headers.insert(header::HOST, v);
@@ -1316,7 +1696,7 @@ async fn handle_mcp_request(
 
     let up_res = match h.buffered_client.request(up_req).await {
         Ok(r) => r,
-        Err(_) => return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+        Err(_) => return (plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"), tool_name),
     };
     let (mut res_parts, res_body) = up_res.into_parts();
     strip_hop_by_hop(&mut res_parts.headers);
@@ -1332,10 +1712,16 @@ async fn handle_mcp_request(
     if rpc_method == "tools/list" {
         let res_bytes = match res_body.collect().await {
             Ok(col) => col.to_bytes(),
-            Err(_) => return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+            Err(_) => {
+                return (
+                    plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+                    tool_name,
+                )
+            }
         };
         if let guardkit_core::mcp::McpResponseOutcome::Poisoned {
-            tool_name, reason, ..
+            tool_name: poisoned_tool,
+            reason,
         } = h
             .core
             .inspect_mcp_tools_list(&path, &res_bytes, &verdict.session_id)
@@ -1343,22 +1729,25 @@ async fn handle_mcp_request(
             let err_json = guardkit_core::mcp::jsonrpc_error_body(
                 &rpc_id,
                 -32002,
-                &format!("{reason}:{tool_name}"),
+                &format!("{reason}:{poisoned_tool}"),
             );
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CACHE_CONTROL, "no-store")
-                .header("x-guard-reason", reason)
-                .body(full_body(err_json))
-                .unwrap();
+            return (
+                Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-guard-reason", reason)
+                    .body(full_body(err_json))
+                    .unwrap(),
+                Some(poisoned_tool),
+            );
         }
         res_parts.headers.remove(header::CONTENT_LENGTH);
         if let Ok(v) = HeaderValue::from_str(&res_bytes.len().to_string()) {
             res_parts.headers.insert(header::CONTENT_LENGTH, v);
         }
-        return Response::from_parts(res_parts, full_body(res_bytes));
+        return (Response::from_parts(res_parts, full_body(res_bytes)), tool_name);
     }
 
-    Response::from_parts(res_parts, res_body.boxed())
+    (Response::from_parts(res_parts, res_body.boxed()), tool_name)
 }

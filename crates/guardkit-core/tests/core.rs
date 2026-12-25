@@ -48,7 +48,7 @@ fn probe_evidence_respects_grace_and_triggers_after() {
     assert!(!core.agent_evidence("sid1")); // still inside 5s grace window
 
     // Probe hit older than grace window without a beacon => triggers agent_evidence
-    let stale_ts = now_ms().saturating_sub(core.cfg.evidence_grace_ms + 100);
+    let stale_ts = now_ms().saturating_sub(core.config().evidence_grace_ms + 100);
     assert!(core.note_probe_hit_at("sid2", "ptok2", stale_ts));
     assert!(core.agent_evidence("sid2"));
 

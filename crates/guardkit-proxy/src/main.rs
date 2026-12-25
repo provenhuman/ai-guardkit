@@ -1,11 +1,13 @@
 //! guardkit proxy CLI:
-//! `guardkit --listen 0.0.0.0:8443 --upstream http://127.0.0.1:3000 --tls-cert cert.pem --tls-key key.pem`
+//! `guardkit --listen 0.0.0.0:8443 --upstream http://127.0.0.1:3000 --tls-cert cert.pem --tls-key key.pem --admin-listen 127.0.0.1:9090 --admin-token SECRET`
 
 use guardkit_proxy::proxy;
 
 fn print_usage() {
     eprintln!(
-        "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH] [--tls-cert PEM --tls-key PEM] [--admin-listen ADDR] [--state-file PATH] [--trust-proxy]\n\
+        "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]\n\
+         \x20               [--tls-cert PEM --tls-key PEM] [--admin-listen ADDR]\n\
+         \x20               [--admin-token TOKEN] [--state-file PATH] [--log-json] [--trust-proxy]\n\
          \x20      guardkit --decode-watermark TEXT [--config PATH]\n\
          \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
          \x20      guardkit --keygen\n\
@@ -15,10 +17,12 @@ fn print_usage() {
          \x20 --listen ADDR               Bind address (default: 0.0.0.0:8080)\n\
          \x20 --upstream URL              Upstream HTTP base URL (default: http://127.0.0.1:3000)\n\
          \x20 --config PATH               Optional JSON config file for guardkit-core\n\
-         \x20 --tls-cert PATH             TLS certificate chain PEM (enables TLS termination + JA4)\n\
+         \x20 --tls-cert PATH             TLS certificate chain PEM (enables TLS termination + JA4 + HTTP/2)\n\
          \x20 --tls-key PATH              TLS private key PEM (requires --tls-cert)\n\
-         \x20 --admin-listen ADDR         Internal admin/metrics address (/healthz, /stats, /metrics, /decode, /state, /sync, /audit, /mandates, /replay)\n\
-         \x20 --state-file PATH           Optional JSON file for persisting session/attribution state across restarts\n\
+         \x20 --admin-listen ADDR         Internal admin/observability address (/healthz, /readyz, /stats, /metrics, /traces, /audit, /decode, /state, /sync, /reload, /mandates, /web-bot-auth/keys, /paywall/*, /mcp/pins)\n\
+         \x20 --admin-token TOKEN         Require Bearer / X-Admin-Token on admin endpoints (or env GUARDKIT_ADMIN_TOKEN)\n\
+         \x20 --state-file PATH           Persist sessions, credits, mandate usage & MCP pins across restarts (flushed every 30s & on Ctrl+C)\n\
+         \x20 --log-json                  Emit one structured JSON log line to stdout per handled request\n\
          \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
          \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
          \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries\n\
@@ -35,7 +39,11 @@ fn main() {
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
     let mut admin_listen: Option<String> = None;
+    let mut admin_token: Option<String> = std::env::var("GUARDKIT_ADMIN_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut state_file: Option<String> = None;
+    let mut log_json = false;
     let mut trust_proxy = false;
     let mut decode_text: Option<String> = None;
     let mut decode_file: Option<String> = None;
@@ -81,12 +89,19 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--admin-token" => {
+                admin_token = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --admin-token requires a value");
+                    std::process::exit(2);
+                }));
+            }
             "--state-file" => {
                 state_file = Some(it.next().unwrap_or_else(|| {
                     eprintln!("error: --state-file requires a value");
                     std::process::exit(2);
                 }));
             }
+            "--log-json" => log_json = true,
             "--trust-proxy" => trust_proxy = true,
             "--decode-watermark" => {
                 decode_text = Some(it.next().unwrap_or_else(|| {
@@ -155,13 +170,19 @@ fn main() {
         std::process::exit(2);
     }
 
-    let core_cfg = config.as_deref().map(|path| match std::fs::read_to_string(path) {
+    let mut core_cfg = config.as_deref().map(|path| match std::fs::read_to_string(path) {
         Ok(txt) => guardkit_core::Config::from_json(&txt),
         Err(e) => {
             eprintln!("warning: failed to read config {path}: {e}; using defaults");
             guardkit_core::Config::default()
         }
     });
+
+    if log_json {
+        let mut c = core_cfg.unwrap_or_default();
+        c.obs.json_logs = true;
+        core_cfg = Some(c);
+    }
 
     if decode_text.is_some() || decode_file.is_some() {
         let cfg = core_cfg.unwrap_or_default();
@@ -202,7 +223,7 @@ fn main() {
         let p = std::path::Path::new(path_str);
         if p.exists() {
             match core.load_state_file(p) {
-                Ok(n) => println!("loaded {n} persisted sessions from {path_str}"),
+                Ok(n) => eprintln!("loaded {n} persisted sessions from {path_str}"),
                 Err(e) => eprintln!("warning: failed to load state file '{path_str}': {e}"),
             }
         }
@@ -215,15 +236,16 @@ fn main() {
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
 
-    if let Some(path_str) = state_file {
+    if let Some(ref path_str) = state_file {
         let save_core = core.clone();
+        let save_path = path_str.clone();
         rt.spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-            interval.tick().await; // skip immediate tick
+            interval.tick().await;
             loop {
                 interval.tick().await;
-                if let Err(e) = save_core.save_state_file(std::path::Path::new(&path_str)) {
-                    eprintln!("warning: failed to save state file '{path_str}': {e}");
+                if let Err(e) = save_core.save_state_file(std::path::Path::new(&save_path)) {
+                    eprintln!("warning: failed to save state file '{save_path}': {e}");
                 }
             }
         });
@@ -235,48 +257,69 @@ fn main() {
             std::process::exit(2);
         });
         let admin_core = core.clone();
-        println!("guardkit admin listening on http://{admin_addr} (/healthz, /stats, /metrics, /decode)");
+        let auth_enabled = admin_token.is_some();
+        let admin_opts = proxy::AdminOptions {
+            token: admin_token,
+            config_path: config.clone(),
+        };
+        eprintln!(
+            "guardkit admin listening on http://{admin_addr} (auth_required={auth_enabled})"
+        );
         rt.spawn(async move {
-            if let Err(e) = proxy::serve_admin(admin_addr, admin_core).await {
+            if let Err(e) = proxy::serve_admin_with_options(admin_addr, admin_core, admin_opts).await
+            {
                 eprintln!("admin server error: {e}");
             }
         });
     }
 
-    match (tls_cert, tls_key) {
-        (Some(cert), Some(key)) => {
-            #[cfg(feature = "tls")]
-            {
-                let acceptor =
-                    guardkit_proxy::tls::load_tls_acceptor(&cert, &key).unwrap_or_else(|e| {
-                        eprintln!("error: {e}");
-                        std::process::exit(2);
-                    });
-                println!(
-                    "guardkit proxy (TLS + JA4) listening on https://{addr} -> {upstream} (trust_proxy={trust_proxy})"
-                );
-                if let Err(e) =
-                    rt.block_on(proxy::serve_tls(addr, upstream, core, trust_proxy, acceptor))
-                {
-                    eprintln!("fatal: {e}");
-                    std::process::exit(1);
+    let shutdown_core = core.clone();
+    let shutdown_state = state_file.clone();
+
+    let server_res: Result<(), String> = rt.block_on(async move {
+        let serve_fut: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>>>> =
+            match (tls_cert, tls_key) {
+                (Some(cert), Some(key)) => {
+                    #[cfg(feature = "tls")]
+                    {
+                        let acceptor = guardkit_proxy::tls::load_tls_acceptor(&cert, &key)?;
+                        eprintln!(
+                            "guardkit proxy (TLS + JA4 + HTTP/2) listening on https://{addr} -> {upstream} (trust_proxy={trust_proxy})"
+                        );
+                        Box::pin(proxy::serve_tls(addr, upstream, core, trust_proxy, acceptor))
+                    }
+                    #[cfg(not(feature = "tls"))]
+                    {
+                        let _ = (cert, key);
+                        return Err("guardkit was compiled without the 'tls' feature".into());
+                    }
                 }
-            }
-            #[cfg(not(feature = "tls"))]
-            {
-                let _ = (cert, key);
-                eprintln!("error: guardkit was compiled without the 'tls' feature");
-                std::process::exit(2);
+                _ => {
+                    eprintln!(
+                        "guardkit proxy listening on http://{addr} -> {upstream} (trust_proxy={trust_proxy})"
+                    );
+                    Box::pin(proxy::serve(addr, upstream, core, trust_proxy))
+                }
+            };
+
+        tokio::select! {
+            res = serve_fut => res.map_err(|e| e.to_string()),
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("guardkit received shutdown signal (Ctrl+C), flushing state...");
+                if let Some(ref path_str) = shutdown_state {
+                    if let Err(e) = shutdown_core.save_state_file(std::path::Path::new(path_str)) {
+                        eprintln!("warning: failed to flush state file '{path_str}': {e}");
+                    } else {
+                        eprintln!("flushed state to {path_str}");
+                    }
+                }
+                Ok(())
             }
         }
-        _ => {
-            println!(
-                "guardkit proxy listening on http://{addr} -> {upstream} (trust_proxy={trust_proxy})"
-            );
-            if let Err(e) = rt.block_on(proxy::serve(addr, upstream, core, trust_proxy)) {
-                eprintln!("fatal: {e}");
-                std::process::exit(1);
-            }
-        }
+    });
+
+    if let Err(e) = server_res {
+        eprintln!("fatal: {e}");
+        std::process::exit(1);
     }
 }

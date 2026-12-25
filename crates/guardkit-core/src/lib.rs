@@ -7,6 +7,7 @@ pub mod ja4;
 pub mod labyrinth;
 pub mod mandate;
 pub mod mcp;
+pub mod obs;
 pub mod paywall;
 pub mod stream_inject;
 pub mod traplib;
@@ -16,7 +17,7 @@ pub mod web_bot_auth;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TS_PER_SESSION: usize = 32;
@@ -91,6 +92,7 @@ pub struct Config {
     pub web_bot_auth: web_bot_auth::WebBotAuthCfg,
     pub paywall: paywall::PaywallCfg,
     pub mcp: mcp::McpCfg,
+    pub obs: obs::ObsCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -281,6 +283,7 @@ impl Default for Config {
             web_bot_auth: web_bot_auth::WebBotAuthCfg::default(),
             paywall: paywall::PaywallCfg::default(),
             mcp: mcp::McpCfg::default(),
+            obs: obs::ObsCfg::default(),
         }
     }
 }
@@ -404,6 +407,9 @@ pub struct StateSnapshot {
     pub attributions: HashMap<String, watermark::AttributionRecord>,
     pub probe_owners: HashMap<String, TokenOwner>,
     pub labyrinth_owners: HashMap<String, TokenOwner>,
+    pub paywall_credits: HashMap<String, u64>,
+    pub mcp_tool_pins: HashMap<String, String>,
+    pub mandate_usage: HashMap<String, (u64, bool)>,
 }
 
 /// Request context handed to inspect(). Adapters fill what they know.
@@ -555,16 +561,17 @@ pub struct Store {
     ops: u64,
 }
 
-/// Shared guard core. Internally holds `Arc<Config>`, `Arc<Mutex<Store>>`, and
-/// `Arc<Mutex<MandateEngine>>`, so `GuardCore` itself is cheaply `Clone + Send + Sync`.
+/// Shared guard core. Internally holds `Arc<RwLock<Arc<Config>>>` (for live hot-reload)
+/// plus synchronized stores, so `GuardCore` itself is cheaply `Clone + Send + Sync`.
 #[derive(Clone)]
 pub struct GuardCore {
-    pub cfg: Arc<Config>,
+    cfg: Arc<RwLock<Arc<Config>>>,
     pub store: Arc<Mutex<Store>>,
     pub mandates: Arc<Mutex<mandate::MandateEngine>>,
     pub web_bot_auth: Arc<Mutex<web_bot_auth::WebBotRegistry>>,
     pub paywall: Arc<Mutex<paywall::PaywallEngine>>,
     pub mcp: Arc<Mutex<mcp::McpInspector>>,
+    pub traces: Arc<Mutex<obs::TraceBuffer>>,
 }
 
 impl GuardCore {
@@ -572,14 +579,68 @@ impl GuardCore {
         let c = cfg.unwrap_or_default();
         let m_eng = mandate::MandateEngine::new(&c.mandates);
         let wba = web_bot_auth::WebBotRegistry::new(&c.web_bot_auth);
+        let max_traces = c.obs.max_traces;
         Self {
-            cfg: Arc::new(c),
+            cfg: Arc::new(RwLock::new(Arc::new(c))),
             store: Arc::new(Mutex::new(Store::default())),
             mandates: Arc::new(Mutex::new(m_eng)),
             web_bot_auth: Arc::new(Mutex::new(wba)),
             paywall: Arc::new(Mutex::new(paywall::PaywallEngine::new())),
             mcp: Arc::new(Mutex::new(mcp::McpInspector::new())),
+            traces: Arc::new(Mutex::new(obs::TraceBuffer::new(max_traces))),
         }
+    }
+
+    /// Snapshot the active `Config` (lock-free clone of inner `Arc<Config>`).
+    pub fn config(&self) -> Arc<Config> {
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hot-reload `Config` at runtime (also registers any new preloaded mandates & Web Bot Auth keys).
+    pub fn reload_config(&self, new_cfg: Config) {
+        {
+            let mut m = self.lock_mandates();
+            for sm in &new_cfg.mandates.preloaded {
+                let _ = m.register_mandate(sm.clone(), &new_cfg.mandates.trusted_owners);
+            }
+        }
+        {
+            let mut w = self.lock_web_bot_auth();
+            for k in &new_cfg.web_bot_auth.trusted_keys {
+                let _ = w.register_key(k.clone());
+            }
+        }
+        let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(new_cfg);
+    }
+
+    /// Record a request trace in the in-memory ring buffer and optionally emit JSON log to stdout.
+    pub fn record_trace(&self, rec: obs::TraceRecord) {
+        let cfg = self.config();
+        if cfg.obs.json_logs {
+            println!("{}", obs::format_json_log(&rec));
+        }
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(rec, cfg.obs.max_traces);
+    }
+
+    /// Query recent traces with optional filters.
+    pub fn query_traces(
+        &self,
+        limit: usize,
+        action: Option<&str>,
+        min_score: Option<u32>,
+        trace_id: Option<&str>,
+    ) -> Vec<obs::TraceRecord> {
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .query(limit, action, min_score, trace_id)
     }
 
     /// Lock the inner store for mutation. `&self` methods keep this Send/Sync-friendly.
@@ -615,9 +676,10 @@ impl GuardCore {
         sid: &str,
         verified_agent: Option<&str>,
     ) -> mcp::McpRequestOutcome {
+        let cfg = self.config();
         let out = self
             .lock_mcp()
-            .inspect_request(&self.cfg.mcp, body, sid, verified_agent);
+            .inspect_request(&cfg.mcp, body, sid, verified_agent);
         match &out {
             mcp::McpRequestOutcome::Allow {
                 rpc_method,
@@ -661,9 +723,10 @@ impl GuardCore {
 
     /// Inspect an outbound MCP `tools/list` response for Tool Poisoning & rug-pulls.
     pub fn inspect_mcp_tools_list(&self, path: &str, body: &[u8], sid: &str) -> mcp::McpResponseOutcome {
+        let cfg = self.config();
         let out = self
             .lock_mcp()
-            .inspect_tools_list_response(&self.cfg.mcp, body);
+            .inspect_tools_list_response(&cfg.mcp, body);
         if let mcp::McpResponseOutcome::Poisoned {
             ref tool_name,
             reason,
@@ -694,8 +757,9 @@ impl GuardCore {
         sid: &str,
         verified_operator: Option<&str>,
     ) -> paywall::PaywallOutcome {
+        let cfg = self.config();
         let outcome = self.lock_paywall().check_payment(
-            &self.cfg.paywall,
+            &cfg.paywall,
             path,
             headers,
             verified_operator,
@@ -742,7 +806,8 @@ impl GuardCore {
         req: &web_bot_auth::HttpSigRequest<'_>,
         sid: &str,
     ) -> web_bot_auth::WebBotOutcome {
-        let outcome = self.lock_web_bot_auth().verify(req, &self.cfg.web_bot_auth);
+        let cfg = self.config();
+        let outcome = self.lock_web_bot_auth().verify(req, &cfg.web_bot_auth);
         match &outcome {
             web_bot_auth::WebBotOutcome::NotPresent => {}
             web_bot_auth::WebBotOutcome::Verified {
@@ -791,8 +856,9 @@ impl GuardCore {
 
     /// Register a signed Ed25519 agent mandate (verifies owner signature against `trusted_owners`).
     pub fn register_mandate(&self, signed: mandate::SignedMandate) -> Result<String, &'static str> {
+        let cfg = self.config();
         self.lock_mandates()
-            .register_mandate(signed, &self.cfg.mandates.trusted_owners)
+            .register_mandate(signed, &cfg.mandates.trusted_owners)
     }
 
     /// Revoke a registered mandate immediately.
@@ -808,11 +874,12 @@ impl GuardCore {
         path: &str,
         sid: &str,
     ) -> mandate::MandateOutcome {
+        let cfg = self.config();
         let outcome = self.lock_mandates().verify_request_headers(
             headers,
             method,
             path,
-            self.cfg.mandates.clock_skew_s,
+            cfg.mandates.clock_skew_s,
         );
         match &outcome {
             mandate::MandateOutcome::NotPresent => {}
@@ -914,15 +981,17 @@ impl GuardCore {
         &self,
         buf: &[u8],
     ) -> Option<(ja4::ClientHelloInfo, ja4::TlsClassification)> {
+        let cfg = self.config();
         let info = ja4::parse_client_hello(buf)?;
-        let cls = ja4::classify_tls(&info, &self.cfg.tls);
+        let cls = ja4::classify_tls(&info, &cfg.tls);
         Some((info, cls))
     }
 
     /// Compute a randomized tarpit delay within `[min_ms, max_ms]`.
     pub fn tarpit_delay_ms(&self) -> u64 {
-        let min = self.cfg.tarpit.min_ms;
-        let max = self.cfg.tarpit.max_ms;
+        let cfg = self.config();
+        let min = cfg.tarpit.min_ms;
+        let max = cfg.tarpit.max_ms;
         if max <= min {
             min
         } else {
@@ -932,8 +1001,9 @@ impl GuardCore {
 
     /// Evict expired sessions & challenges, and enforce hard size caps to prevent OOM.
     pub fn cleanup_expired(&self) {
+        let cfg = self.config();
         let mut g = self.lock();
-        Self::cleanup_store(&mut g, &self.cfg.store, now_s());
+        Self::cleanup_store(&mut g, &cfg.store, now_s());
     }
 
     fn maybe_cleanup(store: &mut Store, cfg: &StoreCfg, now: u64) {
@@ -1063,6 +1133,7 @@ impl GuardCore {
     }
 
     pub fn register_probes(&self, sid: &str, tokens: &[String]) {
+        let cfg = self.config();
         let mut g = self.lock();
         let now = now_s();
         {
@@ -1086,7 +1157,7 @@ impl GuardCore {
                 );
             }
         }
-        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
+        Self::maybe_cleanup(&mut g, &cfg.store, now);
     }
 
     /// Associate a labyrinth entry seed with the session it was injected for (cross-surface G6).
@@ -1094,6 +1165,7 @@ impl GuardCore {
         if seed.is_empty() {
             return;
         }
+        let cfg = self.config();
         let mut g = self.lock();
         let now = now_s();
         g.labyrinth_owners.insert(
@@ -1104,7 +1176,7 @@ impl GuardCore {
                 issued_ms: now_ms(),
             },
         );
-        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
+        Self::maybe_cleanup(&mut g, &cfg.store, now);
     }
 
     /// Record a probe image/resource fetch for `sid`.
@@ -1119,6 +1191,7 @@ impl GuardCore {
         if tok.is_empty() {
             return false;
         }
+        let cfg = self.config();
         let mut s = self.lock();
         let now = now_s();
         let origin_sid = s.probe_owners.get(tok).map(|o| o.sid.clone());
@@ -1138,7 +1211,7 @@ impl GuardCore {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
             }
         }
-        Self::maybe_cleanup(&mut s, &self.cfg.store, now);
+        Self::maybe_cleanup(&mut s, &cfg.store, now);
         true
     }
 
@@ -1154,6 +1227,7 @@ impl GuardCore {
         tokens: &[String],
         telemetry: Option<&BeaconTelemetry>,
     ) {
+        let cfg = self.config();
         let mut g = self.lock();
         let now = now_s();
         let now_millis = now_ms();
@@ -1207,12 +1281,13 @@ impl GuardCore {
             st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
         }
 
-        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
+        Self::maybe_cleanup(&mut g, &cfg.store, now);
     }
 
     /// Record that a session crawled into the hidden AI Labyrinth honeypot.
     /// If `seed` was issued to a different session/IP, escalates both sessions (Gap G6).
     pub fn note_labyrinth_hit(&self, sid: &str, seed: &str) -> u32 {
+        let cfg = self.config();
         let mut g = self.lock();
         let now = now_s();
         g.stats.labyrinth_pages_served += 1;
@@ -1234,78 +1309,113 @@ impl GuardCore {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
             }
         }
-        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
+        Self::maybe_cleanup(&mut g, &cfg.store, now);
         hits
     }
 
     /// Export a portable state snapshot for disk persistence or peer synchronization (Gap G6).
     pub fn export_state(&self) -> StateSnapshot {
+        let cfg = self.config();
         let mut g = self.lock();
-        Self::cleanup_store(&mut g, &self.cfg.store, now_s());
+        Self::cleanup_store(&mut g, &cfg.store, now_s());
+        let paywall_credits = self.lock_paywall().export_credits();
+        let mcp_tool_pins = self.lock_mcp().tool_pins.clone();
+        let mandate_usage = self
+            .lock_mandates()
+            .mandates
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.used, v.revoked)))
+            .collect();
         StateSnapshot {
             sessions: g.sessions.clone(),
             challenges: g.challenges.clone(),
             attributions: g.attributions.clone(),
             probe_owners: g.probe_owners.clone(),
             labyrinth_owners: g.labyrinth_owners.clone(),
+            paywall_credits,
+            mcp_tool_pins,
+            mandate_usage,
         }
     }
 
     /// Merge an incoming state snapshot (e.g. from `--state-file` or peer `/sync`), preserving
-    /// the strictest security flags and longest PoW grace windows. Returns merged session count.
+    /// the strictest security flags, longest PoW grace windows, credits, MCP pins, and mandate usage.
     pub fn import_state(&self, snap: StateSnapshot) -> usize {
-        let mut g = self.lock();
-        let now = now_s();
-        let merged_sessions = snap.sessions.len();
+        let cfg = self.config();
+        let merged_sessions = {
+            let mut g = self.lock();
+            let now = now_s();
+            let count = snap.sessions.len();
 
-        for (sid, inc) in snap.sessions {
-            match g.sessions.get_mut(&sid) {
-                Some(cur) => {
-                    cur.passed_until = cur.passed_until.max(inc.passed_until);
-                    cur.last_seen_s = cur.last_seen_s.max(inc.last_seen_s);
-                    cur.labyrinth_hits = cur.labyrinth_hits.max(inc.labyrinth_hits);
-                    cur.cross_surface_hits = cur.cross_surface_hits.max(inc.cross_surface_hits);
-                    cur.automated_js |= inc.automated_js;
-                    cur.clock_skew_js |= inc.clock_skew_js;
-                    if cur.last_ja4.is_none() {
-                        cur.last_ja4 = inc.last_ja4;
-                    }
-                    for (k, v) in inc.hits {
-                        cur.hits
-                            .entry(k)
-                            .and_modify(|e| *e = (*e).max(v))
-                            .or_insert(v);
-                    }
-                    for b in inc.beacons {
-                        if !cur.beacons.iter().any(|x| x == &b) {
-                            push_bounded(&mut cur.beacons, b, MAX_TOKENS_PER_SESSION);
+            for (sid, inc) in snap.sessions {
+                match g.sessions.get_mut(&sid) {
+                    Some(cur) => {
+                        cur.passed_until = cur.passed_until.max(inc.passed_until);
+                        cur.last_seen_s = cur.last_seen_s.max(inc.last_seen_s);
+                        cur.labyrinth_hits = cur.labyrinth_hits.max(inc.labyrinth_hits);
+                        cur.cross_surface_hits = cur.cross_surface_hits.max(inc.cross_surface_hits);
+                        cur.automated_js |= inc.automated_js;
+                        cur.clock_skew_js |= inc.clock_skew_js;
+                        if cur.last_ja4.is_none() {
+                            cur.last_ja4 = inc.last_ja4;
+                        }
+                        for (k, v) in inc.hits {
+                            cur.hits
+                                .entry(k)
+                                .and_modify(|e| *e = (*e).max(v))
+                                .or_insert(v);
+                        }
+                        for b in inc.beacons {
+                            if !cur.beacons.iter().any(|x| x == &b) {
+                                push_bounded(&mut cur.beacons, b, MAX_TOKENS_PER_SESSION);
+                            }
+                        }
+                        for iss in inc.issued {
+                            if !cur.issued.iter().any(|x| x == &iss) {
+                                push_bounded(&mut cur.issued, iss, MAX_TOKENS_PER_SESSION);
+                            }
                         }
                     }
-                    for iss in inc.issued {
-                        if !cur.issued.iter().any(|x| x == &iss) {
-                            push_bounded(&mut cur.issued, iss, MAX_TOKENS_PER_SESSION);
-                        }
+                    None => {
+                        g.sessions.insert(sid, inc);
                     }
                 }
-                None => {
-                    g.sessions.insert(sid, inc);
+            }
+            for (k, v) in snap.challenges {
+                g.challenges.entry(k).or_insert(v);
+            }
+            for (k, v) in snap.attributions {
+                g.attributions.entry(k).or_insert(v);
+            }
+            for (k, v) in snap.probe_owners {
+                g.probe_owners.entry(k).or_insert(v);
+            }
+            for (k, v) in snap.labyrinth_owners {
+                g.labyrinth_owners.entry(k).or_insert(v);
+            }
+
+            Self::cleanup_store(&mut g, &cfg.store, now);
+            count
+        };
+
+        if !snap.paywall_credits.is_empty() {
+            self.lock_paywall().import_credits(snap.paywall_credits);
+        }
+        if !snap.mcp_tool_pins.is_empty() {
+            let mut m = self.lock_mcp();
+            for (k, v) in snap.mcp_tool_pins {
+                m.tool_pins.entry(k).or_insert(v);
+            }
+        }
+        if !snap.mandate_usage.is_empty() {
+            let mut m = self.lock_mandates();
+            for (id, (used, revoked)) in snap.mandate_usage {
+                if let Some(entry) = m.mandates.get_mut(&id) {
+                    entry.used = entry.used.max(used);
+                    entry.revoked |= revoked;
                 }
             }
         }
-        for (k, v) in snap.challenges {
-            g.challenges.entry(k).or_insert(v);
-        }
-        for (k, v) in snap.attributions {
-            g.attributions.entry(k).or_insert(v);
-        }
-        for (k, v) in snap.probe_owners {
-            g.probe_owners.entry(k).or_insert(v);
-        }
-        for (k, v) in snap.labyrinth_owners {
-            g.labyrinth_owners.entry(k).or_insert(v);
-        }
-
-        Self::cleanup_store(&mut g, &self.cfg.store, now);
         merged_sessions
     }
 
@@ -1330,8 +1440,9 @@ impl GuardCore {
 
     /// Store a canary attribution record and return its visible canary ID + zero-width watermark.
     pub fn issue_watermark(&self, sid: &str, path: &str, ja4: Option<&str>) -> (String, String) {
+        let cfg = self.config();
         let ts = now_s();
-        let secret = &self.cfg.traps.watermark_secret;
+        let secret = &cfg.traps.watermark_secret;
         let effective_ja4 = ja4.map(str::to_string).or_else(|| {
             self.lock()
                 .sessions
@@ -1353,7 +1464,7 @@ impl GuardCore {
                 issued_s: ts,
             },
         );
-        Self::maybe_cleanup(&mut g, &self.cfg.store, ts);
+        Self::maybe_cleanup(&mut g, &cfg.store, ts);
         (canary_id, zw)
     }
 
@@ -1370,7 +1481,8 @@ impl GuardCore {
         Vec<watermark::DecodedWatermark>,
         Vec<watermark::AttributionRecord>,
     ) {
-        let wms = watermark::extract_watermarks(text, Some(&self.cfg.traps.watermark_secret));
+        let cfg = self.config();
+        let wms = watermark::extract_watermarks(text, Some(&cfg.traps.watermark_secret));
         let canary_ids = watermark::extract_canary_ids(text);
         let g = self.lock();
         let recs = canary_ids
@@ -1381,7 +1493,7 @@ impl GuardCore {
     }
 
     pub fn agent_evidence(&self, sid: &str) -> bool {
-        let grace = self.cfg.evidence_grace_ms;
+        let grace = self.config().evidence_grace_ms;
         let now = now_ms();
         let s = self.lock();
         let st = match s.sessions.get(sid) {
@@ -1394,6 +1506,7 @@ impl GuardCore {
     }
 
     pub fn pow_issue(&self, sid: &str, path: &str) -> String {
+        let cfg = self.config();
         let salt = random_hex(8);
         let tok = sha256hex(&format!("{sid}|{salt}"))[..16].to_string();
         let now = now_s();
@@ -1402,13 +1515,13 @@ impl GuardCore {
         g.challenges.insert(
             tok.clone(),
             Challenge {
-                diff: self.cfg.pow_difficulty,
+                diff: cfg.pow_difficulty,
                 path: path.to_string(),
                 sid: sid.to_string(),
                 created_s: now,
             },
         );
-        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
+        Self::maybe_cleanup(&mut g, &cfg.store, now);
         tok
     }
 
@@ -1422,11 +1535,12 @@ impl GuardCore {
         if tok.is_empty() || nonce.is_empty() {
             return false;
         }
+        let cfg = self.config();
         let now = now_s();
         let ch = {
             let mut g = self.lock();
             match g.challenges.get(tok) {
-                Some(c) if now.saturating_sub(c.created_s) <= self.cfg.store.challenge_ttl_s => {
+                Some(c) if now.saturating_sub(c.created_s) <= cfg.store.challenge_ttl_s => {
                     c.clone()
                 }
                 Some(_) => {
@@ -1462,10 +1576,11 @@ impl GuardCore {
 
     /// Main entry: score the request and pick an action. Stamps the session ts.
     pub fn inspect(&self, ctx: Ctx<'_>) -> Verdict {
+        let cfg = self.config();
         let sid = self.resolve_sid(&ctx);
 
-        // Allowlist short-circuit (IP/CIDR, path, or trusted UA) to avoid false positives (G3)
-        if self.cfg.allowlist.is_allowed(ctx.ip, ctx.path, ctx.ua) {
+        // Allowlist short-circuit (IP/CIDR, normalized path, or trusted UA) to avoid false positives (G3)
+        if cfg.allowlist.is_allowed(ctx.ip, ctx.path, ctx.ua) {
             let mut g = self.lock();
             g.stats.requests_total += 1;
             g.stats.allowlisted_total += 1;
@@ -1487,7 +1602,7 @@ impl GuardCore {
         }
 
         let mut sig = Vec::new();
-        let w = &self.cfg.signals;
+        let w = &cfg.signals;
         let ua = ctx.ua.to_lowercase();
 
         if UA_PATTERNS.iter().any(|p| ua.contains(p)) {
@@ -1552,7 +1667,7 @@ impl GuardCore {
                         .map(|w| w[1] as i64 - w[0] as i64)
                         .collect();
                     if let Some(cv) = cv(&deltas) {
-                        if cv < self.cfg.jitter_ratio {
+                        if cv < cfg.jitter_ratio {
                             sig.push(Signal {
                                 name: "uniform_jitter",
                                 weight: w.uniform_jitter,
@@ -1566,7 +1681,7 @@ impl GuardCore {
                 st.last_ja4 = Some(j.to_string());
             }
             push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
-            Self::maybe_cleanup(&mut g, &self.cfg.store, now_secs);
+            Self::maybe_cleanup(&mut g, &cfg.store, now_secs);
             (lab_tripped, auto_js, clk_skew, cross_tripped, prev_ts_len, has_js_obs)
         };
 
@@ -1660,7 +1775,8 @@ impl GuardCore {
     }
 
     pub fn action_for(&self, score: u32, sid: &str) -> &'static str {
-        let th = &self.cfg.thresholds;
+        let cfg = self.config();
+        let th = &cfg.thresholds;
         let s = score.min(100);
         if s >= th.block {
             return "block";
@@ -1670,8 +1786,8 @@ impl GuardCore {
         }
         if s >= th.challenge {
             // Optional x402/Pay-Per-Crawl mode: route bots above trigger_score to HTTP 402 paywall
-            if self.cfg.paywall.enabled
-                && self.cfg.paywall.trigger_score.is_some_and(|t| s >= t)
+            if cfg.paywall.enabled
+                && cfg.paywall.trigger_score.is_some_and(|t| s >= t)
             {
                 return "paywall";
             }
@@ -1801,7 +1917,7 @@ mod tests {
     #[test]
     fn probe_hit_records_and_triggers_evidence() {
         let core = GuardCore::new(None);
-        let old_ts = now_ms().saturating_sub(core.cfg.evidence_grace_ms + 500);
+        let old_ts = now_ms().saturating_sub(core.config().evidence_grace_ms + 500);
         assert!(core.note_probe_hit_at("sid-ev", "ptok1", old_ts));
         assert!(core.agent_evidence("sid-ev"));
 

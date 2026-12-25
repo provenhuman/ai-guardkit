@@ -76,7 +76,7 @@ pub struct GuardMiddleware {
 
 impl GuardMiddleware {
     pub fn new(core: GuardCore) -> Self {
-        let max_conc = core.cfg.tarpit.max_concurrent.max(1);
+        let max_conc = core.config().tarpit.max_concurrent.max(1);
         Self {
             core,
             tarpit_sem: Arc::new(Semaphore::new(max_conc)),
@@ -114,7 +114,7 @@ pub struct GuardSvc<S> {
 
 impl<S> GuardSvc<S> {
     pub fn new(core: GuardCore, inner: S) -> Self {
-        let max_conc = core.cfg.tarpit.max_concurrent.max(1);
+        let max_conc = core.config().tarpit.max_concurrent.max(1);
         Self {
             core,
             tarpit_sem: Arc::new(Semaphore::new(max_conc)),
@@ -154,7 +154,8 @@ where
         let headers = headers_map(req.headers());
         let ua = headers.get("user-agent").cloned().unwrap_or_default();
         let ip = extract_ip(&headers);
-        let prefix = core.cfg.honeypot_prefix();
+        let cfg = core.config();
+        let prefix = cfg.honeypot_prefix();
 
         Box::pin(async move {
             // --- 1) guard routes (handled before inner call) ---
@@ -249,7 +250,7 @@ where
                         | guardkit_core::paywall::PaywallOutcome::Paid { .. } => {}
                         guardkit_core::paywall::PaywallOutcome::Required { reason } => {
                             let ch = guardkit_core::paywall::build_challenge(
-                                &core.cfg.paywall,
+                                &cfg.paywall,
                                 uri.path(),
                                 reason,
                             );
@@ -287,15 +288,15 @@ where
                 let Ok(col) = body.collect().await;
                 let bytes = col.to_bytes();
                 if bytes.len() <= MAX_TRAP_HTML_BYTES {
-                    let count = core.cfg.honeypot.tokens_per_page;
+                    let count = cfg.honeypot.tokens_per_page;
                     let toks = guardkit_core::traplib::probe_tokens(&sid, count);
                     core.register_probes(&sid, &toks);
-                    let wm_pair = if core.cfg.traps.watermark {
+                    let wm_pair = if cfg.traps.watermark {
                         Some(core.issue_watermark(&sid, uri.path(), None))
                     } else {
                         None
                     };
-                    let lab_seed = if core.cfg.labyrinth.enabled {
+                    let lab_seed = if cfg.labyrinth.enabled {
                         let s = guardkit_core::labyrinth::entry_seed(&sid, uri.path());
                         core.register_labyrinth_seed(&sid, &s);
                         Some(s)
@@ -308,8 +309,8 @@ where
                         &guardkit_core::traplib::TrapContext {
                             prefix: &prefix,
                             tokens: &toks,
-                            density: core.cfg.traps.density,
-                            prompt_injection: core.cfg.traps.prompt_injection,
+                            density: cfg.traps.density,
+                            prompt_injection: cfg.traps.prompt_injection,
                             watermark: wm_pair.as_ref().map(|(_, zw)| zw.as_str()),
                             canary_id: wm_pair.as_ref().map(|(cid, _)| cid.as_str()),
                             labyrinth_seed: lab_seed.as_deref(),
@@ -410,20 +411,21 @@ async fn try_guard_route(
         return Some(empty_response(StatusCode::NO_CONTENT));
     }
 
-    if core.cfg.labyrinth.enabled
+    let cfg = core.config();
+    if cfg.labyrinth.enabled
         && (subpath == "/labyrinth" || subpath.starts_with("/labyrinth/"))
     {
         let seed = subpath.strip_prefix("/labyrinth/").unwrap_or("root");
         core.note_labyrinth_hit(&sid, seed);
-        if core.cfg.labyrinth.delay_ms > 0 {
+        if cfg.labyrinth.delay_ms > 0 {
             if let Ok(_permit) = tarpit_sem.try_acquire() {
                 tokio::time::sleep(std::time::Duration::from_millis(
-                    core.cfg.labyrinth.delay_ms,
+                    cfg.labyrinth.delay_ms,
                 ))
                 .await;
             }
         }
-        let wm_pair = if core.cfg.traps.watermark {
+        let wm_pair = if cfg.traps.watermark {
             Some(core.issue_watermark(&sid, full_path, None))
         } else {
             None
@@ -431,7 +433,7 @@ async fn try_guard_route(
         let page = guardkit_core::labyrinth::render_page(
             prefix,
             seed,
-            &core.cfg.labyrinth,
+            &cfg.labyrinth,
             wm_pair.as_ref().map(|(_, zw)| zw.as_str()),
             wm_pair.as_ref().map(|(cid, _)| cid.as_str()),
         );
@@ -487,7 +489,7 @@ fn challenge_response(
     let html = guardkit_core::traplib::challenge_html(
         prefix,
         &tok,
-        core.cfg.pow_difficulty,
+        core.config().pow_difficulty,
         redirect_path,
     );
 

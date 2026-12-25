@@ -1074,3 +1074,125 @@ async fn proxy_mcp_security_gateway_allowlist_and_rugpull_pin_detection() {
     assert_eq!(core.stats_snapshot().mcp_calls_blocked, 1);
     assert_eq!(core.stats_snapshot().mcp_poisoning_detected, 1);
 }
+
+#[tokio::test]
+async fn proxy_admin_auth_traces_reload_and_path_traversal_hardening() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.allowlist.paths.push("/healthz".into());
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let ac = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener_with_options(
+            admin_listener,
+            ac,
+            proxy::AdminOptions {
+                token: Some("top-secret-admin-token".into()),
+                config_path: None,
+            },
+        )
+        .await;
+    });
+
+    let client = http_client();
+
+    // 1) /healthz and /readyz stay reachable for k8s probes without token
+    let ready = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/readyz"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::OK);
+
+    // 2) /stats and /traces without token -> 401 Unauthorized
+    let unauth = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/stats"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 3) Path traversal attempt `/healthz/../secret` with curl must NOT match `/healthz` allowlist!
+    let trav = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/healthz/../secret"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header(
+                    "traceparent",
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                )
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        trav.headers().get("x-request-id").unwrap().to_str().unwrap(),
+        "4bf92f3577b34da6a3ce929d0e0e4736"
+    );
+    let trav_body =
+        String::from_utf8_lossy(&trav.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(
+        trav_body.contains("data-gk-challenge"),
+        "traversal must not bypass scoring"
+    );
+
+    // 4) Authenticated GET /traces finds the trace by trace_id!
+    let traces_res = client
+        .request(
+            Request::builder()
+                .uri(format!(
+                    "http://{admin_addr}/traces?trace_id=4bf92f3577b34da6a3ce929d0e0e4736"
+                ))
+                .header(header::AUTHORIZATION, "Bearer top-secret-admin-token")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traces_res.status(), StatusCode::OK);
+    let traces: serde_json::Value =
+        serde_json::from_slice(&traces_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(traces.as_array().unwrap().len(), 1);
+    assert_eq!(traces[0]["path"], "/secret");
+    assert_eq!(traces[0]["action"], "challenge");
+
+    // 5) Authenticated POST /reload tightens block threshold to 60 live -> curl now gets 403!
+    let reload_res = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/reload"))
+                .header("x-admin-token", "top-secret-admin-token")
+                .body(Full::new(Bytes::from(r#"{"thresholds":{"block":60}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reload_res.status(), StatusCode::OK);
+
+    let after_reload = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_reload.status(), StatusCode::FORBIDDEN);
+}

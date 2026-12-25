@@ -1,0 +1,260 @@
+//! Structured observability: W3C `traceparent` propagation, JSON access/security logs,
+//! bounded in-memory trace ring buffer (`GET /traces`), and constant-time admin auth.
+
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{now_ms, random_hex};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct ObsCfg {
+    /// Emit one structured JSON log line to stdout for every handled request.
+    pub json_logs: bool,
+    /// Maximum recent request traces kept in memory for `GET /traces`.
+    pub max_traces: usize,
+    /// Require admin bearer token on `/healthz` and `/readyz` too (default: false for k8s probes).
+    pub auth_health_endpoints: bool,
+}
+
+impl Default for ObsCfg {
+    fn default() -> Self {
+        Self {
+            json_logs: false,
+            max_traces: 1000,
+            auth_health_endpoints: false,
+        }
+    }
+}
+
+/// One structured request trace stored in memory and optionally emitted as JSON log line.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceRecord {
+    pub trace_id: String,
+    pub span_id: String,
+    pub ts_ms: u64,
+    pub duration_ms: u64,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub client_ip: String,
+    pub sid: String,
+    pub proto: String,
+    pub ja4: Option<String>,
+    pub score: u32,
+    pub action: String,
+    pub signals: Vec<String>,
+    pub agent: Option<String>,
+    pub payment: Option<String>,
+    pub mcp_tool: Option<String>,
+    pub unknowns: Vec<String>,
+}
+
+/// Bounded in-memory ring buffer of recent request traces.
+pub struct TraceBuffer {
+    rows: VecDeque<TraceRecord>,
+    max_rows: usize,
+}
+
+impl TraceBuffer {
+    pub fn new(max_rows: usize) -> Self {
+        Self {
+            rows: VecDeque::new(),
+            max_rows: max_rows.max(1),
+        }
+    }
+
+    pub fn push(&mut self, rec: TraceRecord, max_rows: usize) {
+        let cap = max_rows.max(1);
+        self.max_rows = cap;
+        while self.rows.len() >= cap {
+            self.rows.pop_front();
+        }
+        self.rows.push_back(rec);
+    }
+
+    pub fn query(
+        &self,
+        limit: usize,
+        action_filter: Option<&str>,
+        min_score: Option<u32>,
+        trace_id_filter: Option<&str>,
+    ) -> Vec<TraceRecord> {
+        let lim = limit.clamp(1, self.max_rows.max(1));
+        self.rows
+            .iter()
+            .rev()
+            .filter(|r| action_filter.is_none_or(|a| r.action.eq_ignore_ascii_case(a)))
+            .filter(|r| min_score.is_none_or(|ms| r.score >= ms))
+            .filter(|r| trace_id_filter.is_none_or(|tid| r.trace_id == tid))
+            .take(lim)
+            .cloned()
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+/// Parse an incoming W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) to preserve
+/// distributed `trace_id`, or mint a fresh 128-bit `trace_id`. Always mints a fresh 64-bit `span_id`.
+/// Returns `(trace_id, span_id, outbound_traceparent)`.
+pub fn parse_or_new_traceparent(header_val: Option<&str>) -> (String, String, String) {
+    let trace_id = header_val
+        .and_then(extract_w3c_trace_id)
+        .unwrap_or_else(|| random_hex(16));
+    let span_id = random_hex(8);
+    let traceparent = format!("00-{trace_id}-{span_id}-01");
+    (trace_id, span_id, traceparent)
+}
+
+fn extract_w3c_trace_id(val: &str) -> Option<String> {
+    let parts: Vec<&str> = val.trim().split('-').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let tid = parts[1];
+    if tid.len() == 32
+        && tid.bytes().all(|b| b.is_ascii_hexdigit())
+        && !tid.bytes().all(|b| b == b'0')
+    {
+        Some(tid.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Constant-time byte comparison for admin Bearer/API tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Normalize an HTTP request path before allowlist, MCP, mandate, or paywall matching:
+/// - decodes `%2e` / `%2f` / `%5c` traversal tricks
+/// - collapses duplicate slashes (`//`) and backslashes (`\`)
+/// - resolves `.` and `..` segments safely
+pub fn normalize_path(raw: &str) -> String {
+    let decoded = decode_traversal_pct(raw);
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in decoded.split(['/', '\\']) {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    if segs.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segs.join("/"))
+    }
+}
+
+fn decode_traversal_pct(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                let decoded = (hi << 4) | lo;
+                if matches!(decoded, b'.' | b'/' | b'\\' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'~') {
+                    out.push(decoded as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Format a structured JSON log line for stdout (compatible with Loki / Datadog / Elastic).
+pub fn format_json_log(rec: &TraceRecord) -> String {
+    serde_json::json!({
+        "ts_ms": if rec.ts_ms > 0 { rec.ts_ms } else { now_ms() },
+        "level": if rec.action == "block" || rec.status >= 500 { "warn" } else { "info" },
+        "event": "guardkit_request",
+        "trace_id": rec.trace_id,
+        "span_id": rec.span_id,
+        "duration_ms": rec.duration_ms,
+        "method": rec.method,
+        "path": rec.path,
+        "status": rec.status,
+        "client_ip": rec.client_ip,
+        "sid": rec.sid,
+        "proto": rec.proto,
+        "ja4": rec.ja4,
+        "score": rec.score,
+        "action": rec.action,
+        "signals": rec.signals,
+        "agent": rec.agent,
+        "payment": rec.payment,
+        "mcp_tool": rec.mcp_tool,
+        "unknowns": rec.unknowns,
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_valid_w3c_traceparent_and_mints_fresh_span() {
+        let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let (tid, sid, tp) = parse_or_new_traceparent(Some(incoming));
+        assert_eq!(tid, "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(sid.len(), 16);
+        assert_ne!(sid, "00f067aa0ba902b7");
+        assert_eq!(tp, format!("00-{tid}-{sid}-01"));
+
+        // Invalid / all-zero traceparent mints fresh IDs
+        let (tid2, _, _) = parse_or_new_traceparent(Some("00-00000000000000000000000000000000-1111111111111111-01"));
+        assert_eq!(tid2.len(), 32);
+        assert_ne!(tid2, "00000000000000000000000000000000");
+    }
+
+    #[test]
+    fn normalizes_path_traversal_and_encoded_bypass_attempts() {
+        assert_eq!(normalize_path("//healthz"), "/healthz");
+        assert_eq!(normalize_path("/healthz/../admin"), "/admin");
+        assert_eq!(normalize_path("/%2e%2e/secret"), "/secret");
+        assert_eq!(normalize_path("/mcp/%2e/call"), "/mcp/call");
+        assert_eq!(normalize_path("/healthz/..%2fadmin"), "/admin");
+        assert_eq!(normalize_path("/a/b/../../.."), "/");
+    }
+
+    #[test]
+    fn constant_time_token_check() {
+        assert!(constant_time_eq(b"supersecret", b"supersecret"));
+        assert!(!constant_time_eq(b"supersecret", b"supersecreX"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+    }
+}

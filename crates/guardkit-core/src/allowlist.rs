@@ -78,15 +78,16 @@ fn ipv6_in_cidr(ip: Ipv6Addr, net: Ipv6Addr, prefix: u32) -> bool {
 }
 
 pub fn path_matches_any(path: &str, rules: &[String]) -> bool {
+    let norm = crate::obs::normalize_path(path);
     rules.iter().any(|rule| {
         let r = rule.trim();
         if r.is_empty() {
             return false;
         }
         if let Some(prefix) = r.strip_suffix('*') {
-            path.starts_with(prefix)
+            norm.starts_with(prefix)
         } else {
-            path == r
+            norm == r
         }
     })
 }

@@ -283,7 +283,7 @@ fn probe_hit_without_beacon_escalates_and_beacon_clears_it() {
     );
 
     // Backdate hit past grace window
-    let stale_ts = now_ms().saturating_sub(core.cfg.evidence_grace_ms + 500);
+    let stale_ts = now_ms().saturating_sub(core.config().evidence_grace_ms + 500);
     core.note_probe_hit_at("ck:bot1", "ptok-1", stale_ts);
 
     // Normal browser headers + probe_hit_no_beacon(60) => challenge (60)

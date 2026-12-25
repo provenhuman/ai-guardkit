@@ -113,7 +113,12 @@ impl McpInspector {
     }
 
     pub fn matches_path(cfg: &McpCfg, path: &str) -> bool {
-        cfg.enabled && path_matches_any(path, &cfg.paths)
+        if !cfg.enabled {
+            return false;
+        }
+        let norm_lower = crate::obs::normalize_path(path).to_ascii_lowercase();
+        let lower_rules: Vec<String> = cfg.paths.iter().map(|p| p.to_ascii_lowercase()).collect();
+        path_matches_any(&norm_lower, &lower_rules)
     }
 
     pub fn set_pin(&mut self, tool: String, sha256: String) {

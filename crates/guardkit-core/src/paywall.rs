@@ -117,6 +117,19 @@ impl PaywallEngine {
         self.credits.get(payer).copied().unwrap_or(0)
     }
 
+    pub fn export_credits(&self) -> HashMap<String, u64> {
+        self.credits.clone()
+    }
+
+    pub fn import_credits(&mut self, incoming: HashMap<String, u64>) {
+        for (k, v) in incoming {
+            self.credits
+                .entry(k)
+                .and_modify(|e| *e = (*e).max(v))
+                .or_insert(v);
+        }
+    }
+
     /// Check if `path` is exempt or subject to paywall, then verify `PAYMENT-SIGNATURE`
     /// or deduct a prepaid credit for `verified_operator`.
     pub fn check_payment(
