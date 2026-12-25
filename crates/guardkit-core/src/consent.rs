@@ -146,6 +146,13 @@ pub struct ConsentCfg {
     pub human_notice_ru: String,
     pub agent_notice_en: String,
     pub agent_notice_ru: String,
+    /// Optional OpenGraph / Twitter Card preview metadata rendered in the interstitial `<head>`
+    /// so social link-preview fetchers (Telegram, Slack, X, Discord) render clean brand cards
+    /// without bypassing bot protection or exposing protected page content.
+    pub og_site_name: Option<String>,
+    pub og_title: Option<String>,
+    pub og_description: Option<String>,
+    pub og_image: Option<String>,
     /// Paths exempt from human banner/interstitial (machine headers still apply).
     pub exempt_paths: Vec<String>,
 }
@@ -168,6 +175,10 @@ impl Default for ConsentCfg {
             human_notice_ru: DEFAULT_HUMAN_RU.into(),
             agent_notice_en: DEFAULT_AGENT_EN.into(),
             agent_notice_ru: DEFAULT_AGENT_RU.into(),
+            og_site_name: None,
+            og_title: None,
+            og_description: None,
+            og_image: None,
             exempt_paths: vec![
                 "/robots.txt".into(),
                 "/.well-known/*".into(),
@@ -496,9 +507,62 @@ pub fn render_interstitial_page(
         (String::new(), String::new())
     };
 
+    let og_head = render_og_meta(cfg);
+    let page_title = cfg
+        .og_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(html_escape)
+        .unwrap_or_else(|| title.to_string());
+
     format!(
-        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title></head><body data-gk-consent-interstitial="1" style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0f172a;color:#f8fafc;font:15px/1.5 system-ui,-apple-system,sans-serif;padding:24px"><main style="max-width:560px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px"><h1 style="margin:0 0 12px;font-size:22px">{heading}</h1><p style="margin:0 0 12px">{human_txt}</p><p style="margin:0 0 16px"><a href="{safe_terms}" style="color:#7dd3fc">{terms_lbl} ({safe_ver})</a></p><aside data-gk-ai-notice style="background:#0f172a;border-left:3px solid #38bdf8;padding:10px 12px;font-size:13px;color:#cbd5e1;margin:0 0 18px">{agent_txt}</aside><form method="POST" action="{pfx}/consent"><input type="hidden" name="return_to" value="{safe_ret}"><input type="hidden" name="human_confirm" value="1">{pow_fields}<button type="submit" style="background:#0ea5e9;color:#082f49;font-weight:700;border:0;border-radius:8px;padding:10px 18px;font-size:15px;cursor:pointer">{btn_txt}</button></form>{pow_script}</main></body></html>"#
+        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{page_title}</title>{og_head}</head><body data-gk-consent-interstitial="1" style="margin:0;min-height:100vh;display:grid;place-items:center;background:#0f172a;color:#f8fafc;font:15px/1.5 system-ui,-apple-system,sans-serif;padding:24px"><main style="max-width:560px;background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px"><h1 style="margin:0 0 12px;font-size:22px">{heading}</h1><p style="margin:0 0 12px">{human_txt}</p><p style="margin:0 0 16px"><a href="{safe_terms}" style="color:#7dd3fc">{terms_lbl} ({safe_ver})</a></p><aside data-gk-ai-notice style="background:#0f172a;border-left:3px solid #38bdf8;padding:10px 12px;font-size:13px;color:#cbd5e1;margin:0 0 18px">{agent_txt}</aside><form method="POST" action="{pfx}/consent"><input type="hidden" name="return_to" value="{safe_ret}"><input type="hidden" name="human_confirm" value="1">{pow_fields}<button type="submit" style="background:#0ea5e9;color:#082f49;font-weight:700;border:0;border-radius:8px;padding:10px 18px;font-size:15px;cursor:pointer">{btn_txt}</button></form>{pow_script}</main></body></html>"#
     )
+}
+
+fn render_og_meta(cfg: &ConsentCfg) -> String {
+    let site = cfg.og_site_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let title = cfg.og_title.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let desc = cfg.og_description.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let img = cfg
+        .og_image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.contains('\r')
+                && !s.contains('\n')
+                && (s.starts_with("https://") || s.starts_with("http://") || s.starts_with('/'))
+        });
+    if site.is_none() && title.is_none() && desc.is_none() && img.is_none() {
+        return String::new();
+    }
+    let mut out = String::from(r#"<meta property="og:type" content="website">"#);
+    if let Some(v) = site {
+        out.push_str(&format!(r#"<meta property="og:site_name" content="{}">"#, html_escape(v)));
+    }
+    if let Some(v) = title {
+        let esc = html_escape(v);
+        out.push_str(&format!(
+            r#"<meta property="og:title" content="{esc}"><meta name="twitter:title" content="{esc}">"#
+        ));
+    }
+    if let Some(v) = desc {
+        let esc = html_escape(v);
+        out.push_str(&format!(
+            r#"<meta name="description" content="{esc}"><meta property="og:description" content="{esc}"><meta name="twitter:description" content="{esc}">"#
+        ));
+    }
+    if let Some(v) = img {
+        let esc = html_escape(v);
+        out.push_str(&format!(
+            r#"<meta property="og:image" content="{esc}"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="{esc}">"#
+        ));
+    } else {
+        out.push_str(r#"<meta name="twitter:card" content="summary">"#);
+    }
+    out
 }
 
 /// Parse simple `application/x-www-form-urlencoded` body into a map.
@@ -638,5 +702,32 @@ mod tests {
         assert_eq!(classify_ai_purpose("Googlebot/2.1"), Some(AiPurpose::Search));
         assert_eq!(classify_ai_purpose("ChatGPT-User/1.0"), Some(AiPurpose::UserTriggered));
         assert_eq!(classify_ai_purpose("Mozilla/5.0 Chrome/131.0"), None);
+    }
+
+    #[test]
+    fn interstitial_renders_safe_opengraph_metadata() {
+        let cfg = ConsentCfg {
+            mode: "interstitial".into(),
+            og_site_name: Some("ProvenHuman".into()),
+            og_title: Some(r#"AI GuardKit <script>alert(1)</script>"#.into()),
+            og_description: Some("Self-hosted Rust AI & MCP Security Gateway".into()),
+            og_image: Some("https://provenhuman.fyi/assets/og-provenhuman.jpg".into()),
+            ..Default::default()
+        };
+        let html = render_interstitial_page(&cfg, "/__ghp", "en", "/", None);
+        assert!(html.contains(r#"<meta property="og:site_name" content="ProvenHuman">"#));
+        assert!(html.contains(r#"<meta property="og:image" content="https://provenhuman.fyi/assets/og-provenhuman.jpg">"#));
+        assert!(html.contains(r#"<meta name="twitter:card" content="summary_large_image">"#));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+        let bad_img_cfg = ConsentCfg {
+            mode: "interstitial".into(),
+            og_image: Some("javascript:alert(1)".into()),
+            ..Default::default()
+        };
+        let bad_html = render_interstitial_page(&bad_img_cfg, "/__ghp", "en", "/", None);
+        assert!(!bad_html.contains("og:image"));
+        assert!(!bad_html.contains("javascript:"));
     }
 }
