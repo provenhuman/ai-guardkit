@@ -1,0 +1,36 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/provenhuman/ai-guardkit
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+upstreamUrl: "http://my-app:3000"
+shadowMode: false
+trustProxy: true
+strictSecrets: true
+
+# Name of an existing k8s Secret containing key `admin-token`
+adminTokenSecretName: ""
+
+service:
+  type: ClusterIP
+  port: 8080
+  adminPort: 9090
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+configJson: |
+  {
+    "mode": "enforce",
+    "rate_limit": { "enabled": true, "requests_per_second": 25.0, "burst": 50 },
+    "consent": { "mode": "notice", "terms_version": "v1", "terms_url": "/terms" },
+    "traps": { "prompt_injection": false, "watermark": true },
+    "obs": { "json_logs": true, "max_traces": 512 }
+  }

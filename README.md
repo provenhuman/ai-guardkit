@@ -141,6 +141,13 @@ let svc = guard_middleware(core).wrap(inner_tower_service);
 curl -X POST http://127.0.0.1:9090/decode --data-binary @leaked.txt
 ```
 
+### 6. Production Deployment Templates (`deploy/`)
+
+Ready-to-use deployment assets are included under [`deploy/`](deploy/):
+- **Kubernetes Helm Chart:** [`deploy/helm/guardkit/`](deploy/helm/guardkit/) (non-root, read-only rootfs, `/healthz` + `/readyz` probes, Prometheus annotations, Secret-backed `GUARDKIT_ADMIN_TOKEN`)
+- **Hardened systemd Unit:** [`deploy/systemd/guardkit.service`](deploy/systemd/guardkit.service)
+- **Grafana Dashboard:** [`deploy/grafana/guardkit-dashboard.json`](deploy/grafana/guardkit-dashboard.json)
+
 ---
 
 ## Detection Signals & Action Matrix
@@ -154,6 +161,7 @@ Requests accumulate a bounded risk score (`0..=100`) from independent signals (a
 | `no_sec_fetch` | 20 | `GET` request without any `Sec-Fetch-*` header |
 | `ja4_mismatch` | 15 | TLS `ClientHello` fails JA4 browser allowlist / structural check (e.g. `rustls`, Go, OpenSSL) |
 | `uniform_jitter` | 20 | Low coefficient of variation (`CV < jitter_ratio`) across recent request inter-arrival deltas |
+| `nav_velocity_linear` | 30 | Rapid linear traversal of 8+ unique content pages within 10s (ignores static assets; targets agentic browsers / self-hosted agents) |
 | `clock_skew_js` | 35 | Two-channel JS beacon timing contradicts server elapsed clock or renders 0 rAF frames on a visible tab |
 | `headless_js` | 45 | JS beacon reports `navigator.webdriver`, zero screen dimensions, or headless browser traits |
 | `cross_surface` | 50 | Probe, beacon, or labyrinth token issued to one session/IP is fetched from a different session/IP |
@@ -191,7 +199,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 ```
 
 **Upstream & response telemetry headers** (client-supplied `X-Guard-*` headers are stripped on ingress so clients cannot spoof them; paths are canonically normalized before routing and forwarding):
-- `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Unknowns`, `X-Forwarded-For`
+- `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Purpose`, `X-Guard-Shadow`, `X-Guard-Unknowns`, `X-Forwarded-For`
 - `traceparent` (W3C Trace Context propagated/minted) and `X-Request-Id` on every request and response
 
 **Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network; protect with `--admin-token` or `GUARDKIT_ADMIN_TOKEN` via `Authorization: Bearer <token>` or `X-Admin-Token: <token>`):
@@ -201,6 +209,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 - `GET /metrics` — Prometheus text exposition format (`guardkit_*`)
 - `GET /traces` — recent structured request traces with filters (`?limit=50&action=block&min_score=60&trace_id=...`)
 - `POST /reload` — hot-reload `Config` JSON live from request body or `--config PATH` without restarting
+- `POST /reload-tls` — atomically hot-reload TLS certificate/key PEMs (cert-manager / Let's Encrypt) without dropping active connections
 - `POST /decode` — decode zero-width watermarks and look up `gk-ref-*` attribution records from leaked text
 - `GET /state` / `POST /sync` — export and merge `StateSnapshot` JSON (sessions, paywall credits, MCP tool pins, mandate usage) across peer `guardkit` instances
 - `POST /mandates` / `POST /mandates/revoke` — register or revoke Ed25519 owner-signed agent mandates

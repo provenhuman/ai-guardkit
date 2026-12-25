@@ -1956,3 +1956,149 @@ async fn proxy_per_ip_rate_limiter_and_websocket_upgrade_passthrough() {
         .unwrap();
     assert_eq!(r_hz.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn proxy_wba_auto_fetch_and_differentiated_ai_purpose_policies() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::now_s;
+    use guardkit_core::web_bot_auth::{
+        ed25519_hex_to_jwk_x, jwk_thumbprint_ed25519, sign_web_bot_request, HttpSigRequest,
+    };
+
+    let upstream = spawn_mock_upstream().await;
+    let (pk_hex, sk_hex) = generate_keypair();
+    let x = ed25519_hex_to_jwk_x(&pk_hex).unwrap();
+    let keyid = jwk_thumbprint_ed25519(&x);
+
+    // Local mock JWKS directory serving /.well-known/http-message-signatures-directory
+    let jwks_body = serde_json::json!({
+        "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": x }]
+    })
+    .to_string();
+    let dir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir_addr = dir_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = match dir_listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            let body = jwks_body.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |_req: Request<Incoming>| {
+                            let b = body.clone();
+                            async move {
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(
+                                            header::CONTENT_TYPE,
+                                            "application/http-message-signatures-directory+json",
+                                        )
+                                        .body(Full::new(Bytes::from(b)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.web_bot_auth.auto_fetch_directories = true;
+    cfg.web_bot_auth.auto_fetch_default_policy = "allow".into();
+    cfg.web_bot_auth.allow_insecure_loopback_fetch = true; // test-only loopback directory
+    cfg.consent.mode = "notice".into();
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.005".into();
+    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    // 1) RFC 9421 request with unknown keyid triggers automatic JWKS fetch from Signature-Agent -> 200 OK!
+    let authority = proxy_addr.to_string();
+    let sig_agent = format!("\"http://{dir_addr}/.well-known/http-message-signatures-directory\"");
+    let mut hdrs = std::collections::HashMap::new();
+    hdrs.insert("signature-agent".into(), sig_agent.clone());
+    let now = now_s();
+    let (sig_in, sig_val) = sign_web_bot_request(
+        &HttpSigRequest {
+            method: "GET",
+            authority: &authority,
+            scheme: "http",
+            path: "/",
+            query: None,
+            headers: &hdrs,
+        },
+        "sig1",
+        &["@authority", "signature-agent"],
+        &keyid,
+        now,
+        now + 300,
+        Some("autofetch-nonce-1"),
+        Some("web-bot-auth"),
+        &sk_hex,
+    )
+    .unwrap();
+    let r_wba = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::HOST, &authority)
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header("signature-agent", &sig_agent)
+                .header("signature-input", &sig_in)
+                .header("signature", &sig_val)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wba.status(), StatusCode::OK);
+
+    // 2) Differentiated AI policies:
+    //    GPTBot (train) -> 403 JSON, PerplexityBot (ai-input) -> 402 Paywall, Googlebot (search) -> 200 OK
+    let r_train = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 (compatible; GPTBot/1.2)")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_train.status(), StatusCode::FORBIDDEN);
+    let train_body =
+        String::from_utf8_lossy(&r_train.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(train_body.contains("ai_training_prohibited"));
+
+    let r_rag = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 (compatible; PerplexityBot/1.0)")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rag.status(), StatusCode::PAYMENT_REQUIRED);
+
+    let r_search = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 (compatible; Googlebot/2.1)")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_search.status(), StatusCode::OK);
+}

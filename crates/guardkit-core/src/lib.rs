@@ -213,6 +213,8 @@ pub struct SignalWeights {
     pub clock_skew_js: u32,
     #[serde(default = "d55")]
     pub consent_misrepresentation: u32,
+    #[serde(default = "d30")]
+    pub nav_velocity_linear: u32,
 }
 fn d25() -> u32 { 25 }
 fn d15() -> u32 { 15 }
@@ -225,6 +227,7 @@ fn d45() -> u32 { 45 }
 fn d50() -> u32 { 50 }
 fn d35() -> u32 { 35 }
 fn d55() -> u32 { 55 }
+fn d30() -> u32 { 30 }
 impl Default for SignalWeights {
     fn default() -> Self {
         Self {
@@ -239,6 +242,7 @@ impl Default for SignalWeights {
             cross_surface: 50,
             clock_skew_js: 35,
             consent_misrepresentation: 55,
+            nav_velocity_linear: 30,
         }
     }
 }
@@ -587,6 +591,7 @@ pub struct Session {
     pub last_ja4: Option<String>,   // last observed JA4 fingerprint on this session
     pub cross_surface_hits: u32,    // probe/beacon/labyrinth token used from a different session/IP (G6)
     pub consent_granted_s: u64,     // unix seconds when visitor explicitly confirmed human consent
+    pub recent_paths: Vec<(u64, String)>, // (ts_ms, content path) for agentic navigation velocity detection
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2123,6 +2128,7 @@ impl GuardCore {
             clock_skew_js,
             cross_surface_tripped,
             had_consent,
+            nav_velocity_tripped,
             ts_len,
             js_observed,
         ) = {
@@ -2163,6 +2169,22 @@ impl GuardCore {
                 st.last_ja4 = Some(j.to_string());
             }
             push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
+
+            // Track unique non-asset content page visits over a sliding 10s window
+            // (detects machine-speed linear crawling by agentic browsers / self-hosted browser-use agents)
+            let mut nav_tripped = false;
+            if let Some(p) = ctx.path {
+                if !is_static_asset_path(p) {
+                    st.recent_paths
+                        .retain(|(ts, _)| now_millis.saturating_sub(*ts) <= 10_000);
+                    if !st.recent_paths.iter().any(|(_, existing)| existing == p) {
+                        push_bounded(&mut st.recent_paths, (now_millis, p.to_string()), 16);
+                    }
+                    if st.recent_paths.len() >= 8 {
+                        nav_tripped = true;
+                    }
+                }
+            }
             Self::maybe_cleanup(&mut g, &cfg.store, now_secs);
             (
                 lab_tripped,
@@ -2170,10 +2192,18 @@ impl GuardCore {
                 clk_skew,
                 cross_tripped,
                 consented,
+                nav_tripped,
                 prev_ts_len,
                 has_js_obs,
             )
         };
+
+        if nav_velocity_tripped {
+            sig.push(Signal {
+                name: "nav_velocity_linear",
+                weight: w.nav_velocity_linear,
+            });
+        }
 
         // probe hit without beacon (no JS executed)
         let probe_tripped = self.agent_evidence(&sid);
@@ -2373,6 +2403,15 @@ fn evict_oldest_owners(map: &mut HashMap<String, TokenOwner>, cap: usize) {
     }
 }
 
+fn is_static_asset_path(path: &str) -> bool {
+    let low = path.to_ascii_lowercase();
+    const EXTS: &[&str] = &[
+        ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".woff",
+        ".woff2", ".ttf", ".map",
+    ];
+    EXTS.iter().any(|e| low.ends_with(e))
+}
+
 fn cv(deltas: &[i64]) -> Option<f64> {
     let n = deltas.len();
     if n < 2 {
@@ -2390,6 +2429,50 @@ fn cv(deltas: &[i64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nav_velocity_linear_flags_rapid_unique_page_crawl_but_ignores_assets() {
+        let core = GuardCore::new(None);
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+
+        // Static assets do not trigger nav_velocity_linear
+        for i in 0..12 {
+            let p = format!("/static/chunk-{i}.js");
+            let v = core.inspect(Ctx {
+                headers: &h,
+                method: "GET",
+                ua: "Mozilla/5.0 Chrome/131.0",
+                ip: "203.0.113.10",
+                session: Some("asset-user"),
+                ja3_browser: Some(true),
+                ja4: None,
+                path: Some(&p),
+            });
+            assert!(!v.signals.iter().any(|s| s.name == "nav_velocity_linear"));
+        }
+
+        // Rapid traversal of 8 unique content pages within 10s triggers nav_velocity_linear (+30)
+        let mut triggered = false;
+        for i in 0..8 {
+            let p = format!("/articles/topic-{i}");
+            let v = core.inspect(Ctx {
+                headers: &h,
+                method: "GET",
+                ua: "Mozilla/5.0 Chrome/131.0",
+                ip: "203.0.113.11",
+                session: Some("agentic-crawler"),
+                ja3_browser: Some(true),
+                ja4: None,
+                path: Some(&p),
+            });
+            if v.signals.iter().any(|s| s.name == "nav_velocity_linear") {
+                triggered = true;
+            }
+        }
+        assert!(triggered, "expected nav_velocity_linear on 8 rapid unique pages");
+    }
 
     #[test]
     fn presets_generate_valid_configs_with_unique_secrets() {

@@ -27,15 +27,91 @@ const DEFAULT_AGENT_EN: &str =
 const DEFAULT_AGENT_RU: &str =
     "Уведомление для ИИ-агентов и автоматических систем: автоматизированный доступ, обучение и индексация этого контента без явного разрешения запрещены.";
 
+const TRAIN_BOT_UA_TOKENS: &[&str] = &[
+    "gptbot",
+    "claudebot",
+    "google-extended",
+    "ccbot",
+    "bytespider",
+    "amazonbot",
+    "meta-externalagent",
+    "applebot-extended",
+    "diffbot",
+];
+
+const AI_INPUT_BOT_UA_TOKENS: &[&str] = &[
+    "perplexitybot",
+    "oai-searchbot",
+    "claude-searchbot",
+    "youbot",
+    "cohere-ai",
+];
+
 const USER_TRIGGERED_UA_TOKENS: &[&str] = &[
     "chatgpt-user",
     "claude-user",
     "perplexity-user",
-    "oai-searchbot",
     "mistralai-user",
 ];
 
-const SEARCH_CRAWLER_UA_TOKENS: &[&str] = &["googlebot", "bingbot", "duckduckbot", "applebot"];
+const SEARCH_CRAWLER_UA_TOKENS: &[&str] = &["googlebot", "bingbot", "duckduckbot", "applebot", "yandexbot"];
+
+/// Differentiated AI/crawler purpose classification (replaces one-dimensional scoring for known bots).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiPurpose {
+    Train,
+    AiInput,
+    Search,
+    UserTriggered,
+}
+
+impl AiPurpose {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AiPurpose::Train => "train",
+            AiPurpose::AiInput => "ai-input",
+            AiPurpose::Search => "search",
+            AiPurpose::UserTriggered => "user-triggered",
+        }
+    }
+}
+
+/// Differentiated actions per AI purpose (`allow` | `allow_with_notice` | `paywall` | `trap` | `block`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct PurposePolicies {
+    pub train: String,
+    pub ai_input: String,
+    pub search: String,
+}
+
+impl Default for PurposePolicies {
+    fn default() -> Self {
+        Self {
+            train: "block".into(),
+            ai_input: "paywall".into(),
+            search: "allow".into(),
+        }
+    }
+}
+
+/// Classify a known bot User-Agent by its declared purpose (`train`, `ai-input`, `search`, `user-triggered`).
+pub fn classify_ai_purpose(ua: &str) -> Option<AiPurpose> {
+    let low = ua.to_ascii_lowercase();
+    if USER_TRIGGERED_UA_TOKENS.iter().any(|t| low.contains(t)) {
+        return Some(AiPurpose::UserTriggered);
+    }
+    if TRAIN_BOT_UA_TOKENS.iter().any(|t| low.contains(t)) {
+        return Some(AiPurpose::Train);
+    }
+    if AI_INPUT_BOT_UA_TOKENS.iter().any(|t| low.contains(t)) {
+        return Some(AiPurpose::AiInput);
+    }
+    if SEARCH_CRAWLER_UA_TOKENS.iter().any(|t| low.contains(t)) {
+        return Some(AiPurpose::Search);
+    }
+    None
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -62,6 +138,9 @@ pub struct ConsentCfg {
     /// Policy for user-triggered AI agents (e.g. `ChatGPT-User`, `Claude-User`):
     /// `"allow_with_notice"` (default), `"block"`, or `"paywall"`.
     pub user_triggered_policy: String,
+    /// Differentiated policies for declared AI training (`GPTBot`/`ClaudeBot`), RAG/grounding (`PerplexityBot`/`OAI-SearchBot`),
+    /// and traditional search (`Googlebot`/`Bingbot`).
+    pub purpose_policies: PurposePolicies,
     /// Localized notice texts (override in config for custom legal wording).
     pub human_notice_en: String,
     pub human_notice_ru: String,
@@ -84,6 +163,7 @@ impl Default for ConsentCfg {
             tdm_reservation: true,
             content_signals_robots: true,
             user_triggered_policy: "allow_with_notice".into(),
+            purpose_policies: PurposePolicies::default(),
             human_notice_en: DEFAULT_HUMAN_EN.into(),
             human_notice_ru: DEFAULT_HUMAN_RU.into(),
             agent_notice_en: DEFAULT_AGENT_EN.into(),
@@ -546,5 +626,16 @@ mod tests {
         assert!(page.contains("data-gk-consent-interstitial"));
         assert!(page.contains("name=\"pow_token\" value=\"tok1\""));
         assert!(page.contains("I am human, continue"));
+    }
+
+    #[test]
+    fn differentiates_train_ai_input_search_and_user_triggered_purposes() {
+        assert_eq!(classify_ai_purpose("Mozilla/5.0 (compatible; GPTBot/1.2)"), Some(AiPurpose::Train));
+        assert_eq!(classify_ai_purpose("ClaudeBot/1.0"), Some(AiPurpose::Train));
+        assert_eq!(classify_ai_purpose("PerplexityBot/1.0"), Some(AiPurpose::AiInput));
+        assert_eq!(classify_ai_purpose("OAI-SearchBot/1.0"), Some(AiPurpose::AiInput));
+        assert_eq!(classify_ai_purpose("Googlebot/2.1"), Some(AiPurpose::Search));
+        assert_eq!(classify_ai_purpose("ChatGPT-User/1.0"), Some(AiPurpose::UserTriggered));
+        assert_eq!(classify_ai_purpose("Mozilla/5.0 Chrome/131.0"), None);
     }
 }

@@ -29,6 +29,16 @@ pub struct WebBotAuthCfg {
     pub require_authority_covered: bool,
     /// Pre-configured trusted bot operator keys.
     pub trusted_keys: Vec<WebBotKey>,
+    /// Dynamically fetch & cache Ed25519 JWKS directories from `Signature-Agent` (SSRF-protected).
+    pub auto_fetch_directories: bool,
+    /// Optional allowlist of `Signature-Agent` hostnames permitted for auto-fetch (empty = any public HTTPS host).
+    pub allowed_agent_hosts: Vec<String>,
+    /// Default policy assigned to dynamically fetched operator keys (`"allow"`, `"paywall"`, `"tarpit"`, `"block"`).
+    pub auto_fetch_default_policy: String,
+    /// Cache TTL for fetched JWKS directories in seconds (default: 3600).
+    pub directory_cache_ttl_s: u64,
+    /// Allow `http://` / loopback directory fetches (ONLY for local integration tests; keep `false` in production).
+    pub allow_insecure_loopback_fetch: bool,
 }
 
 impl Default for WebBotAuthCfg {
@@ -38,7 +48,30 @@ impl Default for WebBotAuthCfg {
             clock_skew_s: 300,
             require_authority_covered: true,
             trusted_keys: Vec::new(),
+            auto_fetch_directories: false,
+            allowed_agent_hosts: Vec::new(),
+            auto_fetch_default_policy: "paywall".into(),
+            directory_cache_ttl_s: 3600,
+            allow_insecure_loopback_fetch: false,
         }
+    }
+}
+
+/// Extract a clean URL string from an RFC 8941 `Signature-Agent` header (e.g. `"https://claude.ai/.well-known/..."`).
+pub fn parse_signature_agent_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    if unquoted.starts_with("https://") || unquoted.starts_with("http://") {
+        Some(unquoted.to_string())
+    } else {
+        None
     }
 }
 

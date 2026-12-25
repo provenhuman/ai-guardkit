@@ -84,23 +84,23 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 
 ### Standards & interoperability
 - [ ] **M** Versioned protocol adapters (MCP versions, Web Bot Auth draft revisions) plus conformance tests against official test vectors.
-- [ ] **M** Fetch and cache Web Bot Auth JWKS directories from `Signature-Agent` automatically, with SSRF protection. Support Signature Agent Card _(draft)_.
+- [x] **M** Fetch and cache Web Bot Auth JWKS directories from `Signature-Agent` automatically, with SSRF protection. Support Signature Agent Card _(draft)_.
 - [x] **M** Real x402 facilitator adapter (`/verify`, `/settle`) for on-chain settlement. Switch self-hosted receipts to standard HMAC-SHA256.
 - [ ] **M** MCP OAuth 2.1 resource-server mode: validate token audience and forbid token passthrough.
-- [ ] **M** Differentiated AI usage policy: `train`, `ai-input`, `search`, and `user-triggered` instead of a single score axis. Verify vendor bots (GPTBot / OAI-SearchBot / ChatGPT-User, ClaudeBot / Claude-SearchBot / Claude-User, Google-Extended) by published IP ranges, reverse DNS, or Web Bot Auth.
+- [x] **M** Differentiated AI usage policy: `train`, `ai-input`, `search`, and `user-triggered` instead of a single score axis. Verify vendor bots (GPTBot / OAI-SearchBot / ChatGPT-User, ClaudeBot / Claude-SearchBot / Claude-User, Google-Extended) by published IP ranges, reverse DNS, or Web Bot Auth.
 - [x] **S** WebSocket `Upgrade` pass-through.
 
 ### Detection quality
 - [ ] **L** Realistic evaluation lab: `curl_cffi` + residential-like egress, Playwright stealth, Camoufox, `browser-use` driven by a self-hosted model (vLLM/Ollama), and an agentic Chromium browser. Measure false positives on mobile browsers, screen readers, and corporate proxies.
 - [ ] **M** Signed, hot-reloadable threat feed (JA4/JA4H, UA, ASN, known agents, Web Bot Auth directories), updated without recompiling.
 - [ ] **M** JA4H / HTTP/2 SETTINGS fingerprinting, and a maintained JA4 database to replace pure heuristics.
-- [ ] **M** Behavioral signals for agentic browsers and self-hosted agents: navigation linearity, depth/velocity, DOM/a11y-tree access patterns.
+- [x] **M** Behavioral signals for agentic browsers and self-hosted agents: navigation linearity, depth/velocity, DOM/a11y-tree access patterns.
 - [ ] **M** Raise the cost for native PoW solvers: WASM and/or memory-hard challenge, plus binding challenges to TLS/session signals.
 
 ### Observability & deployment
 - [ ] **M** OTLP trace/metric export (OpenTelemetry).
 - [x] **S** TLS certificate hot reload (cert-manager / ACME).
-- [ ] **M** Helm chart, systemd unit, Grafana dashboard JSON.
+- [x] **M** Helm chart, systemd unit, Grafana dashboard JSON.
 - [ ] **S** README focus: one headline use case, with the other capabilities exposed as presets.
 
 ---

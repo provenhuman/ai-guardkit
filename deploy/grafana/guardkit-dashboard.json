@@ -1,0 +1,68 @@
+{
+  "title": "GuardKit AI & MCP Security Gateway",
+  "uid": "guardkit-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["guardkit", "security", "ai-gateway", "mcp", "x402"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Request Rate & Actions",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "sum by (action) (rate(guardkit_actions_total[1m]))", "legendFormat": "{{action}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Detection Signals",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "sum by (signal) (rate(guardkit_signals_total[1m]))", "legendFormat": "{{signal}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "MCP Calls Blocked & Poisoning",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "guardkit_mcp_total{result=\"blocked\"}", "legendFormat": "Blocked" },
+        { "expr": "guardkit_mcp_total{result=\"poisoning_detected\"}", "legendFormat": "Poisoning" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "x402 Paywall Settled vs Challenged",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 8 },
+      "targets": [
+        { "expr": "guardkit_paywall_total{result=\"paid\"}", "legendFormat": "Paid" },
+        { "expr": "guardkit_paywall_total{result=\"challenged\"}", "legendFormat": "402 Challenged" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Consent Granted vs Misrepresented",
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "guardkit_consent_total{result=\"granted\"}", "legendFormat": "Granted" },
+        { "expr": "guardkit_consent_total{result=\"misrepresented\"}", "legendFormat": "Misrepresented" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Rate Limited & Active Sessions",
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 8 },
+      "targets": [
+        { "expr": "guardkit_rate_limited_total", "legendFormat": "429 Rate Limited" },
+        { "expr": "guardkit_active_sessions", "legendFormat": "Active Sessions" }
+      ]
+    }
+  ]
+}

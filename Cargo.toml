@@ -13,4 +13,4 @@ keywords = ["anti-bot", "ja4", "proxy", "security", "ai-scraper"]
 categories = ["network-programming", "web-programming::http-server"]
 
 [workspace.dependencies]
-guardkit-core = { path = "crates/guardkit-core" }
+guardkit-core = { version = "0.1.0", path = "crates/guardkit-core" }

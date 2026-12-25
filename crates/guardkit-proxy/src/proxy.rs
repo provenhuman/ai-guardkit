@@ -144,6 +144,7 @@ struct Handler {
     core: GuardCore,
     client: Client<UpstreamConnector, Incoming>,
     buffered_client: Client<UpstreamConnector, Full<Bytes>>,
+    wba_cache: crate::wba_fetch::WbaDirectoryCache,
     tarpit_sem: Arc<Semaphore>,
     trust_proxy_headers: bool,
 }
@@ -163,6 +164,7 @@ impl Handler {
             core,
             client,
             buffered_client,
+            wba_cache: crate::wba_fetch::WbaDirectoryCache::new(),
             tarpit_sem: Arc::new(Semaphore::new(max_conc)),
             trust_proxy_headers: opts.trust_proxy_headers,
         })
@@ -742,7 +744,30 @@ async fn handle(
             query: uri.query(),
             headers: &headers,
         };
-        match h.core.check_web_bot_auth(&wba_req, &prelim_sid) {
+        let mut wba_outcome = h.core.check_web_bot_auth(&wba_req, &prelim_sid);
+        if matches!(
+            wba_outcome,
+            guardkit_core::web_bot_auth::WebBotOutcome::Rejected {
+                reason: "untrusted_keyid",
+                ..
+            }
+        ) && cfg.web_bot_auth.auto_fetch_directories
+        {
+            if let Some(sig_agent) = headers.get("signature-agent") {
+                if crate::wba_fetch::maybe_fetch_directory(
+                    &h.wba_cache,
+                    &h.buffered_client,
+                    &h.core,
+                    &cfg.web_bot_auth,
+                    sig_agent,
+                )
+                .await
+                {
+                    wba_outcome = h.core.check_web_bot_auth(&wba_req, &prelim_sid);
+                }
+            }
+        }
+        match wba_outcome {
             guardkit_core::web_bot_auth::WebBotOutcome::NotPresent => {}
             guardkit_core::web_bot_auth::WebBotOutcome::Rejected { reason, .. } => {
                 h.core.record_trace(guardkit_core::obs::TraceRecord {
@@ -820,8 +845,15 @@ async fn handle(
     let mut payment_response_header: Option<String> = None;
     let mut paid_payer_header: Option<String> = None;
 
-    let user_triggered_agent =
-        verified_agent_header.is_none() && guardkit_core::consent::is_user_triggered_agent(&ua);
+    let ai_purpose = if verified_agent_header.is_none() {
+        guardkit_core::consent::classify_ai_purpose(&ua)
+    } else {
+        None
+    };
+    let user_triggered_agent = matches!(
+        ai_purpose,
+        Some(guardkit_core::consent::AiPurpose::UserTriggered)
+    );
     let consent_lang = guardkit_core::consent::select_lang(
         headers.get("accept-language").map(String::as_str),
     );
@@ -833,16 +865,37 @@ async fn handle(
         && cfg.consent.is_enabled()
         && method == hyper::Method::GET
         && verified_agent_header.is_none()
-        && !user_triggered_agent
-        && !guardkit_core::consent::is_search_crawler_ua(&ua)
+        && ai_purpose.is_none()
         && !cfg.consent.is_exempt_path(&norm_path)
         && !cfg.allowlist.is_allowed(&ip, Some(&norm_path), &ua)
         && !h.core.has_valid_consent(&headers, &sid);
 
+    // Differentiated AI usage policy when consent layer is enabled (train / ai-input / search / user-triggered)
+    let purpose_override: Option<&str> = if cfg.consent.is_enabled() {
+        match ai_purpose {
+            Some(guardkit_core::consent::AiPurpose::Train) => {
+                Some(cfg.consent.purpose_policies.train.as_str())
+            }
+            Some(guardkit_core::consent::AiPurpose::AiInput) => {
+                Some(cfg.consent.purpose_policies.ai_input.as_str())
+            }
+            Some(guardkit_core::consent::AiPurpose::Search) => {
+                Some(cfg.consent.purpose_policies.search.as_str())
+            }
+            Some(guardkit_core::consent::AiPurpose::UserTriggered) => {
+                Some(cfg.consent.user_triggered_policy.as_str())
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
     let mut resp = if shadow_mode {
         None
-    } else if cfg.consent.is_enabled() && user_triggered_agent {
-        match cfg.consent.user_triggered_policy.as_str() {
+    } else if let Some(policy) = purpose_override {
+        let _ = user_triggered_agent;
+        match policy {
             "block" => Some(
                 Response::builder()
                     .status(StatusCode::FORBIDDEN)
@@ -850,7 +903,12 @@ async fn handle(
                     .header(header::CACHE_CONTROL, "no-store")
                     .body(full_body(guardkit_core::consent::render_bot_policy_json(
                         &cfg.consent,
-                        "user_triggered_agent_prohibited",
+                        match ai_purpose {
+                            Some(guardkit_core::consent::AiPurpose::Train) => "ai_training_prohibited",
+                            Some(guardkit_core::consent::AiPurpose::AiInput) => "ai_input_prohibited",
+                            Some(guardkit_core::consent::AiPurpose::UserTriggered) => "user_triggered_agent_prohibited",
+                            _ => "automated_access_prohibited",
+                        },
                     )))
                     .unwrap(),
             ),
@@ -885,7 +943,7 @@ async fn handle(
                     }
                 }
             }
-            _ => None, // "allow_with_notice": pass through with machine headers + audit record
+            _ => None, // "allow" or "allow_with_notice"
         }
     } else {
         match verdict.action {
@@ -1152,6 +1210,13 @@ async fn handle(
                 .headers_mut()
                 .insert(HeaderName::from_static("x-guard-payment"), v);
         }
+    }
+
+    if let Some(purpose) = ai_purpose {
+        upstream_req.headers_mut().insert(
+            HeaderName::from_static("x-guard-purpose"),
+            HeaderValue::from_static(purpose.as_str()),
+        );
     }
 
     if shadow_mode {
@@ -1437,6 +1502,7 @@ fn build_upstream_request(
     parts.headers.remove("x-guard-proto");
     parts.headers.remove("x-guard-payment");
     parts.headers.remove("x-guard-shadow");
+    parts.headers.remove("x-guard-purpose");
 
     let proto_label = match parts.version {
         hyper::Version::HTTP_2 => "h2",

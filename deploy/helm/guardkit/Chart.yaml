@@ -1,0 +1,9 @@
+apiVersion: v2
+name: guardkit
+description: Self-hosted Rust AI & MCP Security Gateway (ai-guardkit)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/provenhuman/ai-guardkit
+sources:
+  - https://github.com/provenhuman/ai-guardkit

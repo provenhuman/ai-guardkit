@@ -1,0 +1,39 @@
+[Unit]
+Description=GuardKit AI & MCP Security Gateway
+Documentation=https://github.com/provenhuman/ai-guardkit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=guardkit
+Group=guardkit
+EnvironmentFile=-/etc/guardkit/guardkit.env
+ExecStart=/usr/local/bin/guardkit \
+  --listen 0.0.0.0:8080 \
+  --upstream http://127.0.0.1:3000 \
+  --config /etc/guardkit/guard.json \
+  --admin-listen 127.0.0.1:9090 \
+  --state-file /var/lib/guardkit/state.json \
+  --log-json \
+  --strict-secrets
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+KillSignal=SIGTERM
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/guardkit
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictNamespaces=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=multi-user.target
