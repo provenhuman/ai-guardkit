@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace tests (unit + integration + proxy/TLS e2e)
+        run: cargo test --workspace
+
+      - name: Check HTTP-only build (--no-default-features)
+        run: cargo check -p guardkit-proxy --no-default-features
+
+      - name: Run Clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build guardkit binary & run live lab benchmark
+        run: |
+          cargo build -p guardkit-proxy --bin guardkit
+          python3 lab/target_app.py --host 127.0.0.1 --port 18300 &
+          ORIGIN_PID=$!
+          ./target/debug/guardkit \
+            --listen 127.0.0.1:18080 \
+            --upstream http://127.0.0.1:18300 \
+            --admin-listen 127.0.0.1:18090 \
+            --config lab/guard.json &
+          PROXY_PID=$!
+          trap "kill $PROXY_PID $ORIGIN_PID 2>/dev/null || true" EXIT
+          sleep 1
+          python3 lab/bench.py --target http://127.0.0.1:18080 --admin http://127.0.0.1:18090 --rounds 5
