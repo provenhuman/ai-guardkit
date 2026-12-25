@@ -1179,7 +1179,7 @@ async fn proxy_admin_auth_traces_reload_and_path_traversal_hardening() {
             ac,
             proxy::AdminOptions {
                 token: Some("top-secret-admin-token".into()),
-                config_path: None,
+                ..Default::default()
             },
         )
         .await;
@@ -1821,4 +1821,138 @@ async fn proxy_x402_facilitator_and_hybrid_topup_credits() {
         .await
         .unwrap();
     assert_eq!(r_empty.status(), StatusCode::PAYMENT_REQUIRED);
+}
+
+#[tokio::test]
+async fn proxy_per_ip_rate_limiter_and_websocket_upgrade_passthrough() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1) Local WebSocket-capable echo upstream (handles 101 Switching Protocols + echoes bytes!)
+    let ws_up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_up_addr = ws_up.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = match ws_up.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(
+                        TokioIo::new(sock),
+                        service_fn(|mut req: Request<Incoming>| async move {
+                            if req.headers().get(header::UPGRADE).is_some() {
+                                let up = hyper::upgrade::on(&mut req);
+                                tokio::spawn(async move {
+                                    if let Ok(upgraded) = up.await {
+                                        let mut io = TokioIo::new(upgraded);
+                                        let mut buf = [0u8; 64];
+                                        if let Ok(n) = io.read(&mut buf).await {
+                                            let _ = io.write_all(&buf[..n]).await;
+                                        }
+                                    }
+                                });
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                                        .header(header::CONNECTION, "upgrade")
+                                        .header(header::UPGRADE, "websocket")
+                                        .header("sec-websocket-accept", "test-accept-key")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from("http-ok")))
+                                .unwrap())
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.rate_limit.enabled = true;
+    cfg.rate_limit.requests_per_second = 0.5;
+    cfg.rate_limit.burst = 3;
+    cfg.rate_limit.exempt_allowlisted = true;
+    cfg.allowlist.paths.push("/healthz".into());
+    let (proxy_addr, core) = spawn_proxy(ws_up_addr, Some(cfg)).await;
+
+    // 2) WebSocket Upgrade through GuardKit: 101 Switching Protocols + bidirectional tunnel works!
+    let tcp = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    let ws_req = Request::builder()
+        .uri("/ws")
+        .header(header::HOST, proxy_addr.to_string())
+        .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+        .header(header::ACCEPT_LANGUAGE, "en-US")
+        .header("sec-fetch-mode", "websocket")
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mut ws_res = sender.send_request(ws_req).await.unwrap();
+    assert_eq!(ws_res.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let upgraded = hyper::upgrade::on(&mut ws_res).await.unwrap();
+    let mut ws_io = TokioIo::new(upgraded);
+    ws_io.write_all(b"ping-guardkit").await.unwrap();
+    let mut echo = [0u8; 13];
+    ws_io.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"ping-guardkit");
+
+    // 3) Per-IP rate limiter (burst=3; 1 token already used by WS above -> 2 more OK, then 429!)
+    let client = http_client();
+    for _ in 0..2 {
+        let r = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{proxy_addr}/"))
+                    .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                    .header(header::ACCEPT_LANGUAGE, "en-US")
+                    .header("sec-fetch-mode", "navigate")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let r429 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(r429.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(core.stats_snapshot().rate_limited_total, 1);
+
+    // 4) Allowlisted /healthz remains exempt from rate limiting!
+    let r_hz = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/healthz"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_hz.status(), StatusCode::OK);
 }

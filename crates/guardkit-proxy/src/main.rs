@@ -340,6 +340,19 @@ fn main() {
         });
     }
 
+    #[cfg(feature = "tls")]
+    let shared_tls_acceptor: Option<std::sync::Arc<std::sync::RwLock<tokio_rustls::TlsAcceptor>>> =
+        match (&tls_cert, &tls_key) {
+            (Some(cert), Some(key)) => {
+                let acc = guardkit_proxy::tls::load_tls_acceptor(cert, key).unwrap_or_else(|e| {
+                    eprintln!("fatal: {e}");
+                    std::process::exit(1);
+                });
+                Some(std::sync::Arc::new(std::sync::RwLock::new(acc)))
+            }
+            _ => None,
+        };
+
     if let Some(admin_str) = admin_listen {
         let admin_addr: std::net::SocketAddr = admin_str.parse().unwrap_or_else(|e| {
             eprintln!("error: invalid --admin-listen address '{admin_str}': {e}");
@@ -350,6 +363,12 @@ fn main() {
         let admin_opts = proxy::AdminOptions {
             token: admin_token,
             config_path: config.clone(),
+            #[cfg(feature = "tls")]
+            tls_acceptor: shared_tls_acceptor.clone(),
+            #[cfg(feature = "tls")]
+            tls_cert_path: tls_cert.clone(),
+            #[cfg(feature = "tls")]
+            tls_key_path: tls_key.clone(),
         };
         eprintln!(
             "guardkit admin listening on http://{admin_addr} (auth_required={auth_enabled})"
@@ -382,14 +401,14 @@ fn main() {
 
         let serve_fut: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>>>> =
             match (tls_cert, tls_key) {
-                (Some(cert), Some(key)) => {
+                (Some(_cert), Some(_key)) => {
                     #[cfg(feature = "tls")]
                     {
-                        let acceptor = guardkit_proxy::tls::load_tls_acceptor(&cert, &key)?;
+                        let acceptor = shared_tls_acceptor.expect("tls acceptor preloaded");
                         eprintln!(
                             "guardkit proxy (TLS + JA4 + HTTP/2, mode={mode_label}) listening on https://{addr} -> {upstream} (trust_proxy={trust_proxy})"
                         );
-                        Box::pin(proxy::serve_tls_with_shutdown(
+                        Box::pin(proxy::serve_tls_with_reload(
                             addr,
                             upstream,
                             core,
@@ -400,7 +419,7 @@ fn main() {
                     }
                     #[cfg(not(feature = "tls"))]
                     {
-                        let _ = (cert, key, proxy_opts, shutdown_rx);
+                        let _ = (proxy_opts, shutdown_rx);
                         return Err("guardkit was compiled without the 'tls' feature".into());
                     }
                 }

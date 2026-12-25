@@ -342,3 +342,83 @@ async fn proxy_forwards_to_https_upstream_with_custom_ca() {
     let body = res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"https-upstream-ok");
 }
+
+#[tokio::test]
+async fn tls_hot_reload_replaces_certificate_without_restart() {
+    let cert1 = generate_test_cert();
+    let cert2 = generate_test_cert();
+    let upstream = spawn_header_echo_upstream().await;
+
+    let acc1 = tls::build_tls_acceptor_from_pem(&cert1.cert_pem, &cert1.key_pem).unwrap();
+    let shared_acc = Arc::new(std::sync::RwLock::new(acc1));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let core = GuardCore::new(None);
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+
+    let acc_srv = shared_acc.clone();
+    let core_srv = core.clone();
+    tokio::spawn(async move {
+        let _ = proxy::serve_tls_listener_with_reload(
+            proxy_listener,
+            format!("http://{upstream}"),
+            core_srv,
+            proxy::ProxyOptions::default(),
+            acc_srv,
+            rx,
+        )
+        .await;
+    });
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener_with_options(
+            admin_listener,
+            core,
+            proxy::AdminOptions {
+                token: None,
+                config_path: None,
+                tls_acceptor: Some(shared_acc),
+                tls_cert_path: None,
+                tls_key_path: None,
+            },
+        )
+        .await;
+    });
+
+    // 1) Before reload: cert1 succeeds
+    let (st1, _) = https_get(proxy_addr, &cert1, "/").await;
+    assert_eq!(st1, StatusCode::OK);
+
+    // 2) POST /reload-tls with cert2 PEM
+    let tcp = TcpStream::connect(admin_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = serde_json::json!({
+        "cert_pem": String::from_utf8(cert2.cert_pem.clone()).unwrap(),
+        "key_pem": String::from_utf8(cert2.key_pem.clone()).unwrap(),
+    })
+    .to_string();
+    let rel_res = sender
+        .send_request(
+            Request::builder()
+                .method("POST")
+                .uri("/reload-tls")
+                .header(header::HOST, admin_addr.to_string())
+                .body(Full::new(Bytes::from(payload)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_res.status(), StatusCode::OK);
+
+    // 3) After reload: cert2 succeeds on the SAME live TLS listener!
+    let (st2, _) = https_get(proxy_addr, &cert2, "/").await;
+    assert_eq!(st2, StatusCode::OK);
+}

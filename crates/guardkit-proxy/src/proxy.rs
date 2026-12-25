@@ -170,12 +170,19 @@ impl Handler {
 }
 
 /// Configuration for the internal observability & administration HTTP server.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AdminOptions {
     /// Optional Bearer / `X-Admin-Token` secret required on admin endpoints.
     pub token: Option<String>,
     /// Optional path to `guard.json` reloaded by `POST /reload` when body is empty.
     pub config_path: Option<String>,
+    /// Optional shared TLS acceptor handle reloaded atomically by `POST /reload-tls`.
+    #[cfg(feature = "tls")]
+    pub tls_acceptor: Option<Arc<std::sync::RwLock<tokio_rustls::TlsAcceptor>>>,
+    #[cfg(feature = "tls")]
+    pub tls_cert_path: Option<String>,
+    #[cfg(feature = "tls")]
+    pub tls_key_path: Option<String>,
 }
 
 pub async fn serve(
@@ -358,6 +365,36 @@ pub async fn serve_tls_listener_with_options(
     core: GuardCore,
     opts: ProxyOptions,
     acceptor: tokio_rustls::TlsAcceptor,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let shared = Arc::new(std::sync::RwLock::new(acceptor));
+    serve_tls_listener_with_reload(listener, upstream, core, opts, shared, shutdown).await
+}
+
+/// Serve TLS-terminated requests with a hot-reloadable `Arc<RwLock<TlsAcceptor>>`.
+#[cfg(feature = "tls")]
+pub async fn serve_tls_with_reload(
+    addr: SocketAddr,
+    upstream: String,
+    core: GuardCore,
+    opts: ProxyOptions,
+    acceptor: Arc<std::sync::RwLock<tokio_rustls::TlsAcceptor>>,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    serve_tls_listener_with_reload(listener, upstream, core, opts, acceptor, shutdown)
+        .await
+        .map_err(std::io::Error::other)
+}
+
+/// Serve TLS-terminated requests on an already-bound listener with a hot-reloadable acceptor.
+#[cfg(feature = "tls")]
+pub async fn serve_tls_listener_with_reload(
+    listener: TcpListener,
+    upstream: String,
+    core: GuardCore,
+    opts: ProxyOptions,
+    acceptor: Arc<std::sync::RwLock<tokio_rustls::TlsAcceptor>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let handler = Handler::new(upstream, core.clone(), &opts)?;
@@ -390,7 +427,10 @@ pub async fn serve_tls_listener_with_options(
         };
 
         let h = handler.clone();
-        let acc = acceptor.clone();
+        let acc = acceptor
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let inflight = in_flight.clone();
         let notify = drain_notify.clone();
         inflight.fetch_add(1, Ordering::SeqCst);
@@ -454,7 +494,7 @@ where
         .max_concurrent_streams(pcfg.http2_max_concurrent_streams.max(1));
 
     let conn_result = builder
-        .serve_connection(
+        .serve_connection_with_upgrades(
             TokioIo::new(io),
             service_fn(move |req: Request<Incoming>| {
                 let hh = h.clone();
@@ -586,6 +626,42 @@ async fn handle(
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                 .body(full_body(merged))
+                .unwrap();
+            return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
+        }
+    }
+
+    // --- 1.2) Per-IP token-bucket rate limiter (runs BEFORE expensive crypto & scoring) ---
+    if let guardkit_core::ratelimit::RateLimitOutcome::Limited { retry_after_s } =
+        h.core.check_rate_limit(&ip, Some(&norm_path), &ua)
+    {
+        if !shadow_mode {
+            h.core.record_trace(guardkit_core::obs::TraceRecord {
+                trace_id: trace_id.clone(),
+                span_id,
+                ts_ms: started_ms,
+                duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                method: method.to_string(),
+                path: norm_path,
+                status: 429,
+                client_ip: ip,
+                sid: String::new(),
+                proto: proto_label.to_string(),
+                ja4: tls_meta.map(|m| m.ja4.clone()),
+                score: 100,
+                action: "rate_limited".to_string(),
+                signals: vec!["rate_limited".to_string()],
+                agent: None,
+                payment: None,
+                mcp_tool: None,
+                unknowns: Vec::new(),
+            });
+            let resp = Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header(header::RETRY_AFTER, retry_after_s.to_string())
+                .body(full_body("Too Many Requests"))
                 .unwrap();
             return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
         }
@@ -1026,7 +1102,14 @@ async fn handle(
         return attach_trace_headers(mcp_resp, &trace_id, &traceparent);
     }
 
-    // --- 3) forward upstream via hyper-util client ---
+    // --- 3) forward upstream via hyper-util client (including WebSocket Upgrade pass-through) ---
+    let is_ws = is_websocket_upgrade(&headers);
+    let mut req = req;
+    let client_upgrade = if is_ws {
+        Some(hyper::upgrade::on(&mut req))
+    } else {
+        None
+    };
     let mut upstream_req = match build_upstream_request(
         req,
         &h.upstream,
@@ -1045,6 +1128,14 @@ async fn handle(
             );
         }
     };
+    if is_ws {
+        upstream_req
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        upstream_req
+            .headers_mut()
+            .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
     if let Ok(v) = HeaderValue::from_str(&traceparent) {
         upstream_req
             .headers_mut()
@@ -1071,8 +1162,8 @@ async fn handle(
     }
 
     let up_timeout = Duration::from_millis(cfg.proxy.upstream_response_timeout_ms.max(100));
-    let upstream_res = match tokio::time::timeout(up_timeout, h.client.request(upstream_req)).await
-    {
+    let mut upstream_res =
+        match tokio::time::timeout(up_timeout, h.client.request(upstream_req)).await {
         Ok(Ok(res)) => res,
         Ok(Err(e)) => {
             eprintln!("upstream error: {e}");
@@ -1125,6 +1216,39 @@ async fn handle(
             return attach_trace_headers(r, &trace_id, &traceparent);
         }
     };
+
+    // WebSocket 101 Switching Protocols bidirectional tunnel
+    if is_ws && upstream_res.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let upstream_upgrade = hyper::upgrade::on(&mut upstream_res);
+        if let Some(client_up) = client_upgrade {
+            tokio::spawn(async move {
+                match tokio::try_join!(client_up, upstream_upgrade) {
+                    Ok((c_up, u_up)) => {
+                        let mut c_io = TokioIo::new(c_up);
+                        let mut u_io = TokioIo::new(u_up);
+                        let _ = tokio::io::copy_bidirectional(&mut c_io, &mut u_io).await;
+                    }
+                    Err(e) => {
+                        eprintln!("websocket upgrade tunnel error: {e}");
+                    }
+                }
+            });
+        }
+        let (mut parts, body) = upstream_res.into_parts();
+        strip_hop_by_hop(&mut parts.headers);
+        parts
+            .headers
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        parts
+            .headers
+            .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        return attach_response_headers(
+            Response::from_parts(parts, body.boxed()),
+            &trace_id,
+            &traceparent,
+            &cfg.consent,
+        );
+    }
 
     // Strip hop-by-hop headers from upstream response
     let (mut parts, body) = upstream_res.into_parts();
@@ -1426,6 +1550,18 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
             headers.remove(hn);
         }
     }
+}
+
+fn is_websocket_upgrade(headers: &HashMap<String, String>) -> bool {
+    let has_ws = headers
+        .get("upgrade")
+        .map(|v| v.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    let has_conn = headers
+        .get("connection")
+        .map(|v| v.to_ascii_lowercase().contains("upgrade"))
+        .unwrap_or(false);
+    has_ws && has_conn
 }
 
 fn is_injectable_html(headers: &HeaderMap) -> bool {
@@ -2064,6 +2200,67 @@ async fn handle_admin(
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(full_body(r#"{"reloaded":true}"#))
                 .unwrap()
+        }
+        ("POST", "/reload-tls") => {
+            #[cfg(feature = "tls")]
+            {
+                let Some(ref holder) = opts.tls_acceptor else {
+                    return plain_response(
+                        StatusCode::BAD_REQUEST,
+                        "TLS hot-reload is only available when running with --tls-cert/--tls-key",
+                    );
+                };
+                let bytes = match read_admin_body(req.into_body()).await {
+                    Ok(b) => b,
+                    Err(r) => return r,
+                };
+                let new_acceptor = if !bytes.is_empty() {
+                    let v: serde_json::Value = match serde_json::from_slice(&bytes) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return plain_response(
+                                StatusCode::BAD_REQUEST,
+                                format!("Invalid JSON: {e}"),
+                            )
+                        }
+                    };
+                    let cert = v.get("cert_pem").and_then(|x| x.as_str()).unwrap_or("");
+                    let key = v.get("key_pem").and_then(|x| x.as_str()).unwrap_or("");
+                    if cert.is_empty() || key.is_empty() {
+                        return plain_response(
+                            StatusCode::BAD_REQUEST,
+                            "cert_pem and key_pem are required",
+                        );
+                    }
+                    match crate::tls::build_tls_acceptor_from_pem(cert.as_bytes(), key.as_bytes()) {
+                        Ok(a) => a,
+                        Err(e) => return plain_response(StatusCode::BAD_REQUEST, e),
+                    }
+                } else if let (Some(ref cert_p), Some(ref key_p)) =
+                    (&opts.tls_cert_path, &opts.tls_key_path)
+                {
+                    match crate::tls::load_tls_acceptor(cert_p, key_p) {
+                        Ok(a) => a,
+                        Err(e) => return plain_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+                    }
+                } else {
+                    return plain_response(
+                        StatusCode::BAD_REQUEST,
+                        "Provide cert_pem/key_pem JSON or start with --tls-cert/--tls-key",
+                    );
+                };
+                *holder.write().unwrap_or_else(|e| e.into_inner()) = new_acceptor;
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(full_body(r#"{"tls_reloaded":true}"#))
+                    .unwrap()
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                let _ = req;
+                plain_response(StatusCode::NOT_IMPLEMENTED, "TLS feature disabled")
+            }
         }
         ("GET", "/stats") => {
             let snap = core.stats_snapshot();

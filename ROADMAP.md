@@ -79,7 +79,7 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 
 ### Scale & performance
 - [ ] **L** Shard the in-memory store (`DashMap` or sharded `Mutex`), and move audit signing off the hot path (batched / async append-only file).
-- [ ] **M** Per-IP token-bucket rate limiter that runs before expensive crypto (Ed25519, RFC 9421).
+- [x] **M** Per-IP token-bucket rate limiter that runs before expensive crypto (Ed25519, RFC 9421).
 - [ ] **M** Redis/Valkey state backend as an alternative to `/state` + `/sync`.
 
 ### Standards & interoperability
@@ -88,7 +88,7 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [x] **M** Real x402 facilitator adapter (`/verify`, `/settle`) for on-chain settlement. Switch self-hosted receipts to standard HMAC-SHA256.
 - [ ] **M** MCP OAuth 2.1 resource-server mode: validate token audience and forbid token passthrough.
 - [ ] **M** Differentiated AI usage policy: `train`, `ai-input`, `search`, and `user-triggered` instead of a single score axis. Verify vendor bots (GPTBot / OAI-SearchBot / ChatGPT-User, ClaudeBot / Claude-SearchBot / Claude-User, Google-Extended) by published IP ranges, reverse DNS, or Web Bot Auth.
-- [ ] **S** WebSocket `Upgrade` pass-through.
+- [x] **S** WebSocket `Upgrade` pass-through.
 
 ### Detection quality
 - [ ] **L** Realistic evaluation lab: `curl_cffi` + residential-like egress, Playwright stealth, Camoufox, `browser-use` driven by a self-hosted model (vLLM/Ollama), and an agentic Chromium browser. Measure false positives on mobile browsers, screen readers, and corporate proxies.
@@ -99,7 +99,7 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 
 ### Observability & deployment
 - [ ] **M** OTLP trace/metric export (OpenTelemetry).
-- [ ] **S** TLS certificate hot reload (cert-manager / ACME).
+- [x] **S** TLS certificate hot reload (cert-manager / ACME).
 - [ ] **M** Helm chart, systemd unit, Grafana dashboard JSON.
 - [ ] **S** README focus: one headline use case, with the other capabilities exposed as presets.
 

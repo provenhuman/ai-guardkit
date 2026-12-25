@@ -10,6 +10,7 @@ pub mod mandate;
 pub mod mcp;
 pub mod obs;
 pub mod paywall;
+pub mod ratelimit;
 pub mod stream_inject;
 pub mod traplib;
 pub mod watermark;
@@ -130,6 +131,7 @@ pub struct Config {
     pub obs: obs::ObsCfg,
     pub proxy: ProxyCfg,
     pub consent: consent::ConsentCfg,
+    pub rate_limit: ratelimit::RateLimitCfg,
 }
 fn default_mode() -> String {
     "enforce".into()
@@ -373,6 +375,7 @@ impl Default for Config {
             obs: obs::ObsCfg::default(),
             proxy: ProxyCfg::default(),
             consent: consent::ConsentCfg::default(),
+            rate_limit: ratelimit::RateLimitCfg::default(),
         }
     }
 }
@@ -651,6 +654,7 @@ pub struct Stats {
     pub mcp_poisoning_detected: u64,
     pub consent_granted: u64,
     pub consent_misrepresented: u64,
+    pub rate_limited_total: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
@@ -677,6 +681,7 @@ pub struct StatsSnapshot {
     pub mcp_poisoning_detected: u64,
     pub consent_granted: u64,
     pub consent_misrepresented: u64,
+    pub rate_limited_total: u64,
     pub active_sessions: usize,
     pub active_challenges: usize,
     pub stored_attributions: usize,
@@ -752,6 +757,10 @@ impl StatsSnapshot {
         let _ = writeln!(out, "guardkit_consent_total{{result=\"granted\"}} {}", self.consent_granted);
         let _ = writeln!(out, "guardkit_consent_total{{result=\"misrepresented\"}} {}", self.consent_misrepresented);
 
+        let _ = writeln!(out, "# HELP guardkit_rate_limited_total Requests rejected by per-IP token-bucket rate limiter.");
+        let _ = writeln!(out, "# TYPE guardkit_rate_limited_total counter");
+        let _ = writeln!(out, "guardkit_rate_limited_total {}", self.rate_limited_total);
+
         let _ = writeln!(out, "# HELP guardkit_active_sessions Active tracked sessions in memory.");
         let _ = writeln!(out, "# TYPE guardkit_active_sessions gauge");
         let _ = writeln!(out, "guardkit_active_sessions {}", self.active_sessions);
@@ -787,6 +796,7 @@ pub struct GuardCore {
     pub paywall: Arc<Mutex<paywall::PaywallEngine>>,
     pub mcp: Arc<Mutex<mcp::McpInspector>>,
     pub traces: Arc<Mutex<obs::TraceBuffer>>,
+    pub rate_limiter: Arc<Mutex<ratelimit::RateLimiter>>,
 }
 
 impl GuardCore {
@@ -803,7 +813,30 @@ impl GuardCore {
             paywall: Arc::new(Mutex::new(paywall::PaywallEngine::new())),
             mcp: Arc::new(Mutex::new(mcp::McpInspector::new())),
             traces: Arc::new(Mutex::new(obs::TraceBuffer::new(max_traces))),
+            rate_limiter: Arc::new(Mutex::new(ratelimit::RateLimiter::new())),
         }
+    }
+
+    /// Evaluate the per-IP token-bucket rate limiter BEFORE expensive crypto / scoring.
+    pub fn check_rate_limit(&self, ip: &str, path: Option<&str>, ua: &str) -> ratelimit::RateLimitOutcome {
+        let cfg = self.config();
+        if !cfg.rate_limit.enabled {
+            return ratelimit::RateLimitOutcome::Allowed;
+        }
+        if cfg.rate_limit.exempt_allowlisted && cfg.allowlist.is_allowed(ip, path, ua) {
+            return ratelimit::RateLimitOutcome::Allowed;
+        }
+        let out = self
+            .rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check(&cfg.rate_limit, ip);
+        if matches!(out, ratelimit::RateLimitOutcome::Limited { .. }) {
+            let mut g = self.lock();
+            g.stats.rate_limited_total += 1;
+            *g.stats.actions.entry("rate_limited".to_string()).or_insert(0) += 1;
+        }
+        out
     }
 
     /// Snapshot the active `Config` (lock-free clone of inner `Arc<Config>`).
@@ -1254,6 +1287,7 @@ impl GuardCore {
             mcp_poisoning_detected: g.stats.mcp_poisoning_detected,
             consent_granted: g.stats.consent_granted,
             consent_misrepresented: g.stats.consent_misrepresented,
+            rate_limited_total: g.stats.rate_limited_total,
             active_sessions: g.sessions.len(),
             active_challenges: g.challenges.len(),
             stored_attributions: g.attributions.len(),
