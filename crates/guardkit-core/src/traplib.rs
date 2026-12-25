@@ -88,7 +88,6 @@ pub fn inject_html_with_prefix(
 /// 3. Splices probe `<img>`, behavioral telemetry JS beacon shim (`webdriver`/`headless`/`plugins`/`screen`),
 ///    hidden AI-labyrinth honeypot link, and optional trap `<div>` before `</body>`.
 pub fn inject_html_rich(html: &str, ctx: &TrapContext<'_>) -> String {
-    let pfx = ctx.prefix.trim_end_matches('/');
     let mut doc = html.to_string();
 
     // 1) Inject canary metadata tag into <head> if available
@@ -114,6 +113,34 @@ pub fn inject_html_rich(html: &str, ctx: &TrapContext<'_>) -> String {
     }
 
     // 3) Build footer injection bundle: probe imgs + telemetry JS beacon + labyrinth link + trap div
+    let wm_fallback = if ctx.watermark.is_some() && !doc.contains(ctx.watermark.unwrap_or("")) {
+        ctx.watermark
+    } else {
+        None
+    };
+    let bundle = build_footer_bundle(ctx, wm_fallback);
+
+    // Splice before </body> (case-insensitive scan; ASCII lowercase preserves byte indices)
+    let low = doc.to_ascii_lowercase();
+    match low.rfind("</body>") {
+        Some(i) => format!("{}{bundle}{}", &doc[..i], &doc[i..]),
+        None => match low.find("<body") {
+            Some(b) => {
+                let end = match low[b..].find('>') {
+                    Some(r) => b + r + 1,
+                    None => b,
+                };
+                format!("{}{bundle}{}", &doc[..end], &doc[end..])
+            }
+            None => format!("{bundle}{doc}"),
+        },
+    }
+}
+
+/// Shared footer bundle builder (probe imgs + JS telemetry shim + labyrinth entry + trap div)
+/// used by both buffered `inject_html_rich` and streaming `HtmlStreamInjector`.
+pub fn build_footer_bundle(ctx: &TrapContext<'_>, wm_fallback: Option<&str>) -> String {
+    let pfx = ctx.prefix.trim_end_matches('/');
     let mut bundle = String::new();
     for t in ctx.tokens {
         bundle.push_str(&format!(
@@ -121,7 +148,6 @@ pub fn inject_html_rich(html: &str, ctx: &TrapContext<'_>) -> String {
         ));
     }
 
-    // Upgraded JS beacon shim: reports headless / automation environment signals alongside beacon
     let tok_list = ctx
         .tokens
         .iter()
@@ -141,33 +167,12 @@ pub fn inject_html_rich(html: &str, ctx: &TrapContext<'_>) -> String {
     } else {
         "GUARDKIT-CANARY-NODE"
     };
-    let wm_fallback = if ctx.watermark.is_some()
-        && !doc.contains(ctx.watermark.unwrap_or(""))
-    {
-        ctx.watermark.unwrap_or("")
-    } else {
-        ""
-    };
+    let wm = wm_fallback.unwrap_or("");
     bundle.push_str(&format!(
-        r#"<div data-gk-trap hidden>{}{wm_fallback}</div>"#,
+        r#"<div data-gk-trap hidden>{}{wm}</div>"#,
         make_trap(filler, ctx.density)
     ));
-
-    // Splice before </body> (case-insensitive scan; ASCII lowercase preserves byte indices)
-    let low = doc.to_ascii_lowercase();
-    match low.rfind("</body>") {
-        Some(i) => format!("{}{bundle}{}", &doc[..i], &doc[i..]),
-        None => match low.find("<body") {
-            Some(b) => {
-                let end = match low[b..].find('>') {
-                    Some(r) => b + r + 1,
-                    None => b,
-                };
-                format!("{}{bundle}{}", &doc[..end], &doc[end..])
-            }
-            None => format!("{bundle}{doc}"),
-        },
-    }
+    bundle
 }
 
 /// Self-contained SHA-256 Proof-of-Work challenge HTML page.

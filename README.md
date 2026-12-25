@@ -44,7 +44,7 @@ let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
 | # | Gap | What we close | Priority |
 |---|-----|---------------|----------|
 | G1 | **JA4/TLS layer 0** | Rust proxy owns TLS listener (`rustls` + pre-handshake `ClientHello` capture) → FoxIO JA4 fingerprint + browser allowlist/denylist/heuristic + `X-Guard-JA4` upstream telemetry | ✅ done |
-| G2 | **Streaming injection (no buffer cap)** | Proxy buffers html responses today; switch to chunked pass-through with traplib splice on-the-fly for huge pages | 🟡 |
+| G2 | **Streaming injection (no buffer cap)** | `HtmlStreamInjector` + `StreamingTrapBody` splice `<meta>`, visible-prose watermark, probes, JS shim & labyrinth link chunk-by-chunk with O(1) memory and no page-size cap | ✅ done |
 | G3 | **FP downgrade rules & observability** | PoW grace downgrade + IP/CIDR/path/UA allowlists (`AllowlistCfg`) + `--admin-listen` (`/healthz`, `/stats`, `/metrics` Prometheus, `/decode`) | ✅ done |
 | G4 | **Django/Flask-native adapters** | Keep python/node ports as in-app hooks; add django middleware + flask extension for the two biggest existing stacks | 🟢 |
 | G5 | **Poisoned corpus / watermarks & AI labyrinth** | Reversible MAC-signed zero-width watermarks woven into visible prose + `gk-ref-*` canary attribution + deterministic infinite AI labyrinth (`/__ghp/labyrinth/*`) + headless JS beacon telemetry | ✅ done |
@@ -67,5 +67,5 @@ let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
 
 ## Build notes
 - Workspace compiles and passes all tests (`cargo test --workspace`) with zero warnings.
-- Proxy uses `hyper 1.x + hyper-util + http-body-util` with streaming HTTP/1.1 forwarding; HTML responses are buffered only on `trap` action (capped at 2 MiB, uncompressed `text/html`).
+- Proxy uses `hyper 1.x + hyper-util + http-body-util` with streaming HTTP/1.1 forwarding and streaming `StreamingTrapBody` HTML injection (O(1) tail buffer, no page-size cap).
 - TLS/JA4 (G1) is enabled by default via the `tls` feature (`rustls` + `tokio-rustls`): `PrefixedStream` captures the raw `ClientHello` before `rustls` handshake, computes FoxIO JA4 (`guardkit_core::ja4`), and passes `ja4` + `is_browser` into `Ctx` (disable with `--no-default-features` for HTTP-only builds).

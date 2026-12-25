@@ -5,6 +5,7 @@
 pub mod allowlist;
 pub mod ja4;
 pub mod labyrinth;
+pub mod stream_inject;
 pub mod traplib;
 pub mod watermark;
 

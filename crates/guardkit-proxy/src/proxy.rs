@@ -3,11 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Uri};
@@ -21,10 +23,55 @@ use tokio::sync::Semaphore;
 
 pub use guardkit_core::GuardCore;
 
-/// Maximum uncompressed HTML size buffered for trap injection (2 MiB).
-const MAX_TRAP_HTML_BYTES: usize = 2 * 1024 * 1024;
-
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+/// Streaming `hyper::body::Body` adapter splicing GuardKit active deception traps
+/// chunk-by-chunk with O(1) memory and no page-size cap (Gap G2).
+struct StreamingTrapBody {
+    inner: Incoming,
+    injector: guardkit_core::stream_inject::HtmlStreamInjector,
+    finished: bool,
+}
+
+impl Body for StreamingTrapBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        loop {
+            match Pin::new(&mut self.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        let out = self.injector.push_chunk(&data);
+                        if !out.is_empty() {
+                            return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
+                        }
+                    }
+                    continue;
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.finished = true;
+                    return Poll::Ready(Some(Err(e)));
+                }
+                Poll::Ready(None) => {
+                    self.finished = true;
+                    let tail = self.injector.finish();
+                    if !tail.is_empty() {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(tail)))));
+                    }
+                    return Poll::Ready(None);
+                }
+            }
+        }
+    }
+}
 
 /// Per-connection TLS/JA4 fingerprint metadata captured before TLS handshake.
 #[derive(Clone, Debug)]
@@ -297,57 +344,45 @@ async fn handle(
     let (mut parts, body) = upstream_res.into_parts();
     strip_hop_by_hop(&mut parts.headers);
 
-    // --- 4) trap injection on uncompressed text/html when action == trap ---
+    // --- 4) streaming trap injection on uncompressed text/html when action == trap (Gap G2) ---
     if verdict.action == "trap" && is_injectable_html(&parts.headers) {
-        match body.collect().await {
-            Ok(col) => {
-                let bytes = col.to_bytes();
-                if bytes.len() <= MAX_TRAP_HTML_BYTES {
-                    let count = h.core.cfg.honeypot.tokens_per_page;
-                    let toks = guardkit_core::traplib::probe_tokens(&sid, count);
-                    h.core.register_probes(&sid, &toks);
-                    let wm_pair = if h.core.cfg.traps.watermark {
-                        Some(h.core.issue_watermark(
-                            &sid,
-                            uri.path(),
-                            tls_meta.map(|m| m.ja4.as_str()),
-                        ))
-                    } else {
-                        None
-                    };
-                    let lab_seed = if h.core.cfg.labyrinth.enabled {
-                        Some(guardkit_core::labyrinth::entry_seed(&sid, uri.path()))
-                    } else {
-                        None
-                    };
-                    let html = String::from_utf8_lossy(&bytes);
-                    let injected = guardkit_core::traplib::inject_html_rich(
-                        &html,
-                        &guardkit_core::traplib::TrapContext {
-                            prefix: &prefix,
-                            tokens: &toks,
-                            density: h.core.cfg.traps.density,
-                            prompt_injection: h.core.cfg.traps.prompt_injection,
-                            watermark: wm_pair.as_ref().map(|(_, zw)| zw.as_str()),
-                            canary_id: wm_pair.as_ref().map(|(cid, _)| cid.as_str()),
-                            labyrinth_seed: lab_seed.as_deref(),
-                        },
-                    );
-                    let out_bytes = Bytes::from(injected);
-                    parts.headers.remove(header::CONTENT_LENGTH);
-                    parts.headers.remove(header::TRANSFER_ENCODING);
-                    if let Ok(len_val) = HeaderValue::from_str(&out_bytes.len().to_string()) {
-                        parts.headers.insert(header::CONTENT_LENGTH, len_val);
-                    }
-                    return Response::from_parts(parts, full_body(out_bytes));
-                }
-                return Response::from_parts(parts, full_body(bytes));
-            }
-            Err(e) => {
-                eprintln!("upstream body read error: {e}");
-                return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
-            }
-        }
+        let count = h.core.cfg.honeypot.tokens_per_page;
+        let toks = guardkit_core::traplib::probe_tokens(&sid, count);
+        h.core.register_probes(&sid, &toks);
+        let wm_pair = if h.core.cfg.traps.watermark {
+            Some(h.core.issue_watermark(
+                &sid,
+                uri.path(),
+                tls_meta.map(|m| m.ja4.as_str()),
+            ))
+        } else {
+            None
+        };
+        let lab_seed = if h.core.cfg.labyrinth.enabled {
+            Some(guardkit_core::labyrinth::entry_seed(&sid, uri.path()))
+        } else {
+            None
+        };
+        let injector = guardkit_core::stream_inject::HtmlStreamInjector::new(
+            &guardkit_core::traplib::TrapContext {
+                prefix: &prefix,
+                tokens: &toks,
+                density: h.core.cfg.traps.density,
+                prompt_injection: h.core.cfg.traps.prompt_injection,
+                watermark: wm_pair.as_ref().map(|(_, zw)| zw.as_str()),
+                canary_id: wm_pair.as_ref().map(|(cid, _)| cid.as_str()),
+                labyrinth_seed: lab_seed.as_deref(),
+            },
+        );
+        // Remove Content-Length so hyper uses chunked transfer encoding on the injected stream
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::TRANSFER_ENCODING);
+        let stream_body = StreamingTrapBody {
+            inner: body,
+            injector,
+            finished: false,
+        };
+        return Response::from_parts(parts, stream_body.boxed());
     }
 
     // Stream response straight through with zero extra buffering

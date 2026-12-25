@@ -56,6 +56,20 @@ async fn spawn_mock_upstream() -> SocketAddr {
                                         .body(Full::new(Bytes::from(payload)))
                                         .unwrap()
                                 }
+                                "/huge-html" => {
+                                    // 3 MiB HTML page (exceeds old 2 MiB buffer cap -> verifies G2 streaming!)
+                                    let mut page = String::with_capacity(3 * 1024 * 1024 + 256);
+                                    page.push_str("<html><head><title>Huge</title></head><body><p>Lead paragraph.</p><div>");
+                                    for _ in 0..(3 * 1024) {
+                                        page.push_str(&"a".repeat(1024));
+                                    }
+                                    page.push_str("</div></body></html>");
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                                        .body(Full::new(Bytes::from(page)))
+                                        .unwrap()
+                                }
                                 "/echo" => {
                                     let out = format!(
                                         "query={query}|body={}",
@@ -432,4 +446,37 @@ async fn proxy_allowlist_and_admin_endpoints_work() {
     assert_eq!(decoded["watermarks"][0]["sid_tag"], "ck:leak99");
     assert_eq!(decoded["watermarks"][0]["verified"], true);
     assert_eq!(decoded["attributions"][0]["sid"], "ck:leak99");
+}
+
+#[tokio::test]
+async fn proxy_streams_and_injects_traps_into_3mib_html() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.thresholds.trap = 60;
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    let res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/huge-html"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header(header::COOKIE, "guard_sid=stream3mb")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(body.len() > 3 * 1024 * 1024);
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("generator-ref"));
+    assert!(html.contains("/__ghp/probe/"));
+    assert!(html.contains("/__ghp/labyrinth/"));
+    let (wms, recs) = core.decode_leaked_text(&html);
+    assert_eq!(wms.len(), 1);
+    assert!(wms[0].verified);
+    assert_eq!(wms[0].sid_tag, "ck:stream3mb");
+    assert_eq!(recs.len(), 1);
 }
