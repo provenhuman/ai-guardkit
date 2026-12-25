@@ -1,5 +1,23 @@
+# Rust build artifacts
 target/
 **/target/
+
+# Local runtime state, secrets, and TLS keys
+*.tmp
+state.json
+guardkit-state.json
+*.pem
+*.key
+.env
+.env.*
+
+# Python bytecode (lab/)
+__pycache__/
+*.py[cod]
+
+# OS / Editor files
 .DS_Store
 Thumbs.db
 *.log
+.vscode/
+.idea/

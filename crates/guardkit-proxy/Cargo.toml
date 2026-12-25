@@ -1,8 +1,14 @@
 [package]
 name = "guardkit-proxy"
-version = "0.1.0"
-edition = "2021"
-description = "Standalone guard front: TLS/JA4 layer 0 + scoring middleware + traplib injection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Standalone Rust anti-AI-scraper reverse proxy with TLS/JA4 fingerprinting, PoW, streaming HTML deception, and AI labyrinth"
 
 [[bin]]
 name = "guardkit"

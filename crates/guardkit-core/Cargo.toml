@@ -1,8 +1,14 @@
 [package]
 name = "guardkit-core"
-version = "0.1.0"
-edition = "2021"
-description = "Shared guard core: scoring, action matrix, content traps (portable, no I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "I/O-free anti-AI-scraper detection core: JA4 parser, scoring matrix, PoW, streaming HTML traps, watermarking, and AI labyrinth"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
