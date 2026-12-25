@@ -14,6 +14,7 @@ Incorporates Pixel's economic benchmarking methodology:
 
 import argparse
 import hashlib
+import hmac
 import json
 import re
 import ssl
@@ -21,6 +22,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+DEFAULT_LAB_SESSION_SECRET = "guardkit-lab-session-2026"
+
+
+def sid_cookie(raw_id: str, secret: str = DEFAULT_LAB_SESSION_SECRET) -> str:
+    mac = hmac.new(secret.encode("utf-8"), f"gk-sid|{raw_id}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    return f"guard_sid={raw_id}.{mac}"
 
 
 BROWSER_UA = (
@@ -81,7 +89,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
             "Accept-Language": "en-US,en;q=0.9",
             "Sec-Fetch-Mode": "navigate",
             "Sec-Fetch-Site": "same-origin",
-            "Cookie": f"guard_sid=human{i}",
+            "Cookie": sid_cookie(f"human{i}"),
         }
         code, _, data, ms = http_req(f"{target_url}/article", headers=hdrs, ctx=ctx)
         lats.append(ms)
@@ -123,9 +131,9 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     pow_solved = False
     pow_solve_ms = 0.0
     for i in range(rounds):
-        code, _, data, ms = http_req(
+        code, hdrs_c, data, ms = http_req(
             f"{target_url}/article",
-            headers={"User-Agent": "curl/8.4.0", "Cookie": f"guard_sid=curl{i}"},
+            headers={"User-Agent": "curl/8.4.0"},
             ctx=ctx,
         )
         lats.append(ms)
@@ -135,6 +143,8 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
             if not pow_solved:
                 m_tok = re.search(r'const token = "([^"]+)"', text)
                 m_tgt = re.search(r'const target = "([^"]+)"', text)
+                set_ck = hdrs_c.get("Set-Cookie") or hdrs_c.get("set-cookie") or ""
+                issued_ck = set_ck.split(";", 1)[0] if "guard_sid=" in set_ck else sid_cookie(f"curl{i}")
                 if m_tok and m_tgt:
                     t0 = time.perf_counter()
                     nonce = solve_pow(m_tok.group(1), m_tgt.group(1))
@@ -143,7 +153,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
                         f"{target_url}/__ghp/solve",
                         method="POST",
                         headers={
-                            "Cookie": f"guard_sid=curl{i}",
+                            "Cookie": issued_ck,
                             "x-guard-challenge": m_tok.group(1),
                             "x-guard-nonce": nonce,
                         },
@@ -165,7 +175,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     for i in range(flood_count):
         code, _, data, ms = http_req(
             f"{target_url}/article",
-            headers={"User-Agent": "curl/8.4.0", "Cookie": f"guard_sid=flood{i}"},
+            headers={"User-Agent": "curl/8.4.0", "Cookie": sid_cookie(f"flood{i}")},
             ctx=ctx,
         )
         flood_lats.append(ms)
@@ -185,10 +195,11 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     detected = 0
     for i in range(rounds):
         sid = f"headless{i}"
+        ck = sid_cookie(sid)
         http_req(
             f"{target_url}/__ghp/beacon/p{i:016x}",
             method="POST",
-            headers={"Cookie": f"guard_sid={sid}", "Content-Type": "application/json"},
+            headers={"Cookie": ck, "Content-Type": "application/json"},
             body=b'{"wd":true,"hl":true,"pl":true,"zs":false,"el":12,"rf":2,"hd":false}',
             ctx=ctx,
         )
@@ -198,7 +209,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
                 "User-Agent": BROWSER_UA,
                 "Accept-Language": "en-US",
                 "Sec-Fetch-Mode": "navigate",
-                "Cookie": f"guard_sid={sid}",
+                "Cookie": ck,
             },
             ctx=ctx,
         )
@@ -223,10 +234,11 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     clk_det = 0
     for i in range(rounds):
         sid = f"clkbot{i}"
+        ck = sid_cookie(sid)
         http_req(
             f"{target_url}/__ghp/beacon/pclk{i:012x}",
             method="POST",
-            headers={"Cookie": f"guard_sid={sid}", "Content-Type": "application/json"},
+            headers={"Cookie": ck, "Content-Type": "application/json"},
             body=b'{"wd":false,"hl":false,"pl":false,"zs":false,"el":300,"rf":0,"hd":false}',
             ctx=ctx,
         )
@@ -236,7 +248,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
                 "User-Agent": BROWSER_UA,
                 "Accept-Language": "en-US",
                 "Sec-Fetch-Mode": "navigate",
-                "Cookie": f"guard_sid={sid}",
+                "Cookie": ck,
             },
             ctx=ctx,
         )
@@ -259,9 +271,10 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     trapped_and_escalated = 0
     for i in range(rounds):
         sid = f"crawler{i}"
+        ck = sid_cookie(sid)
         c1, _, d1, ms1 = http_req(
             f"{target_url}/__ghp/labyrinth/idx-lab{i}",
-            headers={"Cookie": f"guard_sid={sid}"},
+            headers={"Cookie": ck},
             ctx=ctx,
         )
         lats.append(ms1)
@@ -272,7 +285,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
                 "User-Agent": BROWSER_UA,
                 "Accept-Language": "en-US",
                 "Sec-Fetch-Mode": "navigate",
-                "Cookie": f"guard_sid={sid}",
+                "Cookie": ck,
             },
             ctx=ctx,
         )
@@ -291,9 +304,10 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
 
     # 8) Watermark leak attribution (strip all hidden divs, verify /decode still attributes session!)
     sid = "leaker42"
+    ck_leak = sid_cookie(sid)
     http_req(
         f"{target_url}/__ghp/labyrinth/idx-wm",
-        headers={"Cookie": f"guard_sid={sid}"},
+        headers={"Cookie": ck_leak},
         ctx=ctx,
     )
     _, _, t_data, t_ms = http_req(
@@ -301,7 +315,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         headers={
             "User-Agent": BROWSER_UA,
             "Sec-Fetch-Mode": "navigate",
-            "Cookie": f"guard_sid={sid}",
+            "Cookie": ck_leak,
         },
         ctx=ctx,
     )

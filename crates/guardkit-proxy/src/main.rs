@@ -23,6 +23,7 @@ fn usage_text() -> &'static str {
      \x20 --state-file PATH           Persist sessions, credits, mandate usage & MCP pins across restarts (flushed every 30s & on Ctrl+C)\n\
      \x20 --log-json                  Emit one structured JSON log line to stdout per handled request\n\
      \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
+     \x20 --strict-secrets            Refuse to start on non-loopback interfaces with default crypto secrets (or env GUARDKIT_STRICT_SECRETS=1)\n\
      \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
      \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries\n\
      \x20 --keygen                    Generate a fresh Ed25519 keypair (JSON) for agent mandates\n\
@@ -43,6 +44,9 @@ fn main() {
     let mut state_file: Option<String> = None;
     let mut log_json = false;
     let mut trust_proxy = false;
+    let mut strict_secrets = std::env::var("GUARDKIT_STRICT_SECRETS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let mut decode_text: Option<String> = None;
     let mut decode_file: Option<String> = None;
     let mut keygen = false;
@@ -101,6 +105,7 @@ fn main() {
             }
             "--log-json" => log_json = true,
             "--trust-proxy" => trust_proxy = true,
+            "--strict-secrets" => strict_secrets = true,
             "--decode-watermark" => {
                 decode_text = Some(it.next().unwrap_or_else(|| {
                     eprintln!("error: --decode-watermark requires a value");
@@ -234,6 +239,23 @@ fn main() {
         eprintln!("error: invalid --listen address '{listen}': {e}");
         std::process::exit(2);
     });
+
+    if !addr.ip().is_loopback() {
+        let default_secrets = core.config().default_secret_warnings();
+        if !default_secrets.is_empty() {
+            let joined = default_secrets.join(", ");
+            if strict_secrets {
+                eprintln!(
+                    "error: refusing to bind public address {addr} with built-in default secrets: {joined} (override them in --config)"
+                );
+                std::process::exit(2);
+            } else {
+                eprintln!(
+                    "SECURITY WARNING: binding non-loopback address {addr} with default secrets: {joined} (override in --config or pass --strict-secrets to enforce)"
+                );
+            }
+        }
+    }
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
 

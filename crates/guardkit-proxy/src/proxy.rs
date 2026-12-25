@@ -581,6 +581,7 @@ async fn handle(
         let (mcp_resp, mcp_tool) = handle_mcp_request(
             req,
             peer,
+            &ip,
             tls_meta,
             &verdict,
             verified_agent_header.as_deref(),
@@ -1094,11 +1095,11 @@ fn challenge_response(
     let (effective_sid, set_cookie) = if sid.starts_with("ck:") {
         (sid.to_string(), None)
     } else {
-        let cookie_val = guardkit_core::random_hex(12);
+        let (ck_sid, signed_val) = core.mint_session_cookie();
         (
-            format!("ck:{cookie_val}"),
+            ck_sid,
             Some(format!(
-                "guard_sid={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+                "guard_sid={signed_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
             )),
         )
     };
@@ -1625,6 +1626,7 @@ async fn handle_admin(
 async fn handle_mcp_request(
     req: Request<Incoming>,
     peer: SocketAddr,
+    client_ip_str: &str,
     tls_meta: Option<&ConnTlsMeta>,
     verdict: &guardkit_core::Verdict,
     verified_agent: Option<&str>,
@@ -1652,11 +1654,20 @@ async fn handle_mcp_request(
         }
     };
 
-    let (rpc_method, rpc_id, tool_name) = match h.core.inspect_mcp_request(
+    let mcp_method_hdr = parts
+        .headers
+        .get("mcp-method")
+        .and_then(|v| v.to_str().ok());
+    let mcp_name_hdr = parts.headers.get("mcp-name").and_then(|v| v.to_str().ok());
+
+    let (rpc_method, rpc_id, tool_name) = match h.core.inspect_mcp_request_ex(
         &path,
         &req_bytes,
         &verdict.session_id,
+        Some(client_ip_str),
         verified_agent,
+        mcp_method_hdr,
+        mcp_name_hdr,
     ) {
         guardkit_core::mcp::McpRequestOutcome::Allow {
             rpc_method,
@@ -1761,23 +1772,45 @@ async fn handle_mcp_request(
         }
     }
 
-    // For `tools/list`, inspect upstream response for Tool Poisoning & SHA-256 pin mismatches!
+    // For `tools/list`, inspect upstream response (both JSON and Streamable HTTP SSE)
+    // for Tool Poisoning & SHA-256 pin mismatches!
     if rpc_method == "tools/list" {
-        let res_bytes = match res_body.collect().await {
-            Ok(col) => col.to_bytes(),
-            Err(_) => {
+        let max_res = cfg.mcp.max_body_bytes.saturating_mul(4).max(256 * 1024);
+        let res_bytes = match collect_limited(res_body, max_res).await {
+            Ok(b) => b,
+            Err(BodyReadError::TooLarge) => {
+                return (
+                    plain_response(
+                        StatusCode::BAD_GATEWAY,
+                        "Upstream MCP tools/list response too large",
+                    ),
+                    tool_name,
+                )
+            }
+            Err(BodyReadError::Io) => {
                 return (
                     plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                     tool_name,
                 )
             }
         };
+        let is_sse = res_parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+            .unwrap_or(false);
+        let inspect_out = if is_sse {
+            h.core
+                .inspect_mcp_tools_list_sse(&path, &res_bytes, &verdict.session_id)
+        } else {
+            h.core
+                .inspect_mcp_tools_list(&path, &res_bytes, &verdict.session_id)
+        };
         if let guardkit_core::mcp::McpResponseOutcome::Poisoned {
             tool_name: poisoned_tool,
             reason,
-        } = h
-            .core
-            .inspect_mcp_tools_list(&path, &res_bytes, &verdict.session_id)
+        } = inspect_out
         {
             let err_json = guardkit_core::mcp::jsonrpc_error_body(
                 &rpc_id,

@@ -28,6 +28,9 @@
     "watermark": true,
     "watermark_secret": "guardkit-lab-secret-2026"
   },
+  "store": {
+    "session_secret": "guardkit-lab-session-2026"
+  },
   "labyrinth": {
     "enabled": true,
     "links_per_page": 5,

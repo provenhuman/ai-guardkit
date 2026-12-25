@@ -33,6 +33,37 @@ pub fn sha256hex(s: &str) -> String {
     h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// Standard RFC 2104 HMAC-SHA256 returning lowercase 64-char hex.
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -236,6 +267,9 @@ impl Default for TarpitCfg {
     }
 }
 
+pub const DEFAULT_WATERMARK_SECRET: &str = "guardkit-default-wm-key";
+pub const DEFAULT_SESSION_SECRET: &str = "guardkit-default-session-key";
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct StoreCfg {
@@ -247,11 +281,18 @@ pub struct StoreCfg {
     pub max_sessions: usize,
     #[serde(default = "mchal")]
     pub max_challenges: usize,
+    /// HMAC-SHA256 secret used to sign `guard_sid` session cookies so clients cannot forge session IDs.
+    #[serde(default = "ssec")]
+    pub session_secret: String,
+    /// Trust inbound `X-Guard-Session` header (disabled by default; enable only behind a trusted internal adapter).
+    #[serde(default)]
+    pub trust_session_header: bool,
 }
 fn sttl() -> u64 { 3600 }
 fn cttl() -> u64 { 300 }
 fn msess() -> usize { 10_000 }
 fn mchal() -> usize { 10_000 }
+fn ssec() -> String { DEFAULT_SESSION_SECRET.into() }
 impl Default for StoreCfg {
     fn default() -> Self {
         Self {
@@ -259,6 +300,8 @@ impl Default for StoreCfg {
             challenge_ttl_s: 300,
             max_sessions: 10_000,
             max_challenges: 10_000,
+            session_secret: ssec(),
+            trust_session_header: false,
         }
     }
 }
@@ -296,6 +339,23 @@ impl Config {
     /// Strict JSON parser that surfaces syntax/type errors instead of silently using defaults.
     pub fn try_from_json(s: &str) -> Result<Config, serde_json::Error> {
         serde_json::from_str(s)
+    }
+
+    /// Return config field names that are still set to built-in default cryptographic secrets.
+    pub fn default_secret_warnings(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.store.session_secret == DEFAULT_SESSION_SECRET {
+            out.push("store.session_secret");
+        }
+        if self.traps.watermark && self.traps.watermark_secret == DEFAULT_WATERMARK_SECRET {
+            out.push("traps.watermark_secret");
+        }
+        if self.paywall.enabled
+            && self.paywall.receipt_secret == paywall::DEFAULT_PAYWALL_SECRET
+        {
+            out.push("paywall.receipt_secret");
+        }
+        out
     }
 
     /// Normalized honeypot prefix (always starts with '/', no trailing '/').
@@ -681,10 +741,31 @@ impl GuardCore {
         sid: &str,
         verified_agent: Option<&str>,
     ) -> mcp::McpRequestOutcome {
+        self.inspect_mcp_request_ex(path, body, sid, None, verified_agent, None, None)
+    }
+
+    /// Inspect an inbound MCP JSON-RPC 2.0 request with full client IP and MCP 2026-07-28 headers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_mcp_request_ex(
+        &self,
+        path: &str,
+        body: &[u8],
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+        mcp_method_hdr: Option<&str>,
+        mcp_name_hdr: Option<&str>,
+    ) -> mcp::McpRequestOutcome {
         let cfg = self.config();
-        let out = self
-            .lock_mcp()
-            .inspect_request(&cfg.mcp, body, sid, verified_agent);
+        let out = self.lock_mcp().inspect_request_with_context(
+            &cfg.mcp,
+            body,
+            sid,
+            client_ip,
+            verified_agent,
+            mcp_method_hdr,
+            mcp_name_hdr,
+        );
         match &out {
             mcp::McpRequestOutcome::Allow {
                 rpc_method,
@@ -726,12 +807,37 @@ impl GuardCore {
         out
     }
 
-    /// Inspect an outbound MCP `tools/list` response for Tool Poisoning & rug-pulls.
+    /// Inspect an outbound MCP `tools/list` response (JSON) for Tool Poisoning & rug-pulls.
     pub fn inspect_mcp_tools_list(&self, path: &str, body: &[u8], sid: &str) -> mcp::McpResponseOutcome {
         let cfg = self.config();
         let out = self
             .lock_mcp()
             .inspect_tools_list_response(&cfg.mcp, body);
+        self.record_mcp_response_outcome(path, sid, &out);
+        out
+    }
+
+    /// Inspect an outbound MCP `tools/list` Streamable HTTP SSE (`text/event-stream`) response.
+    pub fn inspect_mcp_tools_list_sse(
+        &self,
+        path: &str,
+        sse_body: &[u8],
+        sid: &str,
+    ) -> mcp::McpResponseOutcome {
+        let cfg = self.config();
+        let out = self
+            .lock_mcp()
+            .inspect_tools_list_sse(&cfg.mcp, sse_body);
+        self.record_mcp_response_outcome(path, sid, &out);
+        out
+    }
+
+    fn record_mcp_response_outcome(
+        &self,
+        path: &str,
+        sid: &str,
+        out: &mcp::McpResponseOutcome,
+    ) {
         if let mcp::McpResponseOutcome::Poisoned {
             ref tool_name,
             reason,
@@ -750,7 +856,6 @@ impl GuardCore {
                 Some(format!("tool:{tool_name}")),
             );
         }
-        out
     }
 
     /// Evaluate HTTP 402 payment headers / prepaid credits, updating stats & audit chain.
@@ -1113,24 +1218,63 @@ impl GuardCore {
         self.lock().sessions.get(sid).cloned()
     }
 
+    /// Sign a raw session ID using HMAC-SHA256 (`<raw>.<mac24>`) for the `guard_sid` cookie.
+    pub fn sign_session_id(&self, raw_id: &str) -> String {
+        let secret = self.config().store.session_secret.clone();
+        let mac = hmac_sha256_hex(secret.as_bytes(), format!("gk-sid|{raw_id}").as_bytes());
+        format!("{raw_id}.{}", &mac[..24])
+    }
+
+    /// Mint a fresh random signed `guard_sid` cookie value and its canonical `ck:<raw>` sid.
+    pub fn mint_session_cookie(&self) -> (String, String) {
+        let raw = random_hex(12);
+        let signed = self.sign_session_id(&raw);
+        (format!("ck:{raw}"), signed)
+    }
+
+    /// Verify a `guard_sid` cookie value (`<raw>.<mac24>`). Returns `Some(raw)` only on valid HMAC.
+    pub fn verify_session_cookie(&self, cookie_val: &str) -> Option<String> {
+        let (raw, mac) = cookie_val.rsplit_once('.')?;
+        if raw.is_empty()
+            || raw.len() > 64
+            || mac.len() != 24
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        let secret = self.config().store.session_secret.clone();
+        let expected = hmac_sha256_hex(secret.as_bytes(), format!("gk-sid|{raw}").as_bytes());
+        if obs::constant_time_eq(mac.as_bytes(), &expected.as_bytes()[..24]) {
+            Some(raw.to_string())
+        } else {
+            None
+        }
+    }
+
     pub fn resolve_sid(&self, ctx: &Ctx<'_>) -> String {
         if let Some(s) = ctx.session {
             return s.to_string();
         }
         if let Some(ck) = header_ci(ctx.headers, "cookie") {
-            if let Some(m) = ck
+            if let Some(raw_val) = ck
                 .split(';')
                 .find_map(|p| p.trim().strip_prefix("guard_sid="))
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
             {
-                return format!("ck:{m}");
+                if let Some(verified_id) = self.verify_session_cookie(raw_val) {
+                    return format!("ck:{verified_id}");
+                }
             }
         }
-        if let Some(x) = header_ci(ctx.headers, "x-guard-session") {
-            let trimmed = x.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
+        if self.config().store.trust_session_header {
+            if let Some(x) = header_ci(ctx.headers, "x-guard-session") {
+                let trimmed = x.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
             }
         }
         let h = sha256hex(ctx.ip);
@@ -1893,8 +2037,9 @@ mod tests {
     #[test]
     fn sid_resolution() {
         let core = GuardCore::new(None);
+        let signed = core.sign_session_id("abc123");
         let mut h = HashMap::new();
-        h.insert("cookie".into(), "guard_sid=abc123; other=x".into());
+        h.insert("cookie".into(), format!("guard_sid={signed}; other=x"));
         let ctx = Ctx {
             headers: &h,
             method: "GET",
@@ -1917,6 +2062,22 @@ mod tests {
             path: None,
         };
         assert_eq!(core.resolve_sid(&ctx2), "ck:abc123");
+
+        // Unsigned / forged guard_sid cookie and untrusted x-guard-session MUST fall back to IP hash
+        let mut forged = HashMap::new();
+        forged.insert("cookie".into(), "guard_sid=forged-by-attacker".into());
+        forged.insert("x-guard-session".into(), "attacker-session".into());
+        let ctx3 = Ctx {
+            headers: &forged,
+            method: "GET",
+            ua: "x",
+            ip: "1.2.3.4",
+            session: None,
+            ja3_browser: None,
+            ja4: None,
+            path: None,
+        };
+        assert!(core.resolve_sid(&ctx3).starts_with("ip:"));
     }
 
     #[test]

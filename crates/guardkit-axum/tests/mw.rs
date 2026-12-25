@@ -184,9 +184,10 @@ fn labyrinth_serves_synthetic_page_and_escalates_session() {
     cfg.labyrinth.delay_ms = 0; // fast test
     let svc = mk(GuardCore::new(Some(cfg)));
 
+    let c_crawler = format!("guard_sid={}", svc.core().sign_session_id("crawler1"));
     let lab = run(
         &svc,
-        get("/__ghp/labyrinth/idx-seed1", &[("cookie", "guard_sid=crawler1")]),
+        get("/__ghp/labyrinth/idx-seed1", &[("cookie", &c_crawler)]),
     );
     assert_eq!(lab.status().as_u16(), 200);
     assert_eq!(
@@ -208,7 +209,7 @@ fn labyrinth_serves_synthetic_page_and_escalates_session() {
                 ("user-agent", "Mozilla/5.0 Chrome/126.0"),
                 ("accept-language", "en-US"),
                 ("sec-fetch-mode", "navigate"),
-                ("cookie", "guard_sid=crawler1"),
+                ("cookie", &c_crawler),
             ],
         ),
     );
@@ -223,13 +224,14 @@ fn beacon_telemetry_flags_webdriver_headless_agent() {
     cfg.thresholds.block = 45;
     let svc = mk(GuardCore::new(Some(cfg)));
 
+    let c_pw = format!("guard_sid={}", svc.core().sign_session_id("pw1"));
     let b = run(
         &svc,
         post(
             "/__ghp/beacon/ptok9",
             vec![],
             &[
-                ("cookie", "guard_sid=pw1"),
+                ("cookie", &c_pw),
                 ("x-guard-telemetry", r#"{"wd":true,"hl":false,"pl":false,"zs":false}"#),
             ],
         ),
@@ -245,7 +247,7 @@ fn beacon_telemetry_flags_webdriver_headless_agent() {
                 ("user-agent", "Mozilla/5.0 Chrome/126.0"),
                 ("accept-language", "en-US"),
                 ("sec-fetch-mode", "navigate"),
-                ("cookie", "guard_sid=pw1"),
+                ("cookie", &c_pw),
             ],
         ),
     );
@@ -267,9 +269,10 @@ fn probe_hit_without_beacon_escalates_and_beacon_clears_it() {
     let svc = mk(core.clone());
 
     // Record probe hit via route
+    let c_bot = format!("guard_sid={}", core.sign_session_id("bot1"));
     let probe_resp = run(
         &svc,
-        get("/__ghp/probe/ptok-1", &[("cookie", "guard_sid=bot1")]),
+        get("/__ghp/probe/ptok-1", &[("cookie", &c_bot)]),
     );
     assert_eq!(probe_resp.status().as_u16(), 200);
     assert_eq!(
@@ -291,7 +294,7 @@ fn probe_hit_without_beacon_escalates_and_beacon_clears_it() {
         ("user-agent", "Mozilla/5.0 Chrome/126.0"),
         ("accept-language", "en-US"),
         ("sec-fetch-mode", "navigate"),
-        ("cookie", "guard_sid=bot1"),
+        ("cookie", c_bot.as_str()),
     ];
     let resp_challenged = run(&svc, get("/", &browser_headers));
     assert!(body_string(resp_challenged).contains("data-gk-challenge"));
@@ -302,7 +305,7 @@ fn probe_hit_without_beacon_escalates_and_beacon_clears_it() {
         post(
             "/__ghp/beacon/ptok-1",
             vec![],
-            &[("cookie", "guard_sid=bot1")],
+            &[("cookie", c_bot.as_str())],
         ),
     );
     assert_eq!(beacon_resp.status().as_u16(), 204);
@@ -326,6 +329,7 @@ fn solve_verifies_pow_and_grants_grace() {
         }
     }
     let nonce = found.expect("nonce found");
+    let c_solver = format!("guard_sid={}", svc.core().sign_session_id("solver1"));
     let resp = run(
         &svc,
         post(
@@ -334,7 +338,7 @@ fn solve_verifies_pow_and_grants_grace() {
             &[
                 ("x-guard-challenge", &tok),
                 ("x-guard-nonce", &nonce),
-                ("cookie", "guard_sid=solver1"),
+                ("cookie", &c_solver),
             ],
         ),
     );
@@ -346,7 +350,7 @@ fn solve_verifies_pow_and_grants_grace() {
         &svc,
         get(
             "/",
-            &[("user-agent", "curl/8.4.0"), ("cookie", "guard_sid=solver1")],
+            &[("user-agent", "curl/8.4.0"), ("cookie", &c_solver)],
         ),
     );
     assert_eq!(next.status().as_u16(), 200);

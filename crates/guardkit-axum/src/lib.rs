@@ -472,15 +472,15 @@ fn challenge_response(
     sid: &str,
     redirect_path: &str,
 ) -> HResponse<BoxBody> {
-    // Issue a stable cookie session if the client doesn't have one yet.
+    // Issue a stable HMAC-signed cookie session if the client doesn't have one yet.
     let (effective_sid, set_cookie) = if sid.starts_with("ck:") {
         (sid.to_string(), None)
     } else {
-        let cookie_val = guardkit_core::random_hex(12);
+        let (ck_sid, signed_val) = core.mint_session_cookie();
         (
-            format!("ck:{cookie_val}"),
+            ck_sid,
             Some(format!(
-                "guard_sid={cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+                "guard_sid={signed_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
             )),
         )
     };

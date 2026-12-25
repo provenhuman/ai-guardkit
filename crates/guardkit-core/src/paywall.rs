@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::allowlist::path_matches_any;
 use crate::web_bot_auth::{base64_std_encode, base64url_decode, base64url_encode};
-use crate::{now_s, sha256hex};
+use crate::{hmac_sha256_hex, now_s};
 
 const MAX_REPLAY_RECEIPTS: usize = 8192;
+pub const DEFAULT_PAYWALL_SECRET: &str = "guardkit-paywall-secret";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -54,7 +55,7 @@ impl Default for PaywallCfg {
                 "/.well-known/*".into(),
             ],
             protected_paths: Vec::new(),
-            receipt_secret: "guardkit-paywall-secret".to_string(),
+            receipt_secret: DEFAULT_PAYWALL_SECRET.to_string(),
             trigger_score: None,
         }
     }
@@ -321,10 +322,10 @@ fn receipt_mac(
     nonce: &str,
     secret: &str,
 ) -> String {
-    // Unambiguous JSON tuple prevents delimiter-injection collisions across fields.
-    let canonical = serde_json::json!(["x402v2", secret, payer, resource, amount, exp_s, nonce])
+    // Standard RFC 2104 HMAC-SHA256 over an unambiguous JSON tuple.
+    let canonical = serde_json::json!(["x402v2", payer, resource, amount, exp_s, nonce])
         .to_string();
-    sha256hex(&canonical)[..32].to_string()
+    hmac_sha256_hex(secret.as_bytes(), canonical.as_bytes())[..32].to_string()
 }
 
 fn amount_sufficient(paid: &str, required: &str) -> bool {

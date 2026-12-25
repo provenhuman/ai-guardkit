@@ -49,15 +49,15 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [ ] **M** e2e tests: notice injection, interstitial + PoW, consent cookie, audit row, misrepresentation escalation, crawler exemptions, machine headers.
 
 ### Security hardening
-- [ ] **M** Session identity hardening. Right now the client controls `guard_sid` and `x-guard-session`. Rotating them resets per-session MCP and mandate quotas and evades scoring history. To fix:
+- [x] **M** Session identity hardening. Right now the client controls `guard_sid` and `x-guard-session`. Rotating them resets per-session MCP and mandate quotas and evades scoring history. To fix:
   - issue HMAC-signed session cookies;
   - ignore `x-guard-session` unless it comes from a trusted adapter;
   - add per-IP / per-agent quotas alongside per-session ones.
-- [ ] **M** MCP spec `2026-07-28` _(verify)_:
+- [x] **M** MCP spec `2026-07-28` _(verify)_:
   - reject requests whose `Mcp-Method` / `Mcp-Name` headers disagree with the JSON-RPC body (header/body smuggling);
   - support stateless transport without `Mcp-Session-Id`.
-- [ ] **M** MCP Streamable HTTP: inspect `text/event-stream` (SSE) responses. Today `tools/list` poisoning and pin checks only run on buffered JSON.
-- [ ] **S** Startup warning or hard failure when the default `traps.watermark_secret` or `paywall.receipt_secret` is used with a non-loopback `--listen`.
+- [x] **M** MCP Streamable HTTP: inspect `text/event-stream` (SSE) responses. Today `tools/list` poisoning and pin checks only run on buffered JSON.
+- [x] **S** Startup warning or hard failure when the default `traps.watermark_secret` or `paywall.receipt_secret` is used with a non-loopback `--listen`.
 
 ### Network & operations
 - [ ] **M** HTTPS upstream support (`hyper-rustls` connector, SNI, CA bundle, optional mTLS).

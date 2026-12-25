@@ -112,11 +112,21 @@ async fn spawn_mock_upstream() -> SocketAddr {
                                         })
                                         .to_string()
                                     };
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header(header::CONTENT_TYPE, "application/json")
-                                        .body(Full::new(Bytes::from(resp_json)))
-                                        .unwrap()
+                                    if query.contains("sse=1") {
+                                        let sse_payload =
+                                            format!("event: message\ndata: {resp_json}\n\n");
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(header::CONTENT_TYPE, "text/event-stream")
+                                            .body(Full::new(Bytes::from(sse_payload)))
+                                            .unwrap()
+                                    } else {
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(header::CONTENT_TYPE, "application/json")
+                                            .body(Full::new(Bytes::from(resp_json)))
+                                            .unwrap()
+                                    }
                                 }
                                 _ => Response::builder()
                                     .status(StatusCode::OK)
@@ -321,9 +331,10 @@ async fn proxy_labyrinth_and_beacon_telemetry_end_to_end() {
     let client = http_client();
 
     // 1) Bot follows hidden labyrinth link -> receives synthetic page with watermark + child links
+    let c_scraper = format!("guard_sid={}", core.sign_session_id("scraper77"));
     let lab_req = Request::builder()
         .uri(format!("http://{proxy_addr}/__ghp/labyrinth/idx-e2e"))
-        .header(header::COOKIE, "guard_sid=scraper77")
+        .header(header::COOKIE, &c_scraper)
         .body(Full::new(Bytes::new()))
         .unwrap();
     let lab_res = client.request(lab_req).await.unwrap();
@@ -344,7 +355,7 @@ async fn proxy_labyrinth_and_beacon_telemetry_end_to_end() {
     let beacon_req = Request::builder()
         .method("POST")
         .uri(format!("http://{proxy_addr}/__ghp/beacon/ptok77"))
-        .header(header::COOKIE, "guard_sid=scraper77")
+        .header(header::COOKIE, &c_scraper)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(
             r#"{"wd":true,"hl":false,"pl":false,"zs":false}"#,
@@ -359,7 +370,7 @@ async fn proxy_labyrinth_and_beacon_telemetry_end_to_end() {
         .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
         .header(header::ACCEPT_LANGUAGE, "en-US")
         .header("sec-fetch-mode", "navigate")
-        .header(header::COOKIE, "guard_sid=scraper77")
+        .header(header::COOKIE, &c_scraper)
         .body(Full::new(Bytes::new()))
         .unwrap();
     let next_res = client.request(next_req).await.unwrap();
@@ -414,12 +425,13 @@ async fn proxy_allowlist_and_admin_endpoints_work() {
     assert_eq!(hz.status(), StatusCode::OK);
 
     // 2) Curl hits /html -> gets trapped with watermark
+    let c_leak = format!("guard_sid={}", core.sign_session_id("leak99"));
     let trapped = client
         .request(
             Request::builder()
                 .uri(format!("http://{proxy_addr}/html"))
                 .header(header::USER_AGENT, "curl/8.4.0")
-                .header(header::COOKIE, "guard_sid=leak99")
+                .header(header::COOKIE, &c_leak)
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -495,12 +507,13 @@ async fn proxy_streams_and_injects_traps_into_3mib_html() {
     let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
     let client = http_client();
 
+    let c_stream = format!("guard_sid={}", core.sign_session_id("stream3mb"));
     let res = client
         .request(
             Request::builder()
                 .uri(format!("http://{proxy_addr}/huge-html"))
                 .header(header::USER_AGENT, "curl/8.4.0")
-                .header(header::COOKIE, "guard_sid=stream3mb")
+                .header(header::COOKIE, &c_stream)
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -548,12 +561,14 @@ async fn proxy_cross_surface_and_admin_state_sync() {
     let client = http_client();
 
     // 1) Session A fetches /html on Node 1 -> receives labyrinth link
+    let c_origin_a = format!("guard_sid={}", core1.sign_session_id("originA"));
+    let c_rotated_b = format!("guard_sid={}", core1.sign_session_id("rotatedB"));
     let res = client
         .request(
             Request::builder()
                 .uri(format!("http://{proxy1_addr}/html"))
                 .header(header::USER_AGENT, "curl/8.4.0")
-                .header(header::COOKIE, "guard_sid=originA")
+                .header(header::COOKIE, &c_origin_a)
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -570,7 +585,7 @@ async fn proxy_cross_surface_and_admin_state_sync() {
         .request(
             Request::builder()
                 .uri(format!("http://{proxy1_addr}/__ghp/labyrinth/{seed}"))
-                .header(header::COOKIE, "guard_sid=rotatedB")
+                .header(header::COOKIE, &c_rotated_b)
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -609,7 +624,7 @@ async fn proxy_cross_surface_and_admin_state_sync() {
                 .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
                 .header(header::ACCEPT_LANGUAGE, "en-US")
                 .header("sec-fetch-mode", "navigate")
-                .header(header::COOKIE, "guard_sid=originA")
+                .header(header::COOKIE, &c_origin_a)
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -980,6 +995,8 @@ async fn proxy_mcp_security_gateway_allowlist_and_rugpull_pin_detection() {
     let mut cfg = Config::default();
     cfg.mcp.enabled = true;
     cfg.mcp.allowed_tools = vec!["weather".into()];
+    cfg.mcp.max_calls_per_session = 10;
+    cfg.mcp.max_calls_per_ip = 2;
     cfg.allowlist.paths.push("/mcp".into()); // skip browser heuristics on machine-to-machine MCP
     let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
 
@@ -1057,6 +1074,76 @@ async fn proxy_mcp_security_gateway_allowlist_and_rugpull_pin_detection() {
         "tool_definition_pin_mismatch"
     );
 
+    // 4b) Upstream rug-pull delivered over Streamable HTTP SSE (`text/event-stream`) ALSO blocked!
+    let r4_sse = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp?sse=1&rugpull=1"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(list_req)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4_sse.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        r4_sse.headers().get("x-guard-reason").unwrap().to_str().unwrap(),
+        "tool_definition_pin_mismatch"
+    );
+
+    // 4c) MCP 2026-07-28 header/body smuggling (`Mcp-Method: tools/list` with body `tools/call`) blocked!
+    let r_smug = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("mcp-method", "tools/list")
+                .body(Full::new(Bytes::from_static(call_ok)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_smug.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        r_smug.headers().get("x-guard-reason").unwrap().to_str().unwrap(),
+        "mcp_header_method_mismatch"
+    );
+
+    // 4d) Rotating forged cookies cannot reset per-IP MCP quota (max_calls_per_ip = 2 -> 2nd OK, 3rd -> 429!)
+    let r_call2 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, "guard_sid=forged-rot-1")
+                .body(Full::new(Bytes::from_static(call_ok)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_call2.status(), StatusCode::OK);
+
+    let r_call3 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, "guard_sid=forged-rot-2")
+                .body(Full::new(Bytes::from_static(call_ok)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_call3.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        r_call3.headers().get("x-guard-reason").unwrap().to_str().unwrap(),
+        "mcp_ip_quota_exceeded"
+    );
+
     // 5) Admin `/mcp/pins` exposes pinned tool hash and `/stats` counts MCP events
     let pins_res = client
         .request(
@@ -1070,9 +1157,9 @@ async fn proxy_mcp_security_gateway_allowlist_and_rugpull_pin_detection() {
     let pins_json: serde_json::Value =
         serde_json::from_slice(&pins_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(pins_json[0]["name"], "weather");
-    assert_eq!(core.stats_snapshot().mcp_calls_allowed, 1);
-    assert_eq!(core.stats_snapshot().mcp_calls_blocked, 1);
-    assert_eq!(core.stats_snapshot().mcp_poisoning_detected, 1);
+    assert_eq!(core.stats_snapshot().mcp_calls_allowed, 2);
+    assert_eq!(core.stats_snapshot().mcp_calls_blocked, 3);
+    assert_eq!(core.stats_snapshot().mcp_poisoning_detected, 2);
 }
 
 #[tokio::test]
