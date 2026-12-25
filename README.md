@@ -4,9 +4,9 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 
-**Self-hosted Rust reverse proxy and middleware for active defense against AI scrapers, headless crawlers, and autonomous browser agents.**
+**Self-hosted Rust AI Gateway, reverse proxy, and middleware for verified agent delegation and active defense against AI scrapers, headless crawlers, and autonomous browser agents.**
 
-`ai-guardkit` packs TLS **FoxIO JA4** fingerprinting, adaptive multi-signal scoring, SHA-256 Proof-of-Work, **O(1)-memory streaming HTML deception**, a **deterministic AI labyrinth**, **headless browser JS telemetry**, and **signed zero-width leak watermarking** into a single static binary — with zero external database dependencies and no cloud vendor lock-in.
+`ai-guardkit` packs **Ed25519 agent mandates with quotas and a hash-chained audit log**, TLS **FoxIO JA4 + HTTP/2 ALPN** fingerprinting, adaptive multi-signal scoring with honest `unknowns`, SHA-256 Proof-of-Work, **O(1)-memory streaming HTML deception**, a **deterministic AI labyrinth**, **two-channel JS clock/rAF telemetry**, and **signed zero-width leak watermarking** into a single static binary — with zero external database dependencies and no cloud vendor lock-in.
 
 ---
 
@@ -17,13 +17,15 @@ Most anti-scraper tools cover only a single layer:
 | Capability | Anubis | Iocaine / Nepenthes | Cloudflare AI Labyrinth | **ai-guardkit** |
 |---|:---:|:---:|:---:|:---:|
 | Self-hosted single binary (no vendor lock-in) | Yes | Yes | No | **Yes** |
-| Owns TLS listener + **FoxIO JA4** fingerprinting | No | No | Yes | **Yes** |
+| Owns TLS listener + **FoxIO JA4** + **HTTP/2 ALPN** | No | No | Yes | **Yes** |
+| Ed25519 signed **agent mandates**, quotas & tamper-evident audit | No | No | Web Bot Auth | **Yes** |
 | Graduated action matrix (`warn → tarpit → PoW → trap → block`) | PoW / block | Tarpit only | Labyrinth / block | **Yes** |
 | Streaming HTML trap injection (no page-size cap) | — | — | Edge | **Yes** |
 | Deterministic zero-RAM AI labyrinth | No | Yes | Yes | **Yes** |
-| Headless / `webdriver` JS behavioral telemetry | Partial | No | Yes | **Yes** |
+| Two-channel JS clock/rAF + headless telemetry | Partial | No | Yes | **Yes** |
 | Signed visible-prose watermarking + leak attribution | No | No | No | **Yes** |
 | Cross-surface IP-rotation correlation + multi-node `/sync` | No | No | Global | **Yes** |
+| Offline what-if policy replay (`/replay`) | No | No | No | **Yes** |
 
 ---
 
@@ -57,6 +59,8 @@ Most anti-scraper tools cover only a single layer:
 | [`guardkit-core`](crates/guardkit-core) | Pure-Rust, I/O-free detection engine: FoxIO JA4 parser & classifier, allowlists (IP/CIDR/path/UA), scoring matrix, PoW, `HtmlStreamInjector`, signed zero-width watermark codec, deterministic AI labyrinth, cross-surface state & Prometheus/JSON metrics. |
 | [`guardkit-proxy`](crates/guardkit-proxy) | Standalone `guardkit` reverse proxy (`hyper 1.x`, `tokio`, `rustls` + `tokio-rustls`) with streaming HTML injection, admin/observability server, atomic `--state-file` persistence, and `--decode-watermark` CLI. |
 | [`guardkit-axum`](crates/guardkit-axum) | Tower/Axum middleware adapter for embedding `guardkit-core` directly inside Rust web services. |
+| [`adapters/python`](adapters/python/guardkit_adapter.py) | Zero-dependency Python adapters for WSGI/Flask (`GuardKitWSGI`), Django (`GuardKitDjangoMiddleware`), and ASGI/FastAPI (`GuardKitASGI`). |
+| [`adapters/node`](adapters/node/index.js) | Zero-dependency Node.js adapters for Express (`expressMiddleware`) and Fastify (`fastifyHook`). |
 
 ---
 
@@ -139,6 +143,7 @@ Requests accumulate a bounded risk score (`0..=100`) from independent signals (a
 | `no_sec_fetch` | 20 | `GET` request without any `Sec-Fetch-*` header |
 | `ja4_mismatch` | 15 | TLS `ClientHello` fails JA4 browser allowlist / structural check (e.g. `rustls`, Go, OpenSSL) |
 | `uniform_jitter` | 20 | Low coefficient of variation (`CV < jitter_ratio`) across recent request inter-arrival deltas |
+| `clock_skew_js` | 35 | Two-channel JS beacon timing contradicts server elapsed clock or renders 0 rAF frames on a visible tab |
 | `headless_js` | 45 | JS beacon reports `navigator.webdriver`, zero screen dimensions, or headless browser traits |
 | `cross_surface` | 50 | Probe, beacon, or labyrinth token issued to one session/IP is fetched from a different session/IP |
 | `probe_hit_no_beacon` | 60 | Session fetched an injected `<img>` probe without executing the companion JS beacon |
@@ -167,17 +172,22 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
                 [--state-file PATH] [--trust-proxy]
        guardkit --decode-watermark TEXT [--config PATH]
        guardkit --decode-watermark-file PATH [--config PATH]
+       guardkit --keygen
+       guardkit --verify-audit FILE
 ```
 
 **Upstream telemetry headers** (stripped on ingress so clients cannot spoof them):
-- `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Forwarded-For`
+- `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Unknowns`, `X-Forwarded-For`
 
 **Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network):
 - `GET /healthz` — liveness check (`{"status":"ok"}`)
-- `GET /stats` — JSON snapshot of request, action, signal, PoW, labyrinth, watermark, and top-20 JA4 counters
+- `GET /stats` — JSON snapshot of request, action, signal, PoW, mandate, labyrinth, watermark, audit, and top-20 JA4 counters
 - `GET /metrics` — Prometheus text exposition format (`guardkit_*`)
 - `POST /decode` — decode zero-width watermarks and look up `gk-ref-*` attribution records from leaked text
 - `GET /state` / `POST /sync` — export and merge `StateSnapshot` JSON across peer `guardkit` instances
+- `POST /mandates` / `POST /mandates/revoke` — register or revoke Ed25519 owner-signed agent mandates
+- `GET /audit` — export the Ed25519-signed hash-chained audit log (verifiable offline via `--verify-audit`)
+- `POST /replay` — run a side-effect-free what-if policy replay of recorded audit rows against a candidate `Config` JSON
 
 ---
 
@@ -187,12 +197,15 @@ Measured locally against `target_app.py` + `guardkit` (`lab/guard.json`):
 
 | Profile | Reqs | Result | p50 | p95 | Notes |
 |---|---:|---|---:|---:|---|
-| `human_browser` | 5 | **FP 0% (0/5)** | 15.8 ms | 113.8 ms | Normal Chrome headers |
-| `allowlisted_path` | 5 | **Pass 5/5 (FP 0%)** | 14.6 ms | 25.3 ms | `/healthz` with `curl` UA |
-| `plain_curl` | 5 | **Det 100% (5/5)** | 1.5 ms | 14.7 ms | PoW challenge + redeem verified |
-| `headless_webdriver` | 5 | **Det 100% (5/5)** | 256.5 ms | 320.1 ms | JS beacon `wd=true` → tarpit |
-| `labyrinth_crawler` | 5 | **Det 100% (5/5)** | 1.9 ms | 149.0 ms | Infinite synthetic graph + escalation |
-| `watermark_leak` | 1 | **Attr 100% (1/1)** | 16.8 ms | 16.8 ms | Survived `<head>`, `<script>`, `<div hidden>` & HTML tag stripping |
+| `human_browser` | 5 | **FP 0% (0/5)** | 27.1 ms | 104.6 ms | Normal Chrome headers |
+| `allowlisted_path` | 5 | **Pass 5/5 (FP 0%)** | 14.2 ms | 26.1 ms | `/healthz` with `curl` UA |
+| `plain_curl` | 5 | **Det 100% (5/5)** | 1.7 ms | 1.8 ms | PoW solve 13.1 ms + redeem verified |
+| `pow_unanswered_flood` | 40 | **Issued 40/40** | 11.4 ms | 21.1 ms | Server issuance cost (0 solved) |
+| `headless_webdriver` | 5 | **Det 100% (5/5)** | 229.7 ms | 306.0 ms | JS beacon `wd=true` → tarpit |
+| `clock_raf_spoof` | 5 | **Det 100% (5/5)** | 17.6 ms | 17.7 ms | Visible tab `el=300ms rf=0` → `clock_skew_js` |
+| `labyrinth_crawler` | 5 | **Det 100% (5/5)** | 16.2 ms | 136.6 ms | Infinite synthetic graph + escalation |
+| `watermark_leak` | 1 | **Attr 100% (1/1)** | 4.1 ms | 4.1 ms | Survived `<head>`, `<script>`, `<div hidden>` & HTML tag stripping |
+| `audit_and_replay` | 1 | **Chain OK (66 rows)** | — | — | Ed25519 hash-chain valid + what-if replay diff |
 
 ---
 
@@ -203,9 +216,11 @@ Measured locally against `target_app.py` + `guardkit` (`lab/guard.json`):
 - [x] **G3:** False-positive downgrade rules (PoW grace, IP/CIDR/path/UA allowlists) and Prometheus/JSON observability
 - [x] **G5:** Reversible signed zero-width watermarking, `gk-ref-*` canary attribution, deterministic AI labyrinth, and headless JS telemetry
 - [x] **G6:** Cross-surface IP/session correlation, atomic `--state-file` persistence, and multi-node `/state` + `/sync`
-- [x] **CI:** GitHub Actions workflow (`cargo test`, `clippy -D warnings`, `--no-default-features`, live `lab/bench.py`)
-- [ ] **HTTP/2 ALPN + H2 fingerprinting:** Negotiate HTTP/2 with `hyper` and score SETTINGS/WINDOW_UPDATE frames alongside JA4
-- [ ] **G4:** Thin in-app adapters for Python (Django / Flask / FastAPI) and Node.js (Express / Fastify)
+- [x] **CI:** GitHub Actions workflow (`cargo test`, `clippy -D warnings`, `--no-default-features`, adapter tests, live `lab/bench.py`)
+- [x] **AI Gateway Mandates & Audit:** Ed25519 owner-signed agent mandates with quotas/revocation, tamper-evident hash-chained `/audit`, and side-effect-free `/replay`
+- [x] **Two-Channel Clock/rAF Telemetry:** Client↔server elapsed & `requestAnimationFrame` reconciliation (`clock_skew_js`) + honest `Verdict.unknowns`
+- [x] **HTTP/2 ALPN:** Full HTTP/2 (`h2`) & HTTP/1.1 negotiation via `rustls` + `hyper` with `X-Guard-Proto` telemetry
+- [x] **G4:** Zero-dependency in-app adapters for Python (WSGI/Flask, Django, ASGI/FastAPI) and Node.js (Express, Fastify)
 
 ---
 

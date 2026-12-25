@@ -18,13 +18,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - O(1)-memory streaming HTML trap injector (`HtmlStreamInjector`) with no page-size cap.
   - Cross-surface token correlation across rotating IPs/sessions and portable `StateSnapshot` persistence/merge.
   - Built-in telemetry counters (`StatsSnapshot`) with JSON and Prometheus (`to_prometheus`) exposition.
+  - Ed25519 agent mandates (`mandate`) with owner-signed quotas/paths/methods, anti-replay nonces, immediate revocation, tamper-evident Ed25519 hash-chained audit log, and side-effect-free `replay_compare`.
+  - Two-channel JS beacon clock/rAF reconciliation (`clock_skew_js`, respecting `document.hidden`) and explicit `Verdict.unknowns`.
 - **Standalone reverse proxy (`guardkit-proxy` / `guardkit` binary):**
-  - Streaming HTTP/1.1 reverse proxy on `hyper 1.x` + `hyper-util` with hop-by-hop header sanitization and `StreamingTrapBody`.
-  - Optional TLS termination (`rustls` + `tokio-rustls`, enabled by default) with `PrefixedStream` pre-handshake `ClientHello` JA4 capture (`--tls-cert`, `--tls-key`).
-  - Internal admin/observability server (`--admin-listen`) serving `/healthz`, `/stats`, `/metrics`, `/decode`, `/state`, and `/sync`.
-  - Atomic periodic state persistence (`--state-file`) and offline watermark decoder CLI (`--decode-watermark`, `--decode-watermark-file`).
+  - Streaming HTTP/1.1 & HTTP/2 (`h2`) reverse proxy on `hyper 1.x` + `hyper-util` with hop-by-hop header sanitization, `X-Guard-Proto`, and `StreamingTrapBody`.
+  - Optional TLS termination (`rustls` + `tokio-rustls`, enabled by default, advertising `["h2", "http/1.1"]` ALPN) with `PrefixedStream` pre-handshake `ClientHello` JA4 capture (`--tls-cert`, `--tls-key`).
+  - Internal admin/observability server (`--admin-listen`) serving `/healthz`, `/stats`, `/metrics`, `/decode`, `/state`, `/sync`, `/mandates`, `/mandates/revoke`, `/audit`, and `/replay`.
+  - Atomic periodic state persistence (`--state-file`), offline watermark decoder (`--decode-watermark`), Ed25519 `--keygen`, and offline `--verify-audit`.
 - **Tower/Axum middleware (`guardkit-axum`):**
-  - `GuardMiddleware` / `GuardSvc` wrapping Tower services with full guard routes, semaphore-bounded tarpit, PoW, labyrinth, and HTML trap injection.
+  - `GuardMiddleware` / `GuardSvc` wrapping Tower services with mandate verification, full guard routes, semaphore-bounded tarpit, PoW, labyrinth, and HTML trap injection.
+- **Thin in-app adapters (`adapters/` — G4):**
+  - Zero-dependency Python adapters (`GuardKitWSGI` for Flask/WSGI, `GuardKitDjangoMiddleware`, `GuardKitASGI` for FastAPI/Starlette) and Node.js adapters (`expressMiddleware`, `fastifyHook`).
 - **Benchmark lab & CI:**
-  - Zero-dependency `lab/` suite (`guard.json`, `target_app.py`, `bench.py`, `Dockerfile`, `docker-compose.yml`) measuring Detection Rate, False Positive Rate, latency, and watermark survival.
-  - GitHub Actions CI running workspace tests, `--no-default-features`, `clippy -D warnings`, and live `lab/bench.py`.
+  - Zero-dependency `lab/` suite (`guard.json`, `target_app.py`, `bench.py`, `Dockerfile`, `docker-compose.yml`) measuring Detection Rate, False Positive Rate, unanswered PoW flood issuance cost, clock/rAF spoof detection, audit chain integrity, policy replay, and watermark survival.
+  - GitHub Actions CI running workspace tests, `--no-default-features`, `clippy -D warnings`, Python & Node adapter tests, and live `lab/bench.py`.

@@ -1,0 +1,79 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { parseGuardHeaders, expressMiddleware, fastifyHook } = require('./index');
+
+test('parses authoritative guardkit-proxy headers', () => {
+  const ctx = parseGuardHeaders({
+    'x-guard-score': '0',
+    'x-guard-action': 'allow',
+    'x-guard-ja4': 't13d1516h2_8daaf6152771_e5627efa2ab1',
+    'x-guard-tls-browser': 'true',
+    'x-guard-agent': 'verified:m-01',
+    'x-guard-proto': 'h2',
+  });
+  assert.equal(ctx.source, 'proxy');
+  assert.equal(ctx.score, 0);
+  assert.equal(ctx.tlsBrowser, true);
+  assert.equal(ctx.isVerifiedAgent, true);
+  assert.equal(ctx.proto, 'h2');
+});
+
+test('falls back to local scoring when trustProxy=false', () => {
+  const ctx = parseGuardHeaders({ 'user-agent': 'curl/8.4.0' }, 'GET', { trustProxy: false });
+  assert.equal(ctx.source, 'local');
+  assert.equal(ctx.score, 60);
+  assert.equal(ctx.action, 'challenge');
+});
+
+test('expressMiddleware attaches req.guardkit and enforces block', () => {
+  const mw = expressMiddleware();
+  let nextCalled = false;
+  const reqOk = { method: 'GET', headers: { 'x-guard-score': '15', 'x-guard-action': 'allow' } };
+  const resOk = { setHeader() {}, end() {} };
+  mw(reqOk, resOk, () => {
+    nextCalled = true;
+  });
+  assert.equal(nextCalled, true);
+  assert.equal(reqOk.guardkit.score, 15);
+
+  let endedBody = null;
+  const reqBad = { method: 'GET', headers: { 'x-guard-score': '95', 'x-guard-action': 'block' } };
+  const resBad = {
+    statusCode: 200,
+    setHeader() {},
+    end(b) {
+      endedBody = b;
+    },
+  };
+  mw(reqBad, resBad, () => {
+    assert.fail('next should not be called on block');
+  });
+  assert.equal(resBad.statusCode, 403);
+  assert.equal(endedBody, 'Forbidden');
+});
+
+test('fastifyHook attaches request.guardkit and enforces block', async () => {
+  const hook = fastifyHook();
+  let sentCode = null;
+  const reply = {
+    code(c) {
+      sentCode = c;
+      return this;
+    },
+    type() {
+      return this;
+    },
+    header() {
+      return this;
+    },
+    send() {
+      return this;
+    },
+  };
+  const req = { method: 'GET', headers: { 'x-guard-score': '90', 'x-guard-action': 'block' } };
+  await hook(req, reply);
+  assert.equal(req.guardkit.action, 'block');
+  assert.equal(sentCode, 403);
+});

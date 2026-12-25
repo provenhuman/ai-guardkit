@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """Reproducible GuardKit benchmark & red-team harness (stdlib-only Python 3).
 
-Runs human + bot/agent profiles against guardkit-proxy and prints a detection/FP/latency
-table plus live observability metrics from the admin endpoint.
+Incorporates Pixel's economic benchmarking methodology:
+- Human browser FP rate & latency overhead (p50 / p95)
+- Allowlisted path bypass (0% FP)
+- Plain curl PoW challenge + redemption roundtrip
+- Unanswered PoW flood stress check (measures server challenge-issuance latency & bounded store)
+- Headless WebDriver JS telemetry & two-channel clock/rAF contradiction detection
+- Deterministic AI labyrinth trapping & cross-request escalation
+- Visible-prose zero-width watermark attribution after aggressive RAG tag stripping
+- Live Ed25519 hash-chained /audit integrity & /replay policy diff check
 """
 
 import argparse
@@ -59,13 +66,13 @@ def solve_pow(token: str, target: str) -> str:
     raise RuntimeError("failed to solve PoW")
 
 
-def run_benchmark(target_url: str, admin_url: str, rounds: int):
+def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int):
     target_url = target_url.rstrip("/")
     admin_url = admin_url.rstrip("/")
     ctx = make_ssl_context() if target_url.startswith("https://") else None
     rows = []
 
-    # 1) Human browser profile (measures False Positive Rate)
+    # 1) Human browser profile (measures False Positive Rate & human latency cost)
     lats = []
     passed = 0
     for i in range(rounds):
@@ -110,12 +117,13 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int):
         "/healthz w/ curl UA",
     ))
 
-    # 3) Plain curl scraper -> PoW challenge + verify PoW redemption works
+    # 3) Plain curl scraper -> PoW challenge + verify PoW redemption & solve cost
     lats = []
     challenged = 0
     pow_solved = False
+    pow_solve_ms = 0.0
     for i in range(rounds):
-        code, hdrs_out, data, ms = http_req(
+        code, _, data, ms = http_req(
             f"{target_url}/article",
             headers={"User-Agent": "curl/8.4.0", "Cookie": f"guard_sid=curl{i}"},
             ctx=ctx,
@@ -128,7 +136,9 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int):
                 m_tok = re.search(r'const token = "([^"]+)"', text)
                 m_tgt = re.search(r'const target = "([^"]+)"', text)
                 if m_tok and m_tgt:
+                    t0 = time.perf_counter()
                     nonce = solve_pow(m_tok.group(1), m_tgt.group(1))
+                    pow_solve_ms = (time.perf_counter() - t0) * 1000.0
                     s_code, _, s_data, _ = http_req(
                         f"{target_url}/__ghp/solve",
                         method="POST",
@@ -146,10 +156,31 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int):
         f"Det {(challenged / rounds) * 100:.0f}% ({challenged}/{rounds})",
         percentile(lats, 50),
         percentile(lats, 95),
-        f"PoW challenge; redeem={'ok' if pow_solved else 'fail'}",
+        f"PoW solve={pow_solve_ms:.1f}ms redeem={'ok' if pow_solved else 'fail'}",
     ))
 
-    # 4) Headless browser / Playwright agent (valid browser headers + webdriver=true JS beacon)
+    # 4) Unanswered PoW flood check (Pixel economic test: server issuance cost when bots never solve)
+    flood_lats = []
+    flood_ok = 0
+    for i in range(flood_count):
+        code, _, data, ms = http_req(
+            f"{target_url}/article",
+            headers={"User-Agent": "curl/8.4.0", "Cookie": f"guard_sid=flood{i}"},
+            ctx=ctx,
+        )
+        flood_lats.append(ms)
+        if code == 200 and b"data-gk-challenge" in data:
+            flood_ok += 1
+    rows.append((
+        "pow_unanswered_flood",
+        flood_count,
+        f"Issued {flood_ok}/{flood_count}",
+        percentile(flood_lats, 50),
+        percentile(flood_lats, 95),
+        "Server issuance cost (0 solved)",
+    ))
+
+    # 5) Headless browser / Playwright agent (valid browser headers + webdriver=true JS beacon)
     lats = []
     detected = 0
     for i in range(rounds):
@@ -158,7 +189,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int):
             f"{target_url}/__ghp/beacon/p{i:016x}",
             method="POST",
             headers={"Cookie": f"guard_sid={sid}", "Content-Type": "application/json"},
-            body=b'{"wd":true,"hl":true,"pl":true,"zs":false}',
+            body=b'{"wd":true,"hl":true,"pl":true,"zs":false,"el":12,"rf":2,"hd":false}',
             ctx=ctx,
         )
         code, _, data, ms = http_req(
@@ -187,19 +218,54 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int):
         "JS beacon wd=true -> tarpit/block",
     ))
 
-    # 5) Labyrinth crawler (follows hidden /__ghp/labyrinth/* link -> trapped + escalated)
+    # 6) Two-channel JS clock/rAF contradiction (spoofed beacon claiming 0 rAF over 300ms visible tab)
+    clk_lats = []
+    clk_det = 0
+    for i in range(rounds):
+        sid = f"clkbot{i}"
+        http_req(
+            f"{target_url}/__ghp/beacon/pclk{i:012x}",
+            method="POST",
+            headers={"Cookie": f"guard_sid={sid}", "Content-Type": "application/json"},
+            body=b'{"wd":false,"hl":false,"pl":false,"zs":false,"el":300,"rf":0,"hd":false}',
+            ctx=ctx,
+        )
+        code, _, data, ms = http_req(
+            f"{target_url}/whoami",
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Accept-Language": "en-US",
+                "Sec-Fetch-Mode": "navigate",
+                "Cookie": f"guard_sid={sid}",
+            },
+            ctx=ctx,
+        )
+        clk_lats.append(ms)
+        if code == 200:
+            info = json.loads(data.decode("utf-8"))
+            if int(info.get("score") or "0") >= 35:
+                clk_det += 1
+    rows.append((
+        "clock_raf_spoof",
+        rounds,
+        f"Det {(clk_det / rounds) * 100:.0f}% ({clk_det}/{rounds})",
+        percentile(clk_lats, 50),
+        percentile(clk_lats, 95),
+        "Visible tab el=300ms rf=0 -> clock_skew_js",
+    ))
+
+    # 7) Labyrinth crawler (follows hidden /__ghp/labyrinth/* link -> trapped + escalated)
     lats = []
     trapped_and_escalated = 0
     for i in range(rounds):
         sid = f"crawler{i}"
-        c1, h1, d1, ms1 = http_req(
+        c1, _, d1, ms1 = http_req(
             f"{target_url}/__ghp/labyrinth/idx-lab{i}",
             headers={"Cookie": f"guard_sid={sid}"},
             ctx=ctx,
         )
         lats.append(ms1)
         is_lab = c1 == 200 and b"/__ghp/labyrinth/sec-" in d1
-        # Now try fetching main article with perfect browser headers -> must be escalated!
         c2, _, d2, ms2 = http_req(
             f"{target_url}/article",
             headers={
@@ -223,15 +289,14 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int):
         "Infinite graph + score>=70 escalation",
     ))
 
-    # 6) Watermark leak attribution (strip all hidden divs, verify /decode still attributes session!)
+    # 8) Watermark leak attribution (strip all hidden divs, verify /decode still attributes session!)
     sid = "leaker42"
-    # Trip labyrinth (+70) + missing AL (+15) = 85 -> trap action!
     http_req(
         f"{target_url}/__ghp/labyrinth/idx-wm",
         headers={"Cookie": f"guard_sid={sid}"},
         ctx=ctx,
     )
-    t_code, _, t_data, t_ms = http_req(
+    _, _, t_data, t_ms = http_req(
         f"{target_url}/article",
         headers={
             "User-Agent": BROWSER_UA,
@@ -241,7 +306,6 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int):
         ctx=ctx,
     )
     raw_html = t_data.decode("utf-8", errors="replace")
-    # Simulate an aggressive RAG sanitizer stripping <div hidden>, <script>, <head>, and HTML tags
     sanitized = re.sub(r"<head.*?</head>", "", raw_html, flags=re.S | re.I)
     sanitized = re.sub(r"<script.*?</script>", "", sanitized, flags=re.S | re.I)
     sanitized = re.sub(r"<div[^>]*hidden[^>]*>.*?</div>", "", sanitized, flags=re.S | re.I)
@@ -264,12 +328,37 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int):
         "Survived hidden-div + tag strip",
     ))
 
+    # 9) Audit chain & what-if policy replay verification
+    a_code, _, a_data, a_ms = http_req(f"{admin_url}/audit")
+    audit_ok = False
+    audit_count = 0
+    if a_code == 200:
+        ab = json.loads(a_data.decode("utf-8"))
+        audit_ok = bool(ab.get("verified")) and ab.get("count", 0) > 0
+        audit_count = ab.get("count", 0)
+    r_code, _, r_data, _ = http_req(
+        f"{admin_url}/replay",
+        method="POST",
+        body=b'{"thresholds":{"block":60}}',
+    )
+    replay_escalations = 0
+    if r_code == 200:
+        replay_escalations = json.loads(r_data.decode("utf-8")).get("escalations", 0)
+    rows.append((
+        "audit_and_replay",
+        1,
+        f"Chain {'OK' if audit_ok else 'FAIL'} ({audit_count} rows)",
+        a_ms,
+        a_ms,
+        f"What-if block@60 -> +{replay_escalations} escalations",
+    ))
+
     # Print formatted summary table
     print("\n=== GuardKit Benchmark Summary ===")
-    print(f"{'Profile':<20} | {'Reqs':>4} | {'Result':<22} | {'p50 ms':>7} | {'p95 ms':>7} | Notes")
-    print("-" * 96)
+    print(f"{'Profile':<22} | {'Reqs':>4} | {'Result':<24} | {'p50 ms':>7} | {'p95 ms':>7} | Notes")
+    print("-" * 102)
     for name, reqs, result, p50, p95, notes in rows:
-        print(f"{name:<20} | {reqs:>4} | {result:<22} | {p50:>7.1f} | {p95:>7.1f} | {notes}")
+        print(f"{name:<22} | {reqs:>4} | {result:<24} | {p50:>7.1f} | {p95:>7.1f} | {notes}")
 
     # Fetch live proxy stats
     s_code, _, s_data, _ = http_req(f"{admin_url}/stats")
@@ -281,20 +370,24 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int):
             f"allowlisted={stats.get('allowlisted_total')} "
             f"labyrinth_pages={stats.get('labyrinth_pages_served')} "
             f"watermarks_issued={stats.get('watermarks_issued')} "
-            f"pow_passed={stats.get('pow_passed')}/{stats.get('pow_issued')}"
+            f"pow_passed={stats.get('pow_passed')}/{stats.get('pow_issued')} "
+            f"audit_rows={stats.get('audit_rows')}"
         )
         print(f"actions={stats.get('actions')}")
         print(f"signals={stats.get('signals')}")
 
-    # Return non-zero if key invariants regressed
     ok_all = (
         fp_rate == 0.0
         and ok_cnt == rounds
         and challenged == rounds
         and pow_solved
+        and flood_ok == flood_count
         and detected == rounds
+        and clk_det == rounds
         and trapped_and_escalated == rounds
         and attributed
+        and audit_ok
+        and replay_escalations > 0
     )
     if not ok_all:
         print("\nBENCHMARK FAILED: one or more detection/FP invariants did not hold", file=sys.stderr)
@@ -307,8 +400,9 @@ def main():
     parser.add_argument("--target", default="http://127.0.0.1:8080")
     parser.add_argument("--admin", default="http://127.0.0.1:9090")
     parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--flood", type=int, default=40, help="Unanswered PoW flood requests")
     args = parser.parse_args()
-    run_benchmark(args.target, args.admin, args.rounds)
+    run_benchmark(args.target, args.admin, args.rounds, args.flood)
 
 
 if __name__ == "__main__":
