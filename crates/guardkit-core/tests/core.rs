@@ -31,6 +31,7 @@ fn signals_sum_and_action() {
         ip: "1.2.3.4",
         session: None,
         ja3_browser: None,
+        ja4: None,
     };
     let v = core.inspect(ctx);
     // UA suspicious (25) + missing accept-language (15) + no sec-fetch (20) = 60
@@ -85,6 +86,7 @@ fn uniform_jitter_low() {
         ip: "1.2.3.4",
         session: Some("sidj"),
         ja3_browser: None,
+        ja4: None,
     };
     let v = core.inspect(ctx);
     assert!(v.signals.iter().any(|s| s.name == "uniform_jitter"));

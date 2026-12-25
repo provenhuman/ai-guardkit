@@ -172,6 +172,7 @@ where
                 ip: &ip,
                 session: None,
                 ja3_browser: None,
+                ja4: None,
             };
             let verdict = core.inspect(ctx);
             let sid = verdict.session_id.clone();
@@ -262,6 +263,7 @@ fn try_guard_route(
         ip: &ip,
         session: None,
         ja3_browser: None,
+        ja4: None,
     };
     let sid = core.resolve_sid(&ctx);
 

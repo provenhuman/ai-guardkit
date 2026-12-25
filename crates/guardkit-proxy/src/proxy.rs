@@ -1,5 +1,5 @@
-//! Standalone guard front: scoring middleware + PoW challenge + traplib injection
-//! over a streaming hyper 1.x HTTP/1.1 reverse proxy.
+//! Standalone guard front: TLS/JA4 layer 0 + scoring middleware + PoW challenge +
+//! traplib injection over a streaming hyper 1.x HTTP/1.1 reverse proxy.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -15,6 +15,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
@@ -24,6 +25,16 @@ pub use guardkit_core::GuardCore;
 const MAX_TRAP_HTML_BYTES: usize = 2 * 1024 * 1024;
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+
+/// Per-connection TLS/JA4 fingerprint metadata captured before TLS handshake.
+#[derive(Clone, Debug)]
+pub struct ConnTlsMeta {
+    pub ja4: String,
+    pub is_browser: bool,
+    pub reason: &'static str,
+    pub sni: Option<String>,
+    pub alpn: Option<String>,
+}
 
 fn full_body(b: impl Into<Bytes>) -> ProxyBody {
     Full::new(b.into())
@@ -57,6 +68,21 @@ struct Handler {
     trust_proxy_headers: bool,
 }
 
+impl Handler {
+    fn new(upstream: String, core: GuardCore, trust_proxy_headers: bool) -> Self {
+        let client: Client<HttpConnector, Incoming> =
+            Client::builder(TokioExecutor::new()).build_http();
+        let max_conc = core.cfg.tarpit.max_concurrent.max(1);
+        Self {
+            upstream: upstream.trim_end_matches('/').to_string(),
+            core,
+            client,
+            tarpit_sem: Arc::new(Semaphore::new(max_conc)),
+            trust_proxy_headers,
+        }
+    }
+}
+
 pub async fn serve(
     addr: SocketAddr,
     upstream: String,
@@ -68,23 +94,14 @@ pub async fn serve(
     Ok(())
 }
 
-/// Serve requests on an already-bound `TcpListener` (useful for tests on port `0`).
+/// Serve plaintext HTTP requests on an already-bound `TcpListener` (useful for tests on port `0`).
 pub async fn serve_listener(
     listener: TcpListener,
     upstream: String,
     core: GuardCore,
     trust_proxy_headers: bool,
 ) {
-    let client: Client<HttpConnector, Incoming> =
-        Client::builder(TokioExecutor::new()).build_http();
-    let max_conc = core.cfg.tarpit.max_concurrent.max(1);
-    let handler = Handler {
-        upstream: upstream.trim_end_matches('/').to_string(),
-        core,
-        client,
-        tarpit_sem: Arc::new(Semaphore::new(max_conc)),
-        trust_proxy_headers,
-    };
+    let handler = Handler::new(upstream, core, trust_proxy_headers);
 
     loop {
         let (sock, peer) = match listener.accept().await {
@@ -97,20 +114,81 @@ pub async fn serve_listener(
 
         let h = handler.clone();
         tokio::spawn(async move {
-            let conn_result = Builder::new(TokioExecutor::new())
-                .serve_connection(
-                    TokioIo::new(sock),
-                    service_fn(move |req: Request<Incoming>| {
-                        let hh = h.clone();
-                        async move { Ok::<_, std::convert::Infallible>(handle(req, peer, &hh).await) }
-                    }),
-                )
-                .await;
+            serve_io(sock, peer, None, h).await;
+        });
+    }
+}
 
-            if let Err(e) = conn_result {
-                eprintln!("connection error ({peer}): {e}");
+#[cfg(feature = "tls")]
+pub async fn serve_tls(
+    addr: SocketAddr,
+    upstream: String,
+    core: GuardCore,
+    trust_proxy_headers: bool,
+    acceptor: tokio_rustls::TlsAcceptor,
+) -> std::io::Result<()> {
+    let listener = TcpListener::bind(addr).await?;
+    serve_tls_listener(listener, upstream, core, trust_proxy_headers, acceptor).await;
+    Ok(())
+}
+
+/// Serve TLS-terminated requests with pre-handshake JA4 fingerprinting on an already-bound listener.
+#[cfg(feature = "tls")]
+pub async fn serve_tls_listener(
+    listener: TcpListener,
+    upstream: String,
+    core: GuardCore,
+    trust_proxy_headers: bool,
+    acceptor: tokio_rustls::TlsAcceptor,
+) {
+    let handler = Handler::new(upstream, core, trust_proxy_headers);
+
+    loop {
+        let (sock, peer) = match listener.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("accept error: {e}");
+                continue;
+            }
+        };
+
+        let h = handler.clone();
+        let acc = acceptor.clone();
+        tokio::spawn(async move {
+            match crate::tls::accept_with_ja4(sock, &acc, &h.core).await {
+                Ok((tls_stream, meta)) => {
+                    serve_io(tls_stream, peer, meta, h).await;
+                }
+                Err(e) => {
+                    eprintln!("tls accept error ({peer}): {e}");
+                }
             }
         });
+    }
+}
+
+async fn serve_io<I>(io: I, peer: SocketAddr, tls_meta: Option<ConnTlsMeta>, h: Handler)
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let tls_meta = Arc::new(tls_meta);
+    let conn_result = Builder::new(TokioExecutor::new())
+        .serve_connection(
+            TokioIo::new(io),
+            service_fn(move |req: Request<Incoming>| {
+                let hh = h.clone();
+                let meta = tls_meta.clone();
+                async move {
+                    Ok::<_, std::convert::Infallible>(
+                        handle(req, peer, meta.as_ref().as_ref(), &hh).await,
+                    )
+                }
+            }),
+        )
+        .await;
+
+    if let Err(e) = conn_result {
+        eprintln!("connection error ({peer}): {e}");
     }
 }
 
@@ -141,7 +219,12 @@ fn client_ip(headers: &HashMap<String, String>, peer: SocketAddr, trust_proxy: b
     peer.ip().to_string()
 }
 
-async fn handle(req: Request<Incoming>, peer: SocketAddr, h: &Handler) -> Response<ProxyBody> {
+async fn handle(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    tls_meta: Option<&ConnTlsMeta>,
+    h: &Handler,
+) -> Response<ProxyBody> {
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = headers_map(req.headers());
@@ -163,7 +246,8 @@ async fn handle(req: Request<Incoming>, peer: SocketAddr, h: &Handler) -> Respon
         ua: &ua,
         ip: &ip,
         session: None,
-        ja3_browser: None,
+        ja3_browser: tls_meta.map(|m| m.is_browser),
+        ja4: tls_meta.map(|m| m.ja4.as_str()),
     };
     let verdict = h.core.inspect(ctx);
     let sid = verdict.session_id.clone();
@@ -187,7 +271,7 @@ async fn handle(req: Request<Incoming>, peer: SocketAddr, h: &Handler) -> Respon
     }
 
     // --- 3) forward upstream via hyper-util client ---
-    let upstream_req = match build_upstream_request(req, &h.upstream, &peer) {
+    let upstream_req = match build_upstream_request(req, &h.upstream, &peer, tls_meta, &verdict) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("bad upstream request: {e}");
@@ -249,6 +333,8 @@ fn build_upstream_request(
     req: Request<Incoming>,
     upstream_base: &str,
     peer: &SocketAddr,
+    tls_meta: Option<&ConnTlsMeta>,
+    verdict: &guardkit_core::Verdict,
 ) -> Result<Request<Incoming>, String> {
     let (mut parts, body) = req.into_parts();
     let pq = parts
@@ -263,6 +349,12 @@ fn build_upstream_request(
 
     strip_hop_by_hop(&mut parts.headers);
     parts.headers.remove(header::HOST);
+
+    // Strip client-supplied guard telemetry headers before setting authoritative ones
+    parts.headers.remove("x-guard-ja4");
+    parts.headers.remove("x-guard-tls-browser");
+    parts.headers.remove("x-guard-score");
+    parts.headers.remove("x-guard-action");
 
     if let Some(auth) = target_uri.authority() {
         if let Ok(host_val) = HeaderValue::from_str(auth.as_str()) {
@@ -284,6 +376,28 @@ fn build_upstream_request(
         parts
             .headers
             .insert(HeaderName::from_static("x-forwarded-for"), v);
+    }
+
+    if let Ok(v) = HeaderValue::from_str(&verdict.score.to_string()) {
+        parts
+            .headers
+            .insert(HeaderName::from_static("x-guard-score"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(verdict.action) {
+        parts
+            .headers
+            .insert(HeaderName::from_static("x-guard-action"), v);
+    }
+    if let Some(meta) = tls_meta {
+        if let Ok(v) = HeaderValue::from_str(&meta.ja4) {
+            parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-ja4"), v);
+        }
+        parts.headers.insert(
+            HeaderName::from_static("x-guard-tls-browser"),
+            HeaderValue::from_static(if meta.is_browser { "true" } else { "false" }),
+        );
     }
 
     parts.uri = target_uri;
@@ -357,6 +471,7 @@ fn try_guard_route(
         ip,
         session: None,
         ja3_browser: None,
+        ja4: None,
     };
     let sid = core.resolve_sid(&ctx);
 

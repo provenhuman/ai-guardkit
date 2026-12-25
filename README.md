@@ -23,10 +23,11 @@ guardkit-rs/
 
 ## Build & run
 ```bash
-cargo test --workspace                                # unit + integration + proxy e2e tests
-cargo build -p guardkit-proxy --release               # static binary 'guardkit'
-./target/release/guardkit --listen 0.0.0.0:8080 \
+cargo test --workspace                                # unit + integration + proxy/TLS e2e tests
+cargo build -p guardkit-proxy --release               # static binary 'guardkit' (TLS+JA4 enabled by default)
+./target/release/guardkit --listen 0.0.0.0:8443 \
      --upstream http://127.0.0.1:3000 \
+     --tls-cert cert.pem --tls-key key.pem \
      --config ../guard.json                           # guard config (optional)
 # axum adapter example in an existing app:
 use guardkit_axum::{guard_middleware, GuardCore};
@@ -36,7 +37,7 @@ let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
 ## Gap roadmap (from RESEARCH.md §3)
 | # | Gap | What we close | Priority |
 |---|-----|---------------|----------|
-| G1 | **JA3/TLS layer 0** | Rust proxy owns the listener → JA3 fingerprint + browser-whitelist comparison; Anubis/community-bypass обходят только challenges, не сам listener | 🔴 первый |
+| G1 | **JA4/TLS layer 0** | Rust proxy owns TLS listener (`rustls` + pre-handshake `ClientHello` capture) → FoxIO JA4 fingerprint + browser allowlist/denylist/heuristic + `X-Guard-JA4` upstream telemetry | ✅ done |
 | G2 | **Streaming injection (no buffer cap)** | Proxy buffers html responses today; switch to chunked pass-through with traplib splice on-the-fly for huge pages | 🟡 |
 | G3 | **FP downgrade rules** | Action-matrix grace already wired (challenge→warn after PoW); add allowlist-IPs + session-passport so legit headless browsers aren't trapped | 🟡 |
 | G4 | **Django/Flask-native adapters** | Keep python/node ports as in-app hooks; add django middleware + flask extension for the two biggest existing stacks | 🟢 |
@@ -61,4 +62,4 @@ let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
 ## Build notes
 - Workspace compiles and passes all tests (`cargo test --workspace`) with zero warnings.
 - Proxy uses `hyper 1.x + hyper-util + http-body-util` with streaming HTTP/1.1 forwarding; HTML responses are buffered only on `trap` action (capped at 2 MiB, uncompressed `text/html`).
-- TLS/JA4 (G1) is next: `tls` feature (`rustls`) is declared in `guardkit-proxy`, ready for `ClientHello` JA4 fingerprinting before TLS termination.
+- TLS/JA4 (G1) is enabled by default via the `tls` feature (`rustls` + `tokio-rustls`): `PrefixedStream` captures the raw `ClientHello` before `rustls` handshake, computes FoxIO JA4 (`guardkit_core::ja4`), and passes `ja4` + `is_browser` into `Ctx` (disable with `--no-default-features` for HTTP-only builds).

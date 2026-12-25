@@ -17,14 +17,24 @@ http-body-util = "0.1"
 bytes = "1"
 
 [features]
-tls = ["dep:rustls", "dep:rustls-pemfile"]
+default = ["tls"]
+tls = ["dep:rustls", "dep:rustls-pemfile", "dep:tokio-rustls"]
 
 [dependencies.rustls]
 version = "0.23"
 optional = true
 default-features = false
-features = ["ring", "std"]
+features = ["ring", "std", "tls12"]
 
 [dependencies.rustls-pemfile]
 version = "2"
 optional = true
+
+[dependencies.tokio-rustls]
+version = "0.26"
+optional = true
+default-features = false
+features = ["ring", "tls12"]
+
+[dev-dependencies]
+rcgen = "0.13"

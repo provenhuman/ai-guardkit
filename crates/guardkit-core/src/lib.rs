@@ -2,6 +2,7 @@
 //! Contract shared with python/node ports: inspect(ctx) -> Verdict; action matrix
 //! allow|warn|tarpit|challenge|trap|block. Traps injected by adapters.
 
+pub mod ja4;
 pub mod traplib;
 
 use rand::Rng;
@@ -54,6 +55,7 @@ pub struct Verdict {
     pub action: &'static str,
     pub signals: Vec<Signal>,
     pub session_id: String,
+    pub ja4: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -69,6 +71,7 @@ pub struct Config {
     pub tarpit: TarpitCfg,
     pub pow_difficulty: u32,
     pub store: StoreCfg,
+    pub tls: ja4::TlsCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -101,7 +104,7 @@ pub struct SignalWeights {
     pub missing_accept_language: u32,
     #[serde(default = "d20")]
     pub no_sec_fetch: u32,
-    #[serde(default = "d15j")]
+    #[serde(default = "d15j", alias = "ja4_mismatch")]
     pub ja3_mismatch: u32,
     #[serde(default = "d20k")]
     pub uniform_jitter: u32,
@@ -228,6 +231,7 @@ impl Default for Config {
             tarpit: TarpitCfg::default(),
             pow_difficulty: 3,
             store: StoreCfg::default(),
+            tls: ja4::TlsCfg::default(),
         }
     }
 }
@@ -287,7 +291,8 @@ pub struct Ctx<'a> {
     pub ua: &'a str,
     pub ip: &'a str,
     pub session: Option<&'a str>,
-    pub ja3_browser: Option<bool>, // set by TLS-terminating front (rustls feature)
+    pub ja3_browser: Option<bool>, // set by TLS-terminating front (JA4/TLS check)
+    pub ja4: Option<&'a str>,      // computed FoxIO JA4 fingerprint, when TLS-terminated
 }
 
 #[derive(Default)]
@@ -316,6 +321,16 @@ impl GuardCore {
     /// Lock the inner store for mutation. `&self` methods keep this Send/Sync-friendly.
     pub fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Parse a raw TLS `ClientHello` record and classify it against `cfg.tls`.
+    pub fn classify_client_hello(
+        &self,
+        buf: &[u8],
+    ) -> Option<(ja4::ClientHelloInfo, ja4::TlsClassification)> {
+        let info = ja4::parse_client_hello(buf)?;
+        let cls = ja4::classify_tls(&info, &self.cfg.tls);
+        Some((info, cls))
     }
 
     /// Compute a randomized tarpit delay within `[min_ms, max_ms]`.
@@ -599,7 +614,11 @@ impl GuardCore {
         }
         if ctx.ja3_browser == Some(false) {
             sig.push(Signal {
-                name: "ja3_mismatch",
+                name: if ctx.ja4.is_some() {
+                    "ja4_mismatch"
+                } else {
+                    "ja3_mismatch"
+                },
                 weight: w.ja3_mismatch,
             });
         }
@@ -647,6 +666,7 @@ impl GuardCore {
             action,
             signals: sig,
             session_id: sid,
+            ja4: ctx.ja4.map(str::to_string),
         }
     }
 
@@ -737,6 +757,7 @@ mod tests {
             ip: "1.2.3.4",
             session: Some("explicit"),
             ja3_browser: None,
+            ja4: None,
         };
         assert_eq!(core.resolve_sid(&ctx), "explicit");
         let ctx2 = Ctx {
@@ -746,6 +767,7 @@ mod tests {
             ip: "1.2.3.4",
             session: None,
             ja3_browser: None,
+            ja4: None,
         };
         assert_eq!(core.resolve_sid(&ctx2), "ck:abc123");
     }

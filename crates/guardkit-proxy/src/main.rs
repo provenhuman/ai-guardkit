@@ -1,16 +1,18 @@
 //! guardkit proxy CLI:
-//! `guardkit --listen 0.0.0.0:8080 --upstream http://127.0.0.1:3000 [--config guard.json] [--trust-proxy]`
+//! `guardkit --listen 0.0.0.0:8443 --upstream http://127.0.0.1:3000 --tls-cert cert.pem --tls-key key.pem`
 
 use guardkit_proxy::proxy;
 
 fn print_usage() {
     eprintln!(
-        "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH] [--trust-proxy]\n\
+        "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH] [--tls-cert PEM --tls-key PEM] [--trust-proxy]\n\
          \n\
          Options:\n\
          \x20 --listen ADDR    Bind address (default: 0.0.0.0:8080)\n\
          \x20 --upstream URL   Upstream HTTP base URL (default: http://127.0.0.1:3000)\n\
          \x20 --config PATH    Optional JSON config file for guardkit-core\n\
+         \x20 --tls-cert PATH  TLS certificate chain PEM (enables TLS termination + JA4)\n\
+         \x20 --tls-key PATH   TLS private key PEM (requires --tls-cert)\n\
          \x20 --trust-proxy    Trust X-Real-IP / X-Forwarded-For headers for client IP"
     );
 }
@@ -20,6 +22,8 @@ fn main() {
     let mut listen = "0.0.0.0:8080".to_string();
     let mut upstream = "http://127.0.0.1:3000".to_string();
     let mut config: Option<String> = None;
+    let mut tls_cert: Option<String> = None;
+    let mut tls_key: Option<String> = None;
     let mut trust_proxy = false;
 
     let mut it = args.into_iter().skip(1);
@@ -43,6 +47,18 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--tls-cert" => {
+                tls_cert = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --tls-cert requires a value");
+                    std::process::exit(2);
+                }));
+            }
+            "--tls-key" => {
+                tls_key = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --tls-key requires a value");
+                    std::process::exit(2);
+                }));
+            }
             "--trust-proxy" => trust_proxy = true,
             "-h" | "--help" => {
                 print_usage();
@@ -54,6 +70,11 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if tls_cert.is_some() != tls_key.is_some() {
+        eprintln!("error: --tls-cert and --tls-key must be provided together");
+        std::process::exit(2);
     }
 
     let core_cfg = config.as_deref().map(|path| match std::fs::read_to_string(path) {
@@ -70,13 +91,42 @@ fn main() {
         std::process::exit(2);
     });
 
-    println!(
-        "guardkit proxy listening on {addr} -> {upstream} (trust_proxy={trust_proxy})"
-    );
-
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    if let Err(e) = rt.block_on(proxy::serve(addr, upstream, core, trust_proxy)) {
-        eprintln!("fatal: {e}");
-        std::process::exit(1);
+
+    match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => {
+            #[cfg(feature = "tls")]
+            {
+                let acceptor =
+                    guardkit_proxy::tls::load_tls_acceptor(&cert, &key).unwrap_or_else(|e| {
+                        eprintln!("error: {e}");
+                        std::process::exit(2);
+                    });
+                println!(
+                    "guardkit proxy (TLS + JA4) listening on https://{addr} -> {upstream} (trust_proxy={trust_proxy})"
+                );
+                if let Err(e) =
+                    rt.block_on(proxy::serve_tls(addr, upstream, core, trust_proxy, acceptor))
+                {
+                    eprintln!("fatal: {e}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(feature = "tls"))]
+            {
+                let _ = (cert, key);
+                eprintln!("error: guardkit was compiled without the 'tls' feature");
+                std::process::exit(2);
+            }
+        }
+        _ => {
+            println!(
+                "guardkit proxy listening on http://{addr} -> {upstream} (trust_proxy={trust_proxy})"
+            );
+            if let Err(e) = rt.block_on(proxy::serve(addr, upstream, core, trust_proxy)) {
+                eprintln!("fatal: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 }
