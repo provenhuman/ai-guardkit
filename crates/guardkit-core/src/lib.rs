@@ -6,6 +6,7 @@ pub mod allowlist;
 pub mod ja4;
 pub mod labyrinth;
 pub mod mandate;
+pub mod mcp;
 pub mod paywall;
 pub mod stream_inject;
 pub mod traplib;
@@ -89,6 +90,7 @@ pub struct Config {
     pub mandates: mandate::MandateCfg,
     pub web_bot_auth: web_bot_auth::WebBotAuthCfg,
     pub paywall: paywall::PaywallCfg,
+    pub mcp: mcp::McpCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -278,6 +280,7 @@ impl Default for Config {
             mandates: mandate::MandateCfg::default(),
             web_bot_auth: web_bot_auth::WebBotAuthCfg::default(),
             paywall: paywall::PaywallCfg::default(),
+            mcp: mcp::McpCfg::default(),
         }
     }
 }
@@ -432,6 +435,9 @@ pub struct Stats {
     pub web_bot_rejected: u64,
     pub paywall_challenged: u64,
     pub paywall_paid: u64,
+    pub mcp_calls_allowed: u64,
+    pub mcp_calls_blocked: u64,
+    pub mcp_poisoning_detected: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
@@ -453,6 +459,9 @@ pub struct StatsSnapshot {
     pub web_bot_rejected: u64,
     pub paywall_challenged: u64,
     pub paywall_paid: u64,
+    pub mcp_calls_allowed: u64,
+    pub mcp_calls_blocked: u64,
+    pub mcp_poisoning_detected: u64,
     pub active_sessions: usize,
     pub active_challenges: usize,
     pub stored_attributions: usize,
@@ -517,6 +526,12 @@ impl StatsSnapshot {
         let _ = writeln!(out, "guardkit_paywall_total{{result=\"challenged\"}} {}", self.paywall_challenged);
         let _ = writeln!(out, "guardkit_paywall_total{{result=\"paid\"}} {}", self.paywall_paid);
 
+        let _ = writeln!(out, "# HELP guardkit_mcp_total MCP Security Gateway inspection counters.");
+        let _ = writeln!(out, "# TYPE guardkit_mcp_total counter");
+        let _ = writeln!(out, "guardkit_mcp_total{{result=\"allowed\"}} {}", self.mcp_calls_allowed);
+        let _ = writeln!(out, "guardkit_mcp_total{{result=\"blocked\"}} {}", self.mcp_calls_blocked);
+        let _ = writeln!(out, "guardkit_mcp_total{{result=\"poisoning_detected\"}} {}", self.mcp_poisoning_detected);
+
         let _ = writeln!(out, "# HELP guardkit_active_sessions Active tracked sessions in memory.");
         let _ = writeln!(out, "# TYPE guardkit_active_sessions gauge");
         let _ = writeln!(out, "guardkit_active_sessions {}", self.active_sessions);
@@ -549,6 +564,7 @@ pub struct GuardCore {
     pub mandates: Arc<Mutex<mandate::MandateEngine>>,
     pub web_bot_auth: Arc<Mutex<web_bot_auth::WebBotRegistry>>,
     pub paywall: Arc<Mutex<paywall::PaywallEngine>>,
+    pub mcp: Arc<Mutex<mcp::McpInspector>>,
 }
 
 impl GuardCore {
@@ -562,6 +578,7 @@ impl GuardCore {
             mandates: Arc::new(Mutex::new(m_eng)),
             web_bot_auth: Arc::new(Mutex::new(wba)),
             paywall: Arc::new(Mutex::new(paywall::PaywallEngine::new())),
+            mcp: Arc::new(Mutex::new(mcp::McpInspector::new())),
         }
     }
 
@@ -583,6 +600,89 @@ impl GuardCore {
     /// Lock the HTTP 402 / x402 paywall engine.
     pub fn lock_paywall(&self) -> std::sync::MutexGuard<'_, paywall::PaywallEngine> {
         self.paywall.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lock the MCP Security Gateway inspector.
+    pub fn lock_mcp(&self) -> std::sync::MutexGuard<'_, mcp::McpInspector> {
+        self.mcp.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Inspect an inbound MCP JSON-RPC 2.0 request, updating metrics & audit chain.
+    pub fn inspect_mcp_request(
+        &self,
+        path: &str,
+        body: &[u8],
+        sid: &str,
+        verified_agent: Option<&str>,
+    ) -> mcp::McpRequestOutcome {
+        let out = self
+            .lock_mcp()
+            .inspect_request(&self.cfg.mcp, body, sid, verified_agent);
+        match &out {
+            mcp::McpRequestOutcome::Allow {
+                rpc_method,
+                tool_name,
+                ..
+            } => {
+                if rpc_method == "tools/call" {
+                    self.lock().stats.mcp_calls_allowed += 1;
+                    self.lock_mandates().record_audit(
+                        "mcp",
+                        sid,
+                        "POST",
+                        path,
+                        0,
+                        "allow",
+                        Vec::new(),
+                        verified_agent.map(str::to_string),
+                        tool_name.clone(),
+                    );
+                }
+            }
+            mcp::McpRequestOutcome::Block {
+                tool_name, reason, ..
+            } => {
+                self.lock().stats.mcp_calls_blocked += 1;
+                self.lock_mandates().record_audit(
+                    "mcp",
+                    sid,
+                    "POST",
+                    path,
+                    100,
+                    "block",
+                    vec![(*reason).to_string()],
+                    verified_agent.map(str::to_string),
+                    tool_name.clone().or_else(|| Some((*reason).to_string())),
+                );
+            }
+        }
+        out
+    }
+
+    /// Inspect an outbound MCP `tools/list` response for Tool Poisoning & rug-pulls.
+    pub fn inspect_mcp_tools_list(&self, path: &str, body: &[u8], sid: &str) -> mcp::McpResponseOutcome {
+        let out = self
+            .lock_mcp()
+            .inspect_tools_list_response(&self.cfg.mcp, body);
+        if let mcp::McpResponseOutcome::Poisoned {
+            ref tool_name,
+            reason,
+        } = out
+        {
+            self.lock().stats.mcp_poisoning_detected += 1;
+            self.lock_mandates().record_audit(
+                "mcp_poisoning",
+                sid,
+                "POST",
+                path,
+                100,
+                "block",
+                vec![reason.to_string()],
+                None,
+                Some(format!("tool:{tool_name}")),
+            );
+        }
+        out
     }
 
     /// Evaluate HTTP 402 payment headers / prepaid credits, updating stats & audit chain.
@@ -798,6 +898,9 @@ impl GuardCore {
             web_bot_rejected: g.stats.web_bot_rejected,
             paywall_challenged: g.stats.paywall_challenged,
             paywall_paid: g.stats.paywall_paid,
+            mcp_calls_allowed: g.stats.mcp_calls_allowed,
+            mcp_calls_blocked: g.stats.mcp_calls_blocked,
+            mcp_poisoning_detected: g.stats.mcp_poisoning_detected,
             active_sessions: g.sessions.len(),
             active_challenges: g.challenges.len(),
             stored_attributions: g.attributions.len(),

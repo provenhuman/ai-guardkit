@@ -19,6 +19,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Cross-surface token correlation across rotating IPs/sessions and portable `StateSnapshot` persistence/merge.
   - Built-in telemetry counters (`StatsSnapshot`) with JSON and Prometheus (`to_prometheus`) exposition.
   - Ed25519 agent mandates (`mandate`) with owner-signed quotas/paths/methods, anti-replay nonces, immediate revocation, tamper-evident Ed25519 hash-chained audit log, and side-effect-free `replay_compare`.
+  - IETF RFC 9421 Web Bot Auth (`web_bot_auth`) supporting `Signature-Agent`, `Signature-Input`, `Signature`, Ed25519 JWKS directories (`RFC 7517`/`8037`), RFC 7638 thumbprints, anti-replay, and per-operator policies (`allow | paywall | tarpit | block`).
+  - HTTP 402 / x402 v2 & Pay-Per-Crawl monetization (`paywall`) with `PAYMENT-REQUIRED`, `Crawler-Price`, signed `PAYMENT-SIGNATURE` receipts, prepaid operator credits, and `PAYMENT-RESPONSE` settlement headers.
+  - OWASP MCP Top 10 security inspector (`mcp`) enforcing `tools/call` allowlists/denylists/quotas, optional verified-agent auth, SHA-256 TOFU pinning of `tools/list` tool schemas (anti-rug-pull), and Tool Poisoning / invisible-Unicode smuggling detection.
   - Two-channel JS beacon clock/rAF reconciliation (`clock_skew_js`, respecting `document.hidden`) and explicit `Verdict.unknowns`.
 - **Standalone reverse proxy (`guardkit-proxy` / `guardkit` binary):**
   - Streaming HTTP/1.1 & HTTP/2 (`h2`) reverse proxy on `hyper 1.x` + `hyper-util` with hop-by-hop header sanitization, `X-Guard-Proto`, and `StreamingTrapBody`.

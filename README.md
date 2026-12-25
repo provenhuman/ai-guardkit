@@ -4,9 +4,9 @@
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 
-**Self-hosted Rust AI Gateway, reverse proxy, and middleware for verified agent delegation and active defense against AI scrapers, headless crawlers, and autonomous browser agents.**
+**Self-hosted Rust AI & MCP Security Gateway, reverse proxy, and middleware for verified agent delegation, x402 monetization, and active defense against AI scrapers, headless crawlers, and autonomous browser agents.**
 
-`ai-guardkit` packs **Ed25519 agent mandates with quotas and a hash-chained audit log**, TLS **FoxIO JA4 + HTTP/2 ALPN** fingerprinting, adaptive multi-signal scoring with honest `unknowns`, SHA-256 Proof-of-Work, **O(1)-memory streaming HTML deception**, a **deterministic AI labyrinth**, **two-channel JS clock/rAF telemetry**, and **signed zero-width leak watermarking** into a single static binary — with zero external database dependencies and no cloud vendor lock-in.
+`ai-guardkit` packs **IETF RFC 9421 Web Bot Auth** (JWKS directory verification), **Ed25519 agent mandates with quotas and a hash-chained audit log**, **HTTP 402 / x402 v2 Pay-Per-Crawl monetization**, an **OWASP MCP Top 10 security inspector** (tool allowlists + SHA-256 rug-pull pinning), TLS **FoxIO JA4 + HTTP/2 ALPN** fingerprinting, adaptive multi-signal scoring with honest `unknowns`, SHA-256 Proof-of-Work, **O(1)-memory streaming HTML deception**, a **deterministic AI labyrinth**, **two-channel JS clock/rAF telemetry**, and **signed zero-width leak watermarking** into a single static binary — with zero external database dependencies and no cloud vendor lock-in.
 
 ---
 
@@ -18,8 +18,10 @@ Most anti-scraper tools cover only a single layer:
 |---|:---:|:---:|:---:|:---:|
 | Self-hosted single binary (no vendor lock-in) | Yes | Yes | No | **Yes** |
 | Owns TLS listener + **FoxIO JA4** + **HTTP/2 ALPN** | No | No | Yes | **Yes** |
-| Ed25519 signed **agent mandates**, quotas & tamper-evident audit | No | No | Web Bot Auth | **Yes** |
-| Graduated action matrix (`warn → tarpit → PoW → trap → block`) | PoW / block | Tarpit only | Labyrinth / block | **Yes** |
+| **IETF RFC 9421 Web Bot Auth** + Ed25519 agent mandates & audit | No | No | Web Bot Auth | **Yes** |
+| **HTTP 402 / x402** Pay-Per-Crawl monetization & prepaid credits | No | No | Pay Per Crawl | **Yes** |
+| **MCP Security Gateway** (`tools/call` allowlist + Tool Poisoning SHA-256 pinning) | No | No | No | **Yes** |
+| Graduated action matrix (`warn → tarpit → PoW / 402 → trap → block`) | PoW / block | Tarpit only | Labyrinth / block | **Yes** |
 | Streaming HTML trap injection (no page-size cap) | — | — | Edge | **Yes** |
 | Deterministic zero-RAM AI labyrinth | No | Yes | Yes | **Yes** |
 | Two-channel JS clock/rAF + headless telemetry | Partial | No | Yes | **Yes** |
@@ -177,15 +179,18 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 ```
 
 **Upstream telemetry headers** (stripped on ingress so clients cannot spoof them):
-- `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Unknowns`, `X-Forwarded-For`
+- `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Unknowns`, `X-Forwarded-For`
 
 **Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network):
 - `GET /healthz` — liveness check (`{"status":"ok"}`)
-- `GET /stats` — JSON snapshot of request, action, signal, PoW, mandate, labyrinth, watermark, audit, and top-20 JA4 counters
+- `GET /stats` — JSON snapshot of request, action, signal, PoW, mandate, Web Bot Auth, paywall, MCP, labyrinth, watermark, audit, and top-20 JA4 counters
 - `GET /metrics` — Prometheus text exposition format (`guardkit_*`)
 - `POST /decode` — decode zero-width watermarks and look up `gk-ref-*` attribution records from leaked text
 - `GET /state` / `POST /sync` — export and merge `StateSnapshot` JSON across peer `guardkit` instances
 - `POST /mandates` / `POST /mandates/revoke` — register or revoke Ed25519 owner-signed agent mandates
+- `POST /web-bot-auth/keys` — register RFC 9421 operator keys or Ed25519 JWKS directories (`/.well-known/http-message-signatures-directory`)
+- `POST /paywall/credits` / `POST /paywall/receipt` — grant prepaid operator crawl credits or mint signed x402 `PAYMENT-SIGNATURE` receipts
+- `GET /mcp/pins` / `POST /mcp/pins` — inspect, pre-pin, or reset canonical SHA-256 hashes of MCP `tools/list` definitions
 - `GET /audit` — export the Ed25519-signed hash-chained audit log (verifiable offline via `--verify-audit`)
 - `POST /replay` — run a side-effect-free what-if policy replay of recorded audit rows against a candidate `Config` JSON
 
@@ -221,6 +226,9 @@ Measured locally against `target_app.py` + `guardkit` (`lab/guard.json`):
 - [x] **Two-Channel Clock/rAF Telemetry:** Client↔server elapsed & `requestAnimationFrame` reconciliation (`clock_skew_js`) + honest `Verdict.unknowns`
 - [x] **HTTP/2 ALPN:** Full HTTP/2 (`h2`) & HTTP/1.1 negotiation via `rustls` + `hyper` with `X-Guard-Proto` telemetry
 - [x] **G4:** Zero-dependency in-app adapters for Python (WSGI/Flask, Django, ASGI/FastAPI) and Node.js (Express, Fastify)
+- [x] **IETF RFC 9421 Web Bot Auth:** Standard `Signature-Agent` / `Signature-Input` / `Signature` Ed25519 verification + RFC 7517/8037 JWKS directories & RFC 7638 thumbprints
+- [x] **HTTP 402 / x402 Paywall:** Pay-Per-Crawl `Crawler-Price` + x402 v2 `PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE` + prepaid operator credits
+- [x] **MCP Security Gateway (OWASP MCP Top 10):** Streamable HTTP JSON-RPC 2.0 `tools/call` allowlists/quotas + `tools/list` SHA-256 rug-pull pinning & Tool Poisoning heuristics
 
 ---
 

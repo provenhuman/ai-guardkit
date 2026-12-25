@@ -112,6 +112,7 @@ struct Handler {
     upstream: String,
     core: GuardCore,
     client: Client<HttpConnector, Incoming>,
+    buffered_client: Client<HttpConnector, Full<Bytes>>,
     tarpit_sem: Arc<Semaphore>,
     trust_proxy_headers: bool,
 }
@@ -120,11 +121,14 @@ impl Handler {
     fn new(upstream: String, core: GuardCore, trust_proxy_headers: bool) -> Self {
         let client: Client<HttpConnector, Incoming> =
             Client::builder(TokioExecutor::new()).build_http();
+        let buffered_client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build_http();
         let max_conc = core.cfg.tarpit.max_concurrent.max(1);
         Self {
             upstream: upstream.trim_end_matches('/').to_string(),
             core,
             client,
+            buffered_client,
             tarpit_sem: Arc::new(Semaphore::new(max_conc)),
             trust_proxy_headers,
         }
@@ -453,6 +457,23 @@ async fn handle(
             }
         }
         _ => {}
+    }
+
+    // --- 2.5) MCP Security Gateway inspection (OWASP MCP Top 10) ---
+    if method == hyper::Method::POST
+        && guardkit_core::mcp::McpInspector::matches_path(&h.core.cfg.mcp, uri.path())
+    {
+        return handle_mcp_request(
+            req,
+            peer,
+            tls_meta,
+            &verdict,
+            verified_agent_header.as_deref(),
+            paid_payer_header.as_deref(),
+            payment_response_header.as_deref(),
+            h,
+        )
+        .await;
     }
 
     // --- 3) forward upstream via hyper-util client ---
@@ -1140,6 +1161,204 @@ async fn handle_admin(req: Request<Incoming>, core: &GuardCore) -> Response<Prox
                 ))
                 .unwrap()
         }
+        ("GET", "/mcp/pins") => {
+            let pins = core.lock_mcp().list_pins();
+            let json = serde_json::to_string_pretty(&pins).unwrap_or_else(|_| "[]".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
+        }
+        ("POST", "/mcp/pins") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(col) => col.to_bytes(),
+                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            };
+            let v: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return plain_response(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")),
+            };
+            if v.get("reset").and_then(|x| x.as_bool()) == Some(true) {
+                core.lock_mcp().reset_pins();
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(full_body(r#"{"reset":true}"#))
+                    .unwrap();
+            }
+            let tool = v.get("tool").and_then(|x| x.as_str()).unwrap_or("");
+            let sha = v.get("sha256").and_then(|x| x.as_str()).unwrap_or("");
+            if tool.is_empty() || sha.is_empty() {
+                return plain_response(StatusCode::BAD_REQUEST, "tool and sha256 are required");
+            }
+            core.lock_mcp().set_pin(tool.to_string(), sha.to_string());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(full_body(
+                    serde_json::json!({ "pinned": tool, "sha256": sha }).to_string(),
+                ))
+                .unwrap()
+        }
         _ => plain_response(StatusCode::NOT_FOUND, "Not Found"),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_mcp_request(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    tls_meta: Option<&ConnTlsMeta>,
+    verdict: &guardkit_core::Verdict,
+    verified_agent: Option<&str>,
+    paid_payer: Option<&str>,
+    payment_response: Option<&str>,
+    h: &Handler,
+) -> Response<ProxyBody> {
+    let path = req.uri().path().to_string();
+    let (parts, body) = req.into_parts();
+    let req_bytes = match body.collect().await {
+        Ok(col) => col.to_bytes(),
+        Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read MCP body"),
+    };
+    if req_bytes.len() > h.core.cfg.mcp.max_body_bytes {
+        return plain_response(StatusCode::PAYLOAD_TOO_LARGE, "MCP payload too large");
+    }
+
+    let (rpc_method, rpc_id) = match h.core.inspect_mcp_request(
+        &path,
+        &req_bytes,
+        &verdict.session_id,
+        verified_agent,
+    ) {
+        guardkit_core::mcp::McpRequestOutcome::Allow {
+            rpc_method, rpc_id, ..
+        } => (rpc_method, rpc_id),
+        guardkit_core::mcp::McpRequestOutcome::Block {
+            rpc_id,
+            reason,
+            quota_exceeded,
+            ..
+        } => {
+            let status = if quota_exceeded {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            let err_json = guardkit_core::mcp::jsonrpc_error_body(&rpc_id, -32001, reason);
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("x-guard-reason", reason)
+                .body(full_body(err_json))
+                .unwrap();
+        }
+    };
+
+    // Rebuild upstream request with buffered JSON-RPC payload
+    let pq = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/");
+    let target_str = format!("{}{pq}", h.upstream);
+    let target_uri: Uri = match target_str.parse() {
+        Ok(u) => u,
+        Err(_) => return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+    };
+    let mut up_parts = parts;
+    strip_hop_by_hop(&mut up_parts.headers);
+    up_parts.headers.remove(header::HOST);
+    up_parts.headers.remove(header::CONTENT_LENGTH);
+    up_parts.headers.remove("x-guard-ja4");
+    up_parts.headers.remove("x-guard-tls-browser");
+    up_parts.headers.remove("x-guard-score");
+    up_parts.headers.remove("x-guard-action");
+    up_parts.headers.remove("x-guard-agent");
+    up_parts.headers.remove("x-guard-payment");
+    up_parts.version = hyper::Version::HTTP_11;
+    if let Some(auth) = target_uri.authority() {
+        if let Ok(v) = HeaderValue::from_str(auth.as_str()) {
+            up_parts.headers.insert(header::HOST, v);
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(&peer.ip().to_string()) {
+        up_parts
+            .headers
+            .insert(HeaderName::from_static("x-forwarded-for"), v);
+    }
+    if let Some(agent) = verified_agent {
+        if let Ok(v) = HeaderValue::from_str(agent) {
+            up_parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-agent"), v);
+        }
+    }
+    if let Some(payer) = paid_payer {
+        if let Ok(v) = HeaderValue::from_str(&format!("paid:{payer}")) {
+            up_parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-payment"), v);
+        }
+    }
+    if let Some(meta) = tls_meta {
+        if let Ok(v) = HeaderValue::from_str(&meta.ja4) {
+            up_parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-ja4"), v);
+        }
+    }
+    up_parts.uri = target_uri;
+    let up_req = Request::from_parts(up_parts, Full::new(req_bytes));
+
+    let up_res = match h.buffered_client.request(up_req).await {
+        Ok(r) => r,
+        Err(_) => return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+    };
+    let (mut res_parts, res_body) = up_res.into_parts();
+    strip_hop_by_hop(&mut res_parts.headers);
+    if let Some(pay_resp) = payment_response {
+        if let Ok(v) = HeaderValue::from_str(pay_resp) {
+            res_parts
+                .headers
+                .insert(HeaderName::from_static("payment-response"), v);
+        }
+    }
+
+    // For `tools/list`, inspect upstream response for Tool Poisoning & SHA-256 pin mismatches!
+    if rpc_method == "tools/list" {
+        let res_bytes = match res_body.collect().await {
+            Ok(col) => col.to_bytes(),
+            Err(_) => return plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+        };
+        if let guardkit_core::mcp::McpResponseOutcome::Poisoned {
+            tool_name, reason, ..
+        } = h
+            .core
+            .inspect_mcp_tools_list(&path, &res_bytes, &verdict.session_id)
+        {
+            let err_json = guardkit_core::mcp::jsonrpc_error_body(
+                &rpc_id,
+                -32002,
+                &format!("{reason}:{tool_name}"),
+            );
+            return Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .header("x-guard-reason", reason)
+                .body(full_body(err_json))
+                .unwrap();
+        }
+        res_parts.headers.remove(header::CONTENT_LENGTH);
+        if let Ok(v) = HeaderValue::from_str(&res_bytes.len().to_string()) {
+            res_parts.headers.insert(header::CONTENT_LENGTH, v);
+        }
+        return Response::from_parts(res_parts, full_body(res_bytes));
+    }
+
+    Response::from_parts(res_parts, res_body.boxed())
 }
