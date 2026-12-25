@@ -261,3 +261,84 @@ async fn tls_http2_alpn_negotiation_and_ja4_work() {
         "expected h2 JA4, got {body}"
     );
 }
+
+#[tokio::test]
+async fn proxy_forwards_to_https_upstream_with_custom_ca() {
+    let cert = generate_test_cert();
+    let acceptor = tls::build_tls_acceptor_from_pem(&cert.cert_pem, &cert.key_pem).unwrap();
+
+    // Local HTTPS upstream server on 127.0.0.1:<port> (cert SAN = localhost)
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = up_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = match up_listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(tls_stream) = acc.accept(sock).await {
+                    let _ = Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tls_stream),
+                            service_fn(|_req: Request<Incoming>| async move {
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "text/plain")
+                                        .body(Full::new(Bytes::from("https-upstream-ok")))
+                                        .unwrap(),
+                                )
+                            }),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    // GuardKit HTTP listener forwarding to https://localhost:{up_port} using custom CA bundle
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let core = GuardCore::new(None);
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let opts = proxy::ProxyOptions {
+        trust_proxy_headers: false,
+        upstream_ca_pem: Some(cert.cert_pem.clone()),
+    };
+    tokio::spawn(async move {
+        let _ = proxy::serve_listener_with_options(
+            proxy_listener,
+            format!("https://localhost:{up_port}"),
+            core,
+            opts,
+            rx,
+        )
+        .await;
+    });
+
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .uri("/")
+        .header(header::HOST, proxy_addr.to_string())
+        .header(
+            header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0",
+        )
+        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header("sec-fetch-mode", "navigate")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let res = sender.send_request(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"https-upstream-ok");
+}

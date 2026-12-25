@@ -1323,3 +1323,59 @@ async fn proxy_admin_auth_traces_reload_and_path_traversal_hardening() {
         .unwrap();
     assert_eq!(after_reload.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn proxy_shadow_mode_observes_without_blocking_and_graceful_drain_works() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config {
+        mode: "shadow".into(),
+        ..Default::default()
+    };
+    cfg.thresholds.block = 60;
+    cfg.proxy.drain_timeout_s = 2;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let core = GuardCore::new(Some(cfg));
+    let (tx, rx) = tokio::sync::watch::channel(false);
+
+    let c = core.clone();
+    let srv_handle = tokio::spawn(async move {
+        proxy::serve_listener_with_options(
+            listener,
+            format!("http://{upstream}"),
+            c,
+            proxy::ProxyOptions::default(),
+            rx,
+        )
+        .await
+    });
+
+    let client = http_client();
+    // In shadow mode, curl (score 60 >= block 60) is NOT blocked: reaches upstream, but trace records action="block"
+    let res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"upstream-home");
+
+    let traces = core.query_traces(5, Some("block"), None, None);
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].status, 200);
+
+    // Trigger graceful shutdown -> server exits cleanly
+    let _ = tx.send(true);
+    let res = tokio::time::timeout(std::time::Duration::from_secs(3), srv_handle)
+        .await
+        .expect("server must exit promptly on graceful drain")
+        .unwrap();
+    assert!(res.is_ok());
+}

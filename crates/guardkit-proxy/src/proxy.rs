@@ -4,8 +4,10 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, LengthLimitError, Limited};
@@ -13,13 +15,14 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Uri};
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Notify, Semaphore};
+
+use crate::upstream::UpstreamConnector;
 
 pub use guardkit_core::GuardCore;
 
@@ -128,31 +131,41 @@ fn empty_response(status: StatusCode) -> Response<ProxyBody> {
         .unwrap()
 }
 
+/// Runtime proxy options (proxy header trust & optional custom CA bundle for HTTPS upstreams).
+#[derive(Clone, Debug, Default)]
+pub struct ProxyOptions {
+    pub trust_proxy_headers: bool,
+    pub upstream_ca_pem: Option<Vec<u8>>,
+}
+
 #[derive(Clone)]
 struct Handler {
     upstream: String,
     core: GuardCore,
-    client: Client<HttpConnector, Incoming>,
-    buffered_client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<UpstreamConnector, Incoming>,
+    buffered_client: Client<UpstreamConnector, Full<Bytes>>,
     tarpit_sem: Arc<Semaphore>,
     trust_proxy_headers: bool,
 }
 
 impl Handler {
-    fn new(upstream: String, core: GuardCore, trust_proxy_headers: bool) -> Self {
-        let client: Client<HttpConnector, Incoming> =
-            Client::builder(TokioExecutor::new()).build_http();
-        let buffered_client: Client<HttpConnector, Full<Bytes>> =
-            Client::builder(TokioExecutor::new()).build_http();
-        let max_conc = core.config().tarpit.max_concurrent.max(1);
-        Self {
+    fn new(upstream: String, core: GuardCore, opts: &ProxyOptions) -> Result<Self, String> {
+        let cfg = core.config();
+        let conn_timeout = Duration::from_millis(cfg.proxy.upstream_connect_timeout_ms.max(100));
+        let connector = UpstreamConnector::new(conn_timeout, opts.upstream_ca_pem.as_deref())?;
+        let client: Client<UpstreamConnector, Incoming> =
+            Client::builder(TokioExecutor::new()).build(connector.clone());
+        let buffered_client: Client<UpstreamConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build(connector);
+        let max_conc = cfg.tarpit.max_concurrent.max(1);
+        Ok(Self {
             upstream: upstream.trim_end_matches('/').to_string(),
             core,
             client,
             buffered_client,
             tarpit_sem: Arc::new(Semaphore::new(max_conc)),
-            trust_proxy_headers,
-        }
+            trust_proxy_headers: opts.trust_proxy_headers,
+        })
     }
 }
 
@@ -171,9 +184,32 @@ pub async fn serve(
     core: GuardCore,
     trust_proxy_headers: bool,
 ) -> std::io::Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    serve_with_shutdown(
+        addr,
+        upstream,
+        core,
+        ProxyOptions {
+            trust_proxy_headers,
+            upstream_ca_pem: None,
+        },
+        rx,
+    )
+    .await
+}
+
+/// Serve plaintext HTTP requests with HTTPS upstream support and graceful connection draining.
+pub async fn serve_with_shutdown(
+    addr: SocketAddr,
+    upstream: String,
+    core: GuardCore,
+    opts: ProxyOptions,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    serve_listener(listener, upstream, core, trust_proxy_headers).await;
-    Ok(())
+    serve_listener_with_options(listener, upstream, core, opts, shutdown)
+        .await
+        .map_err(std::io::Error::other)
 }
 
 /// Serve plaintext HTTP requests on an already-bound `TcpListener` (useful for tests on port `0`).
@@ -183,22 +219,72 @@ pub async fn serve_listener(
     core: GuardCore,
     trust_proxy_headers: bool,
 ) {
-    let handler = Handler::new(upstream, core, trust_proxy_headers);
+    let (_tx, rx) = watch::channel(false);
+    let _ = serve_listener_with_options(
+        listener,
+        upstream,
+        core,
+        ProxyOptions {
+            trust_proxy_headers,
+            upstream_ca_pem: None,
+        },
+        rx,
+    )
+    .await;
+}
+
+/// Serve plaintext HTTP requests on an already-bound listener with full options and graceful drain.
+pub async fn serve_listener_with_options(
+    listener: TcpListener,
+    upstream: String,
+    core: GuardCore,
+    opts: ProxyOptions,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let handler = Handler::new(upstream, core.clone(), &opts)?;
+    let max_conns = core.config().proxy.max_connections.max(1);
+    let conn_sem = Arc::new(Semaphore::new(max_conns));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let drain_notify = Arc::new(Notify::new());
 
     loop {
-        let (sock, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            res = listener.accept() => res,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let (sock, peer) = match accepted {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("accept error: {e}");
                 continue;
             }
         };
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            eprintln!("connection limit ({max_conns}) reached, rejecting {peer}");
+            drop(sock);
+            continue;
+        };
 
         let h = handler.clone();
+        let inflight = in_flight.clone();
+        let notify = drain_notify.clone();
+        inflight.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
+            let _permit = permit;
             serve_io(sock, peer, None, h).await;
+            if inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+                notify.notify_waiters();
+            }
         });
     }
+
+    drain_in_flight(&in_flight, &drain_notify, core.config().proxy.drain_timeout_s).await;
+    Ok(())
 }
 
 #[cfg(feature = "tls")]
@@ -209,9 +295,35 @@ pub async fn serve_tls(
     trust_proxy_headers: bool,
     acceptor: tokio_rustls::TlsAcceptor,
 ) -> std::io::Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    serve_tls_with_shutdown(
+        addr,
+        upstream,
+        core,
+        ProxyOptions {
+            trust_proxy_headers,
+            upstream_ca_pem: None,
+        },
+        acceptor,
+        rx,
+    )
+    .await
+}
+
+/// Serve TLS-terminated requests with JA4, HTTPS upstream support, and graceful draining.
+#[cfg(feature = "tls")]
+pub async fn serve_tls_with_shutdown(
+    addr: SocketAddr,
+    upstream: String,
+    core: GuardCore,
+    opts: ProxyOptions,
+    acceptor: tokio_rustls::TlsAcceptor,
+    shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    serve_tls_listener(listener, upstream, core, trust_proxy_headers, acceptor).await;
-    Ok(())
+    serve_tls_listener_with_options(listener, upstream, core, opts, acceptor, shutdown)
+        .await
+        .map_err(std::io::Error::other)
 }
 
 /// Serve TLS-terminated requests with pre-handshake JA4 fingerprinting on an already-bound listener.
@@ -223,20 +335,67 @@ pub async fn serve_tls_listener(
     trust_proxy_headers: bool,
     acceptor: tokio_rustls::TlsAcceptor,
 ) {
-    let handler = Handler::new(upstream, core, trust_proxy_headers);
+    let (_tx, rx) = watch::channel(false);
+    let _ = serve_tls_listener_with_options(
+        listener,
+        upstream,
+        core,
+        ProxyOptions {
+            trust_proxy_headers,
+            upstream_ca_pem: None,
+        },
+        acceptor,
+        rx,
+    )
+    .await;
+}
+
+/// Serve TLS-terminated requests on an already-bound listener with full options and graceful drain.
+#[cfg(feature = "tls")]
+pub async fn serve_tls_listener_with_options(
+    listener: TcpListener,
+    upstream: String,
+    core: GuardCore,
+    opts: ProxyOptions,
+    acceptor: tokio_rustls::TlsAcceptor,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let handler = Handler::new(upstream, core.clone(), &opts)?;
+    let max_conns = core.config().proxy.max_connections.max(1);
+    let conn_sem = Arc::new(Semaphore::new(max_conns));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let drain_notify = Arc::new(Notify::new());
 
     loop {
-        let (sock, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            res = listener.accept() => res,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let (sock, peer) = match accepted {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("accept error: {e}");
                 continue;
             }
         };
+        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            eprintln!("connection limit ({max_conns}) reached, rejecting {peer}");
+            drop(sock);
+            continue;
+        };
 
         let h = handler.clone();
         let acc = acceptor.clone();
+        let inflight = in_flight.clone();
+        let notify = drain_notify.clone();
+        inflight.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
+            let _permit = permit;
             match crate::tls::accept_with_ja4(sock, &acc, &h.core).await {
                 Ok((tls_stream, meta)) => {
                     serve_io(tls_stream, peer, meta, h).await;
@@ -245,7 +404,34 @@ pub async fn serve_tls_listener(
                     eprintln!("tls accept error ({peer}): {e}");
                 }
             }
+            if inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+                notify.notify_waiters();
+            }
         });
+    }
+
+    drain_in_flight(&in_flight, &drain_notify, core.config().proxy.drain_timeout_s).await;
+    Ok(())
+}
+
+async fn drain_in_flight(in_flight: &AtomicUsize, notify: &Notify, timeout_s: u64) {
+    let remaining = in_flight.load(Ordering::SeqCst);
+    if remaining == 0 {
+        return;
+    }
+    eprintln!("draining {remaining} in-flight connection(s) (deadline {timeout_s}s)...");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_s.max(1));
+    while in_flight.load(Ordering::SeqCst) > 0 {
+        if tokio::time::timeout_at(deadline, notify.notified())
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "drain timeout reached with {} connection(s) still open",
+                in_flight.load(Ordering::SeqCst)
+            );
+            break;
+        }
     }
 }
 
@@ -254,7 +440,20 @@ where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let tls_meta = Arc::new(tls_meta);
-    let conn_result = Builder::new(TokioExecutor::new())
+    let pcfg = h.core.config().proxy.clone();
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_millis(
+            pcfg.http1_header_read_timeout_ms.max(500),
+        ));
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(pcfg.http2_max_concurrent_streams.max(1));
+
+    let conn_result = builder
         .serve_connection(
             TokioIo::new(io),
             service_fn(move |req: Request<Incoming>| {
@@ -323,6 +522,7 @@ async fn handle(
     let ua = headers.get("user-agent").cloned().unwrap_or_default();
     let ip = client_ip(&headers, peer, h.trust_proxy_headers);
     let cfg = h.core.config();
+    let shadow_mode = cfg.is_shadow();
     let prefix = cfg.honeypot_prefix();
 
     // --- 1) guard routes (matched on normalized path) ---
@@ -493,60 +693,64 @@ async fn handle(
     let mut payment_response_header: Option<String> = None;
     let mut paid_payer_header: Option<String> = None;
 
-    let mut resp = match verdict.action {
-        "block" => Some(plain_response(StatusCode::FORBIDDEN, "Forbidden")),
-        "paywall" => {
-            match h.core.check_paywall(
-                &norm_path,
-                method.as_str(),
-                &headers,
-                &sid,
-                verified_wba_operator.as_deref(),
-            ) {
-                guardkit_core::paywall::PaywallOutcome::Free => None,
-                guardkit_core::paywall::PaywallOutcome::Paid {
-                    payer,
-                    payment_response_b64,
-                    ..
-                } => {
-                    payment_response_header = Some(payment_response_b64);
-                    paid_payer_header = Some(payer);
-                    None
-                }
-                guardkit_core::paywall::PaywallOutcome::Required { reason } => {
-                    let ch = guardkit_core::paywall::build_challenge(
-                        &cfg.paywall,
-                        &norm_path,
-                        reason,
-                    );
-                    Some(
-                        Response::builder()
-                            .status(StatusCode::PAYMENT_REQUIRED)
-                            .header(header::CONTENT_TYPE, "application/json")
-                            .header(header::CACHE_CONTROL, "no-store")
-                            .header("payment-required", ch.payment_required_b64)
-                            .header("crawler-price", ch.crawler_price)
-                            .body(full_body(ch.body_json))
-                            .unwrap(),
-                    )
+    let mut resp = if shadow_mode {
+        None
+    } else {
+        match verdict.action {
+            "block" => Some(plain_response(StatusCode::FORBIDDEN, "Forbidden")),
+            "paywall" => {
+                match h.core.check_paywall(
+                    &norm_path,
+                    method.as_str(),
+                    &headers,
+                    &sid,
+                    verified_wba_operator.as_deref(),
+                ) {
+                    guardkit_core::paywall::PaywallOutcome::Free => None,
+                    guardkit_core::paywall::PaywallOutcome::Paid {
+                        payer,
+                        payment_response_b64,
+                        ..
+                    } => {
+                        payment_response_header = Some(payment_response_b64);
+                        paid_payer_header = Some(payer);
+                        None
+                    }
+                    guardkit_core::paywall::PaywallOutcome::Required { reason } => {
+                        let ch = guardkit_core::paywall::build_challenge(
+                            &cfg.paywall,
+                            &norm_path,
+                            reason,
+                        );
+                        Some(
+                            Response::builder()
+                                .status(StatusCode::PAYMENT_REQUIRED)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .header(header::CACHE_CONTROL, "no-store")
+                                .header("payment-required", ch.payment_required_b64)
+                                .header("crawler-price", ch.crawler_price)
+                                .body(full_body(ch.body_json))
+                                .unwrap(),
+                        )
+                    }
                 }
             }
-        }
-        "challenge" => {
-            let target_path = uri
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .unwrap_or("/");
-            Some(challenge_response(&h.core, &prefix, &sid, target_path))
-        }
-        "tarpit" => {
-            if let Ok(_permit) = h.tarpit_sem.try_acquire() {
-                let delay = h.core.tarpit_delay_ms();
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            "challenge" => {
+                let target_path = uri
+                    .path_and_query()
+                    .map(|pq| pq.as_str())
+                    .unwrap_or("/");
+                Some(challenge_response(&h.core, &prefix, &sid, target_path))
             }
-            None
+            "tarpit" => {
+                if let Ok(_permit) = h.tarpit_sem.try_acquire() {
+                    let delay = h.core.tarpit_delay_ms();
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                None
+            }
+            _ => None,
         }
-        _ => None,
     };
 
     if let Some(early) = resp.take() {
@@ -656,9 +860,18 @@ async fn handle(
         }
     }
 
-    let upstream_res = match h.client.request(upstream_req).await {
-        Ok(res) => res,
-        Err(e) => {
+    if shadow_mode {
+        upstream_req.headers_mut().insert(
+            HeaderName::from_static("x-guard-shadow"),
+            HeaderValue::from_static("true"),
+        );
+    }
+
+    let up_timeout = Duration::from_millis(cfg.proxy.upstream_response_timeout_ms.max(100));
+    let upstream_res = match tokio::time::timeout(up_timeout, h.client.request(upstream_req)).await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => {
             eprintln!("upstream error: {e}");
             let r = plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
             h.core.record_trace(guardkit_core::obs::TraceRecord {
@@ -669,6 +882,31 @@ async fn handle(
                 method: method.to_string(),
                 path: norm_path,
                 status: 502,
+                client_ip: ip,
+                sid,
+                proto: proto_label.to_string(),
+                ja4: verdict.ja4.clone(),
+                score: verdict.score,
+                action: verdict.action.to_string(),
+                signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
+                agent: verified_agent_header,
+                payment: paid_payer_header.map(|p| format!("paid:{p}")),
+                mcp_tool: None,
+                unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+            });
+            return attach_trace_headers(r, &trace_id, &traceparent);
+        }
+        Err(_) => {
+            eprintln!("upstream response timeout ({}ms)", up_timeout.as_millis());
+            let r = plain_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout");
+            h.core.record_trace(guardkit_core::obs::TraceRecord {
+                trace_id: trace_id.clone(),
+                span_id,
+                ts_ms: started_ms,
+                duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                method: method.to_string(),
+                path: norm_path,
+                status: 504,
                 client_ip: ip,
                 sid,
                 proto: proto_label.to_string(),
@@ -718,7 +956,7 @@ async fn handle(
     });
 
     // --- 4) streaming trap injection on uncompressed text/html when action == trap (Gap G2) ---
-    if verdict.action == "trap" && is_injectable_html(&parts.headers) {
+    if !shadow_mode && verdict.action == "trap" && is_injectable_html(&parts.headers) {
         let count = cfg.honeypot.tokens_per_page;
         let toks = guardkit_core::traplib::probe_tokens(&sid, count);
         h.core.register_probes(&sid, &toks);
@@ -819,6 +1057,7 @@ fn build_upstream_request(
     parts.headers.remove("x-guard-unknowns");
     parts.headers.remove("x-guard-proto");
     parts.headers.remove("x-guard-payment");
+    parts.headers.remove("x-guard-shadow");
 
     let proto_label = match parts.version {
         hyper::Version::HTTP_2 => "h2",
@@ -1758,9 +1997,16 @@ async fn handle_mcp_request(
     up_parts.uri = target_uri;
     let up_req = Request::from_parts(up_parts, Full::new(req_bytes));
 
-    let up_res = match h.buffered_client.request(up_req).await {
-        Ok(r) => r,
-        Err(_) => return (plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"), tool_name),
+    let up_timeout = Duration::from_millis(cfg.proxy.upstream_response_timeout_ms.max(100));
+    let up_res = match tokio::time::timeout(up_timeout, h.buffered_client.request(up_req)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return (plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"), tool_name),
+        Err(_) => {
+            return (
+                plain_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"),
+                tool_name,
+            )
+        }
     };
     let (mut res_parts, res_body) = up_res.into_parts();
     strip_hop_by_hop(&mut res_parts.headers);

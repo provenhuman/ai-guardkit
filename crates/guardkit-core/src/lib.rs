@@ -106,6 +106,9 @@ pub struct Verdict {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Enforcement mode: `"enforce"` (default) or `"shadow"` (observe-only: score/log/trace without blocking).
+    #[serde(default = "default_mode")]
+    pub mode: String,
     pub thresholds: Thresholds,
     pub signals: SignalWeights,
     pub jitter_ratio: f64,
@@ -124,6 +127,40 @@ pub struct Config {
     pub paywall: paywall::PaywallCfg,
     pub mcp: mcp::McpCfg,
     pub obs: obs::ObsCfg,
+    pub proxy: ProxyCfg,
+}
+fn default_mode() -> String {
+    "enforce".into()
+}
+
+/// Network timeouts, connection caps, and HTTP/2 flood-control limits for `guardkit-proxy`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct ProxyCfg {
+    /// Maximum concurrent client TCP connections accepted by the proxy.
+    pub max_connections: usize,
+    /// Timeout establishing a TCP/TLS connection to the upstream (milliseconds).
+    pub upstream_connect_timeout_ms: u64,
+    /// Timeout waiting for upstream response headers (milliseconds).
+    pub upstream_response_timeout_ms: u64,
+    /// HTTP/1.1 header read timeout against Slowloris clients (milliseconds).
+    pub http1_header_read_timeout_ms: u64,
+    /// Maximum concurrent HTTP/2 streams per client connection (mitigates rapid-reset / flood).
+    pub http2_max_concurrent_streams: u32,
+    /// Graceful drain deadline on SIGTERM/Ctrl+C before exiting (seconds).
+    pub drain_timeout_s: u64,
+}
+impl Default for ProxyCfg {
+    fn default() -> Self {
+        Self {
+            max_connections: 4096,
+            upstream_connect_timeout_ms: 5_000,
+            upstream_response_timeout_ms: 30_000,
+            http1_header_read_timeout_ms: 10_000,
+            http2_max_concurrent_streams: 128,
+            drain_timeout_s: 15,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -309,6 +346,7 @@ impl Default for StoreCfg {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mode: default_mode(),
             thresholds: Thresholds::default(),
             signals: SignalWeights::default(),
             jitter_ratio: 0.2,
@@ -327,6 +365,7 @@ impl Default for Config {
             paywall: paywall::PaywallCfg::default(),
             mcp: mcp::McpCfg::default(),
             obs: obs::ObsCfg::default(),
+            proxy: ProxyCfg::default(),
         }
     }
 }
@@ -339,6 +378,97 @@ impl Config {
     /// Strict JSON parser that surfaces syntax/type errors instead of silently using defaults.
     pub fn try_from_json(s: &str) -> Result<Config, serde_json::Error> {
         serde_json::from_str(s)
+    }
+
+    /// Returns true when running in observe-only (`mode == "shadow"`) mode.
+    pub fn is_shadow(&self) -> bool {
+        self.mode.eq_ignore_ascii_case("shadow")
+    }
+
+    /// Generate a ready-to-use JSON config for a named deployment preset with fresh random secrets.
+    /// Supported presets: `anti-scraper`, `publisher`, `mcp-gateway`, `agent-gateway`.
+    pub fn preset_json(preset: &str) -> Result<String, String> {
+        let session_secret = random_hex(24);
+        let watermark_secret = random_hex(24);
+        let receipt_secret = random_hex(24);
+        let val = match preset {
+            "anti-scraper" => serde_json::json!({
+                "mode": "enforce",
+                "pow_difficulty": 3,
+                "store": { "session_secret": session_secret, "trust_session_header": false },
+                "traps": {
+                    "density": 0.3,
+                    "prompt_injection": false,
+                    "watermark": true,
+                    "watermark_secret": watermark_secret
+                },
+                "labyrinth": { "enabled": true, "delay_ms": 120, "links_per_page": 5, "paragraphs": 4 },
+                "allowlist": { "ips": [], "paths": ["/healthz", "/robots.txt", "/sitemap.xml", "/static/*"], "user_agents": [] },
+                "obs": { "json_logs": true, "max_traces": 512, "auth_health_endpoints": false },
+                "proxy": { "max_connections": 4096, "upstream_connect_timeout_ms": 5000, "upstream_response_timeout_ms": 30000, "http1_header_read_timeout_ms": 10000, "http2_max_concurrent_streams": 128, "drain_timeout_s": 15 }
+            }),
+            "publisher" => serde_json::json!({
+                "mode": "enforce",
+                "store": { "session_secret": session_secret, "trust_session_header": false },
+                "traps": {
+                    "density": 0.3,
+                    "prompt_injection": false,
+                    "watermark": true,
+                    "watermark_secret": watermark_secret
+                },
+                "labyrinth": { "enabled": true, "delay_ms": 120 },
+                "allowlist": { "ips": [], "paths": ["/healthz", "/robots.txt", "/sitemap.xml", "/.well-known/*"], "user_agents": [] },
+                "web_bot_auth": { "enabled": true, "trusted_keys": [] },
+                "paywall": {
+                    "enabled": true,
+                    "price_usd": "0.002",
+                    "asset": "USDC",
+                    "network": "base",
+                    "pay_to": "0x0000000000000000000000000000000000000000",
+                    "free_paths": ["/robots.txt", "/sitemap.xml", "/.well-known/*"],
+                    "receipt_secret": receipt_secret,
+                    "trigger_score": 55
+                },
+                "obs": { "json_logs": true, "max_traces": 512 }
+            }),
+            "mcp-gateway" => serde_json::json!({
+                "mode": "enforce",
+                "store": { "session_secret": session_secret, "trust_session_header": false },
+                "traps": { "prompt_injection": false, "watermark": false, "watermark_secret": watermark_secret },
+                "allowlist": { "ips": [], "paths": ["/healthz", "/mcp", "/mcp/*"], "user_agents": [] },
+                "mandates": { "enabled": true, "trusted_owners": [] },
+                "web_bot_auth": { "enabled": true, "trusted_keys": [] },
+                "mcp": {
+                    "enabled": true,
+                    "paths": ["/mcp", "/mcp/*"],
+                    "allowed_tools": [],
+                    "denied_tools": ["exec_shell", "run_command"],
+                    "require_verified_agent": true,
+                    "pin_tool_definitions": true,
+                    "scan_tool_poisoning": true,
+                    "enforce_header_consistency": true,
+                    "max_calls_per_session": 100,
+                    "max_calls_per_ip": 200,
+                    "max_body_bytes": 262144
+                },
+                "obs": { "json_logs": true, "max_traces": 1024 }
+            }),
+            "agent-gateway" => serde_json::json!({
+                "mode": "shadow",
+                "store": { "session_secret": session_secret, "trust_session_header": false },
+                "traps": { "prompt_injection": false, "watermark": true, "watermark_secret": watermark_secret },
+                "allowlist": { "ips": [], "paths": ["/healthz"], "user_agents": [] },
+                "mandates": { "enabled": true, "trusted_owners": [] },
+                "web_bot_auth": { "enabled": true, "trusted_keys": [] },
+                "obs": { "json_logs": true, "max_traces": 1024 }
+            }),
+            other => {
+                return Err(format!(
+                    "unknown preset '{other}' (expected: anti-scraper, publisher, mcp-gateway, agent-gateway)"
+                ))
+            }
+        };
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
     }
 
     /// Return config field names that are still set to built-in default cryptographic secrets.
@@ -2022,6 +2152,19 @@ fn cv(deltas: &[i64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presets_generate_valid_configs_with_unique_secrets() {
+        for preset in ["anti-scraper", "publisher", "mcp-gateway", "agent-gateway"] {
+            let json = Config::preset_json(preset).expect("valid preset");
+            let cfg = Config::try_from_json(&json).expect("preset parses cleanly");
+            assert!(
+                cfg.default_secret_warnings().is_empty(),
+                "preset {preset} must not ship default secrets"
+            );
+        }
+        assert!(Config::preset_json("unknown-preset").is_err());
+    }
 
     #[test]
     fn action_boundaries() {

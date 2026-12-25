@@ -60,18 +60,18 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [x] **S** Startup warning or hard failure when the default `traps.watermark_secret` or `paywall.receipt_secret` is used with a non-loopback `--listen`.
 
 ### Network & operations
-- [ ] **M** HTTPS upstream support (`hyper-rustls` connector, SNI, CA bundle, optional mTLS).
-- [ ] **M** Timeouts and limits:
+- [x] **M** HTTPS upstream support (`hyper-rustls` connector, SNI, CA bundle, optional mTLS).
+- [x] **M** Timeouts and limits:
   - TLS `ClientHello` peek, header read, upstream connect/response, and idle;
   - max concurrent connections;
   - HTTP/2 stream limits (rapid-reset / CONTINUATION flood).
-- [ ] **S** Graceful drain on `SIGTERM` / `Ctrl+C`: stop accepting, finish in-flight requests with a deadline, then flush state.
-- [ ] **M** `mode: "shadow"` (observe-only): score, log, and trace without enforcing.
-- [ ] **S** `guardkit init --preset anti-scraper | publisher | mcp-gateway | agent-gateway` generates a config with fresh secrets.
+- [x] **S** Graceful drain on `SIGTERM` / `Ctrl+C`: stop accepting, finish in-flight requests with a deadline, then flush state.
+- [x] **M** `mode: "shadow"` (observe-only): score, log, and trace without enforcing.
+- [x] **S** `guardkit init --preset anti-scraper | publisher | mcp-gateway | agent-gateway` generates a config with fresh secrets.
 
 ### Supply chain
-- [ ] **S** Pin GitHub Actions by commit SHA. Add `cargo audit` and `cargo deny` to CI.
-- [ ] **S** Generate an SBOM (CycloneDX) and sign release artifacts and container images (cosign / SLSA provenance).
+- [x] **S** Pin GitHub Actions by commit SHA. Add `cargo audit` and `cargo deny` to CI.
+- [x] **S** Generate an SBOM (CycloneDX) and sign release artifacts and container images (cosign / SLSA provenance).
 
 ---
 
