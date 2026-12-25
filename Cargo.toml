@@ -1,0 +1,6 @@
+[workspace]
+members = ["crates/guardkit-core", "crates/guardkit-proxy", "crates/guardkit-axum"]
+resolver = "2"
+
+[workspace.dependencies]
+guardkit-core = { path = "crates/guardkit-core" }
