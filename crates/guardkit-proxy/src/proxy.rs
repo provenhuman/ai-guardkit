@@ -325,16 +325,63 @@ async fn handle(
         guardkit_core::mandate::MandateOutcome::NotPresent => None,
     };
 
+    // --- 1.6) RFC 9421 Web Bot Auth verification ---
+    let mut verified_agent_header: Option<String> = verified_mandate
+        .as_ref()
+        .map(|mid| format!("verified:{mid}"));
+    let mut wba_override_action: Option<&'static str> = None;
+
+    if verified_agent_header.is_none() {
+        let authority = headers
+            .get("host")
+            .map(String::as_str)
+            .or_else(|| uri.authority().map(|a| a.as_str()))
+            .unwrap_or("localhost");
+        let wba_req = guardkit_core::web_bot_auth::HttpSigRequest {
+            method: method.as_str(),
+            authority,
+            scheme: if tls_meta.is_some() { "https" } else { "http" },
+            path: uri.path(),
+            query: uri.query(),
+            headers: &headers,
+        };
+        match h.core.check_web_bot_auth(&wba_req, &prelim_sid) {
+            guardkit_core::web_bot_auth::WebBotOutcome::NotPresent => {}
+            guardkit_core::web_bot_auth::WebBotOutcome::Rejected { reason, .. } => {
+                return Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-guard-reason", reason)
+                    .body(full_body(reason))
+                    .unwrap();
+            }
+            guardkit_core::web_bot_auth::WebBotOutcome::Verified {
+                operator, policy, ..
+            } => {
+                verified_agent_header = Some(format!("web-bot-auth:{operator}"));
+                wba_override_action = Some(match policy.as_str() {
+                    "block" => "block",
+                    "tarpit" => "tarpit",
+                    "paywall" => "paywall",
+                    "trap" => "trap",
+                    "warn" => "warn",
+                    _ => "allow",
+                });
+            }
+        }
+    }
+
     // --- 2) inspect -> action ---
-    let verdict = if let Some(ref mid) = verified_mandate {
+    let verdict = if let Some(ref agent_label) = verified_agent_header {
         guardkit_core::Verdict {
             score: 0,
-            action: "allow",
+            action: wba_override_action.unwrap_or("allow"),
             signals: Vec::new(),
             session_id: prelim_sid,
             ja4: tls_meta.map(|m| m.ja4.clone()),
             unknowns: Vec::new(),
-            mandate_id: Some(mid.clone()),
+            mandate_id: Some(agent_label.clone()),
         }
     } else {
         let ctx = guardkit_core::Ctx {
@@ -514,7 +561,12 @@ fn build_upstream_request(
             .insert(HeaderName::from_static("x-guard-action"), v);
     }
     if let Some(ref mid) = verdict.mandate_id {
-        if let Ok(v) = HeaderValue::from_str(&format!("verified:{mid}")) {
+        let val = if mid.contains(':') {
+            mid.clone()
+        } else {
+            format!("verified:{mid}")
+        };
+        if let Ok(v) = HeaderValue::from_str(&val) {
             parts
                 .headers
                 .insert(HeaderName::from_static("x-guard-agent"), v);
@@ -933,6 +985,46 @@ async fn handle_admin(req: Request<Incoming>, core: &GuardCore) -> Response<Prox
                 .header(header::CACHE_CONTROL, "no-store")
                 .body(full_body(json))
                 .unwrap()
+        }
+        ("POST", "/web-bot-auth/keys") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(col) => col.to_bytes(),
+                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            };
+            let v: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => return plain_response(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}")),
+            };
+            // Accepts either a JWKS wrapper `{"operator":"...","policy":"allow","jwks":{"keys":[...]}}`
+            // or a direct `WebBotKey` JSON object.
+            if let Some(jwks) = v.get("jwks") {
+                let operator = v.get("operator").and_then(|x| x.as_str()).unwrap_or("unknown");
+                let policy = v.get("policy").and_then(|x| x.as_str()).unwrap_or("allow");
+                let jwks_str = jwks.to_string();
+                match core
+                    .lock_web_bot_auth()
+                    .register_jwk_directory(&jwks_str, operator, policy)
+                {
+                    Ok(ids) => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(full_body(serde_json::json!({ "registered_keyids": ids }).to_string()))
+                        .unwrap(),
+                    Err(e) => plain_response(StatusCode::BAD_REQUEST, e),
+                }
+            } else {
+                match serde_json::from_value::<guardkit_core::web_bot_auth::WebBotKey>(v) {
+                    Ok(k) => match core.lock_web_bot_auth().register_key(k) {
+                        Ok(id) => Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(full_body(serde_json::json!({ "registered_keyids": [id] }).to_string()))
+                            .unwrap(),
+                        Err(e) => plain_response(StatusCode::BAD_REQUEST, e),
+                    },
+                    Err(e) => plain_response(StatusCode::BAD_REQUEST, format!("Invalid WebBotKey JSON: {e}")),
+                }
+            }
         }
         _ => plain_response(StatusCode::NOT_FOUND, "Not Found"),
     }

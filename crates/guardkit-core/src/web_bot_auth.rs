@@ -1,0 +1,800 @@
+//! IETF RFC 9421 HTTP Message Signatures + Web Bot Auth verifier & signer (no I/O).
+//!
+//! Supports:
+//! - Standard `Signature-Agent`, `Signature-Input`, and `Signature` headers (RFC 8941 / RFC 9421)
+//! - Ed25519 verification over the exact RFC 9421 §2.5 signature base
+//! - RFC 7517 / RFC 8037 Ed25519 JWK directories (`/.well-known/http-message-signatures-directory`)
+//! - RFC 7638 JWK Thumbprint (`base64url(sha256({"crv":"Ed25519","kty":"OKP","x":"..."}))`)
+//! - Anti-replay nonce tracking, `created`/`expires` clock validation, and per-operator policies
+//!   (`allow` | `paywall` | `tarpit` | `block`)
+
+use std::collections::{HashMap, HashSet};
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::now_s;
+
+const MAX_REPLAY_NONCES: usize = 8192;
+
+/// Configuration for RFC 9421 Web Bot Auth verification.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct WebBotAuthCfg {
+    pub enabled: bool,
+    /// Allowed clock skew in seconds for `created` / `expires` checks (default: 300s).
+    pub clock_skew_s: u64,
+    /// Require `@authority` to be covered in `Signature-Input` to prevent cross-host replay.
+    pub require_authority_covered: bool,
+    /// Pre-configured trusted bot operator keys.
+    pub trusted_keys: Vec<WebBotKey>,
+}
+
+impl Default for WebBotAuthCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            clock_skew_s: 300,
+            require_authority_covered: true,
+            trusted_keys: Vec::new(),
+        }
+    }
+}
+
+/// A trusted Ed25519 public key belonging to a Web Bot Auth operator.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebBotKey {
+    /// RFC 9421 `keyid` (explicit `kid` or RFC 7638 JWK thumbprint).
+    pub keyid: String,
+    /// Human-readable operator handle (e.g. `"anthropic"`, `"openai"`, `"partner-bot"`).
+    pub operator: String,
+    /// 64-char hex Ed25519 public key (32 bytes).
+    pub public_key_hex: String,
+    /// Policy action applied when verified: `"allow"`, `"paywall"`, `"tarpit"`, or `"block"`.
+    #[serde(default = "default_policy")]
+    pub policy: String,
+}
+
+fn default_policy() -> String {
+    "allow".to_string()
+}
+
+/// Request metadata needed to reconstruct an RFC 9421 signature base.
+pub struct HttpSigRequest<'a> {
+    pub method: &'a str,
+    pub authority: &'a str,
+    pub scheme: &'a str,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub headers: &'a HashMap<String, String>,
+}
+
+/// Outcome of inspecting a request for RFC 9421 Web Bot Auth signatures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebBotOutcome {
+    /// Request did not carry `Signature-Input` + `Signature` headers.
+    NotPresent,
+    /// Signature verified against a trusted operator key.
+    Verified {
+        operator: String,
+        keyid: String,
+        policy: String,
+        signature_agent: Option<String>,
+        tag: Option<String>,
+    },
+    /// Signature headers were present but invalid, expired, replayed, or from an untrusted key.
+    Rejected {
+        keyid: Option<String>,
+        reason: &'static str,
+    },
+}
+
+/// Runtime key store & replay cache for RFC 9421 Web Bot Auth.
+pub struct WebBotRegistry {
+    keys: HashMap<String, WebBotKey>,
+    seen_nonces: HashSet<String>,
+}
+
+impl WebBotRegistry {
+    pub fn new(cfg: &WebBotAuthCfg) -> Self {
+        let mut keys = HashMap::new();
+        for k in &cfg.trusted_keys {
+            if parse_vk_hex(&k.public_key_hex).is_ok() && !k.keyid.is_empty() {
+                keys.insert(k.keyid.clone(), k.clone());
+            }
+        }
+        Self {
+            keys,
+            seen_nonces: HashSet::new(),
+        }
+    }
+
+    /// Register a single `WebBotKey`.
+    pub fn register_key(&mut self, key: WebBotKey) -> Result<String, &'static str> {
+        if key.keyid.is_empty() || key.operator.is_empty() {
+            return Err("invalid_key_metadata");
+        }
+        parse_vk_hex(&key.public_key_hex).map_err(|_| "invalid_ed25519_key")?;
+        let id = key.keyid.clone();
+        self.keys.insert(id.clone(), key);
+        Ok(id)
+    }
+
+    /// Parse an RFC 7517 / RFC 8037 JWK directory JSON (`{"keys":[...]}`) and register all Ed25519 keys.
+    pub fn register_jwk_directory(
+        &mut self,
+        jwks_json: &str,
+        operator: &str,
+        policy: &str,
+    ) -> Result<Vec<String>, String> {
+        let parsed = parse_jwk_directory(jwks_json, operator, policy)?;
+        let mut ids = Vec::with_capacity(parsed.len());
+        for k in parsed {
+            let id = k.keyid.clone();
+            self.keys.insert(id.clone(), k);
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Verify RFC 9421 `Signature-Input` + `Signature` headers on an incoming request.
+    pub fn verify(&mut self, req: &HttpSigRequest<'_>, cfg: &WebBotAuthCfg) -> WebBotOutcome {
+        if !cfg.enabled {
+            return WebBotOutcome::NotPresent;
+        }
+        let sig_input_hdr = match header_ci(req.headers, "signature-input") {
+            Some(v) if !v.trim().is_empty() => v.trim(),
+            _ => return WebBotOutcome::NotPresent,
+        };
+        let sig_hdr = match header_ci(req.headers, "signature") {
+            Some(v) if !v.trim().is_empty() => v.trim(),
+            _ => {
+                return WebBotOutcome::Rejected {
+                    keyid: None,
+                    reason: "missing_signature_header",
+                }
+            }
+        };
+
+        let parsed_input = match parse_signature_input(sig_input_hdr) {
+            Some(p) => p,
+            None => {
+                return WebBotOutcome::Rejected {
+                    keyid: None,
+                    reason: "malformed_signature_input",
+                }
+            }
+        };
+
+        if cfg.require_authority_covered
+            && !parsed_input.components.iter().any(|c| c == "@authority")
+        {
+            return WebBotOutcome::Rejected {
+                keyid: parsed_input.keyid,
+                reason: "authority_not_covered",
+            };
+        }
+
+        if let Some(ref alg) = parsed_input.alg {
+            if !alg.eq_ignore_ascii_case("ed25519") {
+                return WebBotOutcome::Rejected {
+                    keyid: parsed_input.keyid,
+                    reason: "unsupported_algorithm",
+                };
+            }
+        }
+
+        let now = now_s();
+        if let Some(created) = parsed_input.created {
+            if created > now.saturating_add(cfg.clock_skew_s) {
+                return WebBotOutcome::Rejected {
+                    keyid: parsed_input.keyid,
+                    reason: "created_in_future",
+                };
+            }
+            if parsed_input.expires.is_none()
+                && now.saturating_sub(created) > cfg.clock_skew_s
+            {
+                return WebBotOutcome::Rejected {
+                    keyid: parsed_input.keyid,
+                    reason: "signature_stale",
+                };
+            }
+        }
+        if let Some(expires) = parsed_input.expires {
+            if now > expires.saturating_add(cfg.clock_skew_s) {
+                return WebBotOutcome::Rejected {
+                    keyid: parsed_input.keyid,
+                    reason: "signature_expired",
+                };
+            }
+        }
+
+        let Some(ref keyid) = parsed_input.keyid else {
+            return WebBotOutcome::Rejected {
+                keyid: None,
+                reason: "missing_keyid",
+            };
+        };
+
+        let Some(key_entry) = self.keys.get(keyid).cloned() else {
+            return WebBotOutcome::Rejected {
+                keyid: Some(keyid.clone()),
+                reason: "untrusted_keyid",
+            };
+        };
+
+        if let Some(ref nonce) = parsed_input.nonce {
+            let replay_key = format!("{keyid}|{nonce}");
+            if self.seen_nonces.contains(&replay_key) {
+                return WebBotOutcome::Rejected {
+                    keyid: Some(keyid.clone()),
+                    reason: "signature_replay",
+                };
+            }
+        }
+
+        let sig_bytes = match extract_signature_bytes(sig_hdr, &parsed_input.label) {
+            Some(b) => b,
+            None => {
+                return WebBotOutcome::Rejected {
+                    keyid: Some(keyid.clone()),
+                    reason: "malformed_signature_bytes",
+                }
+            }
+        };
+
+        let sig_base = match build_signature_base(
+            req,
+            &parsed_input.components,
+            &parsed_input.raw_params,
+        ) {
+            Some(base) => base,
+            None => {
+                return WebBotOutcome::Rejected {
+                    keyid: Some(keyid.clone()),
+                    reason: "missing_covered_component",
+                }
+            }
+        };
+
+        let Ok(vk) = parse_vk_hex(&key_entry.public_key_hex) else {
+            return WebBotOutcome::Rejected {
+                keyid: Some(keyid.clone()),
+                reason: "invalid_key_material",
+            };
+        };
+        let Ok(arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+            return WebBotOutcome::Rejected {
+                keyid: Some(keyid.clone()),
+                reason: "invalid_signature_length",
+            };
+        };
+        let sig = Signature::from_bytes(&arr);
+        if vk.verify(sig_base.as_bytes(), &sig).is_err() {
+            return WebBotOutcome::Rejected {
+                keyid: Some(keyid.clone()),
+                reason: "invalid_signature",
+            };
+        }
+
+        if let Some(ref nonce) = parsed_input.nonce {
+            if self.seen_nonces.len() >= MAX_REPLAY_NONCES {
+                self.seen_nonces.clear();
+            }
+            self.seen_nonces.insert(format!("{keyid}|{nonce}"));
+        }
+
+        let signature_agent = header_ci(req.headers, "signature-agent")
+            .map(|s| s.trim().trim_matches('"').to_string());
+
+        WebBotOutcome::Verified {
+            operator: key_entry.operator,
+            keyid: key_entry.keyid,
+            policy: key_entry.policy,
+            signature_agent,
+            tag: parsed_input.tag,
+        }
+    }
+}
+
+/// Sign an outgoing HTTP request per RFC 9421 + Web Bot Auth.
+/// Returns `(signature_input_value, signature_value)`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_web_bot_request(
+    req: &HttpSigRequest<'_>,
+    label: &str,
+    components: &[&str],
+    keyid: &str,
+    created: u64,
+    expires: u64,
+    nonce: Option<&str>,
+    tag: Option<&str>,
+    secret_key_hex: &str,
+) -> Result<(String, String), String> {
+    let sk = parse_sk_hex(secret_key_hex)?;
+    let comp_list = components
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut raw_params = format!("({comp_list});created={created};expires={expires};keyid=\"{keyid}\";alg=\"ed25519\"");
+    if let Some(n) = nonce {
+        raw_params.push_str(&format!(";nonce=\"{n}\""));
+    }
+    if let Some(t) = tag {
+        raw_params.push_str(&format!(";tag=\"{t}\""));
+    }
+    let comp_vec: Vec<String> = components.iter().map(|s| (*s).to_string()).collect();
+    let base = build_signature_base(req, &comp_vec, &raw_params)
+        .ok_or_else(|| "missing covered component while signing".to_string())?;
+    let sig = sk.sign(base.as_bytes());
+    let sig_b64 = base64_std_encode(&sig.to_bytes());
+    Ok((format!("{label}={raw_params}"), format!("{label}=:{sig_b64}:")))
+}
+
+/// Parse an RFC 7517 / RFC 8037 Ed25519 JWK directory (`{"keys":[...]}`) into `WebBotKey`s.
+/// Uses explicit `kid` if present, otherwise computes the RFC 7638 JWK thumbprint.
+pub fn parse_jwk_directory(
+    jwks_json: &str,
+    operator: &str,
+    policy: &str,
+) -> Result<Vec<WebBotKey>, String> {
+    #[derive(Deserialize)]
+    struct JwkSet {
+        keys: Vec<Jwk>,
+    }
+    #[derive(Deserialize)]
+    struct Jwk {
+        kty: String,
+        crv: Option<String>,
+        x: Option<String>,
+        kid: Option<String>,
+    }
+
+    let set: JwkSet =
+        serde_json::from_str(jwks_json).map_err(|e| format!("invalid JWKS JSON: {e}"))?;
+    let mut out = Vec::new();
+    for k in set.keys {
+        if k.kty != "OKP" || k.crv.as_deref() != Some("Ed25519") {
+            continue;
+        }
+        let Some(x_b64u) = k.x else { continue };
+        let pk_bytes = base64url_decode(&x_b64u)?;
+        if pk_bytes.len() != 32 {
+            continue;
+        }
+        let pk_hex = hex_encode(&pk_bytes);
+        if parse_vk_hex(&pk_hex).is_err() {
+            continue;
+        }
+        let keyid = k
+            .kid
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| jwk_thumbprint_ed25519(&x_b64u));
+        out.push(WebBotKey {
+            keyid,
+            operator: operator.to_string(),
+            public_key_hex: pk_hex,
+            policy: policy.to_string(),
+        });
+    }
+    if out.is_empty() {
+        return Err("no valid Ed25519 OKP keys found in JWKS".into());
+    }
+    Ok(out)
+}
+
+/// RFC 7638 JWK Thumbprint for an Ed25519 OKP key (`x` is base64url no-pad).
+pub fn jwk_thumbprint_ed25519(x_b64u: &str) -> String {
+    let canonical = format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x_b64u}"}}"#);
+    let mut h = Sha256::new();
+    h.update(canonical.as_bytes());
+    base64url_encode(&h.finalize())
+}
+
+/// Convert a 32-byte Ed25519 public key hex into base64url `x` parameter for JWK.
+pub fn ed25519_hex_to_jwk_x(pk_hex: &str) -> Result<String, String> {
+    let bytes = hex_decode(pk_hex)?;
+    if bytes.len() != 32 {
+        return Err("Ed25519 public key must be 32 bytes".into());
+    }
+    Ok(base64url_encode(&bytes))
+}
+
+// ---- RFC 9421 / RFC 8941 parsing helpers ----
+
+struct ParsedSigInput {
+    label: String,
+    raw_params: String,
+    components: Vec<String>,
+    created: Option<u64>,
+    expires: Option<u64>,
+    keyid: Option<String>,
+    nonce: Option<String>,
+    alg: Option<String>,
+    tag: Option<String>,
+}
+
+fn parse_signature_input(header_val: &str) -> Option<ParsedSigInput> {
+    // Take first dictionary member: `label=(...);k=v;...`
+    let eq = header_val.find('=')?;
+    let label = header_val[..eq].trim().to_string();
+    if label.is_empty() {
+        return None;
+    }
+    let rest = header_val[eq + 1..].trim();
+    // Handle multi-signature dictionary separated by comma outside quotes/parens
+    let member_val = split_top_level_comma(rest).trim();
+    if !member_val.starts_with('(') {
+        return None;
+    }
+    let close_paren = member_val.find(')')?;
+    let inner = &member_val[1..close_paren];
+
+    let mut components = Vec::new();
+    let mut cur = inner.trim();
+    while !cur.is_empty() {
+        if !cur.starts_with('"') {
+            return None;
+        }
+        cur = &cur[1..];
+        let end_q = cur.find('"')?;
+        components.push(cur[..end_q].to_string());
+        cur = cur[end_q + 1..].trim_start();
+    }
+
+    let mut created = None;
+    let mut expires = None;
+    let mut keyid = None;
+    let mut nonce = None;
+    let mut alg = None;
+    let mut tag = None;
+
+    let params_tail = &member_val[close_paren + 1..];
+    for seg in split_params(params_tail) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = seg.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "created" => created = v.parse::<u64>().ok(),
+                "expires" => expires = v.parse::<u64>().ok(),
+                "keyid" => keyid = unquote(v),
+                "nonce" => nonce = unquote(v),
+                "alg" => alg = unquote(v),
+                "tag" => tag = unquote(v),
+                _ => {}
+            }
+        }
+    }
+
+    Some(ParsedSigInput {
+        label,
+        raw_params: member_val.to_string(),
+        components,
+        created,
+        expires,
+        keyid,
+        nonce,
+        alg,
+        tag,
+    })
+}
+
+fn split_top_level_comma(s: &str) -> &str {
+    let mut in_quotes = false;
+    let mut in_parens = false;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => in_parens = true,
+            ')' if !in_quotes => in_parens = false,
+            ',' if !in_quotes && !in_parens => return &s[..idx],
+            _ => {}
+        }
+    }
+    s
+}
+
+fn split_params(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                out.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+fn unquote(v: &str) -> Option<String> {
+    let inner = v.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_string())
+}
+
+fn extract_signature_bytes(header_val: &str, label: &str) -> Option<Vec<u8>> {
+    for part in header_val.split(',') {
+        let part = part.trim();
+        let Some((lbl, val)) = part.split_once('=') else {
+            continue;
+        };
+        if lbl.trim() == label {
+            let b64 = val.trim().strip_prefix(':')?.strip_suffix(':')?;
+            return base64_std_decode(b64).ok();
+        }
+    }
+    None
+}
+
+fn build_signature_base(
+    req: &HttpSigRequest<'_>,
+    components: &[String],
+    raw_params: &str,
+) -> Option<String> {
+    let mut lines = Vec::with_capacity(components.len() + 1);
+    for comp in components {
+        let val = match comp.as_str() {
+            "@method" => req.method.to_ascii_uppercase(),
+            "@authority" => req.authority.to_ascii_lowercase(),
+            "@scheme" => req.scheme.to_ascii_lowercase(),
+            "@path" => req.path.to_string(),
+            "@query" => match req.query {
+                Some(q) if !q.is_empty() => format!("?{q}"),
+                _ => "?".to_string(),
+            },
+            "@request-target" => match req.query {
+                Some(q) if !q.is_empty() => format!("{}?{q}", req.path),
+                _ => req.path.to_string(),
+            },
+            "@target-uri" => match req.query {
+                Some(q) if !q.is_empty() => {
+                    format!("{}://{}{}?{q}", req.scheme, req.authority, req.path)
+                }
+                _ => format!("{}://{}{}", req.scheme, req.authority, req.path),
+            },
+            hdr_name => header_ci(req.headers, hdr_name)?.trim().to_string(),
+        };
+        lines.push(format!("\"{comp}\": {val}"));
+    }
+    lines.push(format!("\"@signature-params\": {raw_params}"));
+    Some(lines.join("\n"))
+}
+
+fn header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    if let Some(v) = headers.get(name) {
+        return Some(v.as_str());
+    }
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+// ---- Pure-Rust Base64 & Ed25519 key helpers ----
+
+fn parse_vk_hex(hex_str: &str) -> Result<VerifyingKey, String> {
+    let bytes = hex_decode(hex_str)?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "public key must be 32 bytes".to_string())?;
+    VerifyingKey::from_bytes(&arr).map_err(|e| format!("invalid Ed25519 pubkey: {e}"))
+}
+
+fn parse_sk_hex(hex_str: &str) -> Result<SigningKey, String> {
+    let bytes = hex_decode(hex_str)?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| "secret key must be 32 bytes".to_string())?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    if !s.len().is_multiple_of(2) {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().as_chunks::<2>().0 {
+        let hi = from_hex(pair[0])?;
+        let lo = from_hex(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn from_hex(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex digit {b}")),
+    }
+}
+
+const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+pub fn base64_std_encode(input: &[u8]) -> String {
+    b64_encode(input, B64_STD, true)
+}
+
+pub fn base64url_encode(input: &[u8]) -> String {
+    b64_encode(input, B64_URL, false)
+}
+
+fn b64_encode(input: &[u8], table: &[u8; 64], pad: bool) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(table[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(table[((triple >> 12) & 0x3f) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(table[((triple >> 6) & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(table[(triple & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+pub fn base64_std_decode(s: &str) -> Result<Vec<u8>, String> {
+    b64_decode(s, false)
+}
+
+pub fn base64url_decode(s: &str) -> Result<Vec<u8>, String> {
+    b64_decode(s, true)
+}
+
+fn b64_decode(s: &str, url: bool) -> Result<Vec<u8>, String> {
+    let s = s.trim().trim_end_matches('=');
+    let mut out = Vec::with_capacity((s.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in s.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' if !url => 62,
+            b'/' if !url => 63,
+            b'-' if url => 62,
+            b'_' if url => 63,
+            _ => return Err(format!("invalid base64 byte {b}")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mandate::generate_keypair;
+
+    #[test]
+    fn rfc9421_web_bot_auth_jwk_directory_sign_verify_and_replay() {
+        let (pk_hex, sk_hex) = generate_keypair();
+        let x = ed25519_hex_to_jwk_x(&pk_hex).unwrap();
+        let jwks = format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","x":"{x}"}}]}}"#);
+
+        let cfg = WebBotAuthCfg::default();
+        let mut reg = WebBotRegistry::new(&cfg);
+        let ids = reg
+            .register_jwk_directory(&jwks, "anthropic-bot", "allow")
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        let keyid = &ids[0];
+        assert_eq!(keyid, &jwk_thumbprint_ed25519(&x));
+
+        let mut headers = HashMap::new();
+        headers.insert(
+            "signature-agent".into(),
+            "\"https://claude.ai/.well-known/http-message-signatures-directory\"".into(),
+        );
+        let req = HttpSigRequest {
+            method: "GET",
+            authority: "example.com",
+            scheme: "https",
+            path: "/article",
+            query: None,
+            headers: &headers,
+        };
+        let now = now_s();
+        let (sig_in, sig_val) = sign_web_bot_request(
+            &req,
+            "sig1",
+            &["@authority", "signature-agent"],
+            keyid,
+            now,
+            now + 300,
+            Some("nonce-abc"),
+            Some("web-bot-auth"),
+            &sk_hex,
+        )
+        .unwrap();
+
+        headers.insert("signature-input".into(), sig_in);
+        headers.insert("signature".into(), sig_val);
+
+        let req2 = HttpSigRequest {
+            method: "GET",
+            authority: "example.com",
+            scheme: "https",
+            path: "/article",
+            query: None,
+            headers: &headers,
+        };
+        let out = reg.verify(&req2, &cfg);
+        assert!(matches!(
+            out,
+            WebBotOutcome::Verified { ref operator, ref policy, .. }
+                if operator == "anthropic-bot" && policy == "allow"
+        ));
+
+        // Replaying the same nonce must be rejected
+        assert!(matches!(
+            reg.verify(&req2, &cfg),
+            WebBotOutcome::Rejected {
+                reason: "signature_replay",
+                ..
+            }
+        ));
+
+        // Wrong authority (cross-site replay) must fail signature verification
+        let bad_host_req = HttpSigRequest {
+            method: "GET",
+            authority: "victim.com",
+            scheme: "https",
+            path: "/article",
+            query: None,
+            headers: &headers,
+        };
+        let mut reg2 = WebBotRegistry::new(&cfg);
+        reg2.register_jwk_directory(&jwks, "anthropic-bot", "allow")
+            .unwrap();
+        assert!(matches!(
+            reg2.verify(&bad_host_req, &cfg),
+            WebBotOutcome::Rejected {
+                reason: "invalid_signature",
+                ..
+            }
+        ));
+    }
+}

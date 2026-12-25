@@ -193,6 +193,40 @@ where
                 guardkit_core::mandate::MandateOutcome::NotPresent => {}
             }
 
+            // --- 1.6) RFC 9421 Web Bot Auth verification ---
+            let authority = headers
+                .get("host")
+                .map(String::as_str)
+                .or_else(|| uri.authority().map(|a| a.as_str()))
+                .unwrap_or("localhost");
+            let wba_req = guardkit_core::web_bot_auth::HttpSigRequest {
+                method: method.as_str(),
+                authority,
+                scheme: uri.scheme_str().unwrap_or("http"),
+                path: uri.path(),
+                query: uri.query(),
+                headers: &headers,
+            };
+            match core.check_web_bot_auth(&wba_req, &prelim_sid) {
+                guardkit_core::web_bot_auth::WebBotOutcome::NotPresent => {}
+                guardkit_core::web_bot_auth::WebBotOutcome::Rejected { reason, .. } => {
+                    return Ok(plain_response(StatusCode::FORBIDDEN, reason));
+                }
+                guardkit_core::web_bot_auth::WebBotOutcome::Verified { policy, .. } => {
+                    match policy.as_str() {
+                        "block" => return Ok(plain_response(StatusCode::FORBIDDEN, "Forbidden")),
+                        "tarpit" => {
+                            if let Ok(_permit) = tarpit_sem.try_acquire() {
+                                let delay = core.tarpit_delay_ms();
+                                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            }
+                            return S::call(&mut inner, req).await;
+                        }
+                        _ => return S::call(&mut inner, req).await,
+                    }
+                }
+            }
+
             // --- 2) inspect -> action ---
             let ctx = guardkit_core::Ctx {
                 headers: &headers,

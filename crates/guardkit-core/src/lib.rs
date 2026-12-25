@@ -9,6 +9,7 @@ pub mod mandate;
 pub mod stream_inject;
 pub mod traplib;
 pub mod watermark;
+pub mod web_bot_auth;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,7 @@ pub struct Config {
     pub labyrinth: labyrinth::LabyrinthCfg,
     pub allowlist: allowlist::AllowlistCfg,
     pub mandates: mandate::MandateCfg,
+    pub web_bot_auth: web_bot_auth::WebBotAuthCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -272,6 +274,7 @@ impl Default for Config {
             labyrinth: labyrinth::LabyrinthCfg::default(),
             allowlist: allowlist::AllowlistCfg::default(),
             mandates: mandate::MandateCfg::default(),
+            web_bot_auth: web_bot_auth::WebBotAuthCfg::default(),
         }
     }
 }
@@ -422,6 +425,8 @@ pub struct Stats {
     pub watermarks_issued: u64,
     pub mandate_allowed: u64,
     pub mandate_denied: u64,
+    pub web_bot_verified: u64,
+    pub web_bot_rejected: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
@@ -439,6 +444,8 @@ pub struct StatsSnapshot {
     pub watermarks_issued: u64,
     pub mandate_allowed: u64,
     pub mandate_denied: u64,
+    pub web_bot_verified: u64,
+    pub web_bot_rejected: u64,
     pub active_sessions: usize,
     pub active_challenges: usize,
     pub stored_attributions: usize,
@@ -493,6 +500,11 @@ impl StatsSnapshot {
         let _ = writeln!(out, "guardkit_mandate_total{{result=\"allowed\"}} {}", self.mandate_allowed);
         let _ = writeln!(out, "guardkit_mandate_total{{result=\"denied\"}} {}", self.mandate_denied);
 
+        let _ = writeln!(out, "# HELP guardkit_web_bot_auth_total RFC 9421 Web Bot Auth evaluations.");
+        let _ = writeln!(out, "# TYPE guardkit_web_bot_auth_total counter");
+        let _ = writeln!(out, "guardkit_web_bot_auth_total{{result=\"verified\"}} {}", self.web_bot_verified);
+        let _ = writeln!(out, "guardkit_web_bot_auth_total{{result=\"rejected\"}} {}", self.web_bot_rejected);
+
         let _ = writeln!(out, "# HELP guardkit_active_sessions Active tracked sessions in memory.");
         let _ = writeln!(out, "# TYPE guardkit_active_sessions gauge");
         let _ = writeln!(out, "guardkit_active_sessions {}", self.active_sessions);
@@ -523,16 +535,19 @@ pub struct GuardCore {
     pub cfg: Arc<Config>,
     pub store: Arc<Mutex<Store>>,
     pub mandates: Arc<Mutex<mandate::MandateEngine>>,
+    pub web_bot_auth: Arc<Mutex<web_bot_auth::WebBotRegistry>>,
 }
 
 impl GuardCore {
     pub fn new(cfg: Option<Config>) -> Self {
         let c = cfg.unwrap_or_default();
         let m_eng = mandate::MandateEngine::new(&c.mandates);
+        let wba = web_bot_auth::WebBotRegistry::new(&c.web_bot_auth);
         Self {
             cfg: Arc::new(c),
             store: Arc::new(Mutex::new(Store::default())),
             mandates: Arc::new(Mutex::new(m_eng)),
+            web_bot_auth: Arc::new(Mutex::new(wba)),
         }
     }
 
@@ -544,6 +559,64 @@ impl GuardCore {
     /// Lock the mandate & audit engine.
     pub fn lock_mandates(&self) -> std::sync::MutexGuard<'_, mandate::MandateEngine> {
         self.mandates.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lock the RFC 9421 Web Bot Auth key registry.
+    pub fn lock_web_bot_auth(&self) -> std::sync::MutexGuard<'_, web_bot_auth::WebBotRegistry> {
+        self.web_bot_auth.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Verify RFC 9421 Web Bot Auth headers, updating metrics and tamper-evident audit log.
+    pub fn check_web_bot_auth(
+        &self,
+        req: &web_bot_auth::HttpSigRequest<'_>,
+        sid: &str,
+    ) -> web_bot_auth::WebBotOutcome {
+        let outcome = self.lock_web_bot_auth().verify(req, &self.cfg.web_bot_auth);
+        match &outcome {
+            web_bot_auth::WebBotOutcome::NotPresent => {}
+            web_bot_auth::WebBotOutcome::Verified {
+                operator, policy, ..
+            } => {
+                {
+                    let mut g = self.lock();
+                    g.stats.requests_total += 1;
+                    g.stats.web_bot_verified += 1;
+                    *g.stats.actions.entry(policy.clone()).or_insert(0) += 1;
+                }
+                self.lock_mandates().record_audit(
+                    "web_bot_auth",
+                    sid,
+                    req.method,
+                    req.path,
+                    0,
+                    policy,
+                    Vec::new(),
+                    Some(format!("wba:{operator}")),
+                    None,
+                );
+            }
+            web_bot_auth::WebBotOutcome::Rejected { keyid, reason } => {
+                {
+                    let mut g = self.lock();
+                    g.stats.requests_total += 1;
+                    g.stats.web_bot_rejected += 1;
+                    *g.stats.actions.entry("block".to_string()).or_insert(0) += 1;
+                }
+                self.lock_mandates().record_audit(
+                    "web_bot_auth",
+                    sid,
+                    req.method,
+                    req.path,
+                    100,
+                    "block",
+                    vec!["web_bot_auth_rejected".to_string()],
+                    keyid.clone(),
+                    Some((*reason).to_string()),
+                );
+            }
+        }
+        outcome
     }
 
     /// Register a signed Ed25519 agent mandate (verifies owner signature against `trusted_owners`).
@@ -651,6 +724,8 @@ impl GuardCore {
             watermarks_issued: g.stats.watermarks_issued,
             mandate_allowed: g.stats.mandate_allowed,
             mandate_denied: g.stats.mandate_denied,
+            web_bot_verified: g.stats.web_bot_verified,
+            web_bot_rejected: g.stats.web_bot_rejected,
             active_sessions: g.sessions.len(),
             active_challenges: g.challenges.len(),
             stored_attributions: g.attributions.len(),

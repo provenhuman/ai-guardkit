@@ -737,3 +737,105 @@ async fn proxy_mandate_gateway_audit_chain_and_policy_replay() {
     assert_eq!(diff["changed"], 1);
     assert_eq!(diff["escalations"], 1);
 }
+
+#[tokio::test]
+async fn proxy_rfc9421_web_bot_auth_jwks_allow_and_replay_reject() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::now_s;
+    use guardkit_core::web_bot_auth::{
+        ed25519_hex_to_jwk_x, jwk_thumbprint_ed25519, sign_web_bot_request, HttpSigRequest,
+    };
+
+    let upstream = spawn_mock_upstream().await;
+    let (proxy_addr, core) = spawn_proxy(upstream, None).await;
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let ac = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin_listener, ac).await;
+    });
+
+    let client = http_client();
+    let (pk_hex, sk_hex) = generate_keypair();
+    let x = ed25519_hex_to_jwk_x(&pk_hex).unwrap();
+    let keyid = jwk_thumbprint_ed25519(&x);
+
+    // 1) Upload operator JWKS via POST /web-bot-auth/keys
+    let reg_payload = serde_json::json!({
+        "operator": "anthropic-crawler",
+        "policy": "allow",
+        "jwks": { "keys": [{ "kty": "OKP", "crv": "Ed25519", "x": x }] }
+    });
+    let reg = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/web-bot-auth/keys"))
+                .body(Full::new(Bytes::from(reg_payload.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), StatusCode::OK);
+
+    // 2) Send RFC 9421 signed request with curl UA -> bypasses PoW & reaches upstream!
+    let authority = proxy_addr.to_string();
+    let mut hdrs = std::collections::HashMap::new();
+    let sig_agent = "\"https://claude.ai/.well-known/http-message-signatures-directory\"";
+    hdrs.insert("signature-agent".into(), sig_agent.into());
+    let now = now_s();
+    let (sig_in, sig_val) = sign_web_bot_request(
+        &HttpSigRequest {
+            method: "GET",
+            authority: &authority,
+            scheme: "http",
+            path: "/",
+            query: None,
+            headers: &hdrs,
+        },
+        "sig1",
+        &["@authority", "signature-agent"],
+        &keyid,
+        now,
+        now + 300,
+        Some("wba-nonce-1"),
+        Some("web-bot-auth"),
+        &sk_hex,
+    )
+    .unwrap();
+
+    let res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::HOST, &authority)
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header("signature-agent", sig_agent)
+                .header("signature-input", &sig_in)
+                .header("signature", &sig_val)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"upstream-home");
+
+    // 3) Replay of the same RFC 9421 nonce -> rejected with 403 Forbidden
+    let replay = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::HOST, &authority)
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header("signature-agent", sig_agent)
+                .header("signature-input", &sig_in)
+                .header("signature", &sig_val)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+}
