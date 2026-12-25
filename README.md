@@ -48,10 +48,11 @@ Most anti-scraper tools cover only a single layer:
                        │  5. Built-in routes: /__ghp/{probe,beacon,solve,      │
                        │     labyrinth/*}                                      │
                        └──────────────┬─────────────────────────┬──────────────┘
-                                      │ HTTP/1.1 streaming      │ Internal (--admin-listen)
+                                      │ HTTP/1.1 streaming      │ Internal (--admin-listen + --admin-token)
                                       ▼                         ▼
-                               Upstream App              /healthz, /stats, /metrics,
-                         (+ X-Guard-JA4/Score/Action)    /decode, /state, /sync
+                               Upstream App              /healthz, /readyz, /stats, /metrics,
+                         (+ X-Guard-JA4/Score/Action,    /traces, /reload, /audit, /decode,
+                            traceparent, X-Request-Id)   /state, /sync, /mandates, /mcp/pins
 ```
 
 ### Workspace Crates
@@ -82,21 +83,24 @@ cargo build -p guardkit-proxy --release
 ### 2. Run as a Reverse Proxy
 
 ```bash
-# HTTP mode with admin metrics and state persistence
+# HTTP mode with authenticated admin observability, JSON logs, and state persistence
 ./target/release/guardkit \
   --listen 0.0.0.0:8080 \
   --upstream http://127.0.0.1:3000 \
   --admin-listen 127.0.0.1:9090 \
+  --admin-token "$GUARDKIT_ADMIN_TOKEN" \
   --state-file guardkit-state.json \
+  --log-json \
   --config lab/guard.json
 
-# TLS mode (enables Layer-0 FoxIO JA4 fingerprinting before rustls handshake)
+# TLS mode (enables Layer-0 FoxIO JA4 fingerprinting + HTTP/2 ALPN before rustls handshake)
 ./target/release/guardkit \
   --listen 0.0.0.0:8443 \
   --upstream http://127.0.0.1:3000 \
   --tls-cert cert.pem \
   --tls-key key.pem \
   --admin-listen 127.0.0.1:9090 \
+  --admin-token "$GUARDKIT_ADMIN_TOKEN" \
   --config lab/guard.json
 ```
 
@@ -171,22 +175,26 @@ Requests matching `allowlist` (`ips` / IPv4 & IPv6 CIDRs, `paths` / prefix globs
 ```text
 Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
                 [--tls-cert PEM --tls-key PEM] [--admin-listen ADDR]
-                [--state-file PATH] [--trust-proxy]
+                [--admin-token TOKEN] [--state-file PATH] [--log-json] [--trust-proxy]
        guardkit --decode-watermark TEXT [--config PATH]
        guardkit --decode-watermark-file PATH [--config PATH]
        guardkit --keygen
        guardkit --verify-audit FILE
 ```
 
-**Upstream telemetry headers** (stripped on ingress so clients cannot spoof them):
+**Upstream & response telemetry headers** (client-supplied `X-Guard-*` headers are stripped on ingress so clients cannot spoof them; paths are canonically normalized before routing and forwarding):
 - `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Unknowns`, `X-Forwarded-For`
+- `traceparent` (W3C Trace Context propagated/minted) and `X-Request-Id` on every request and response
 
-**Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network):
-- `GET /healthz` — liveness check (`{"status":"ok"}`)
+**Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network; protect with `--admin-token` or `GUARDKIT_ADMIN_TOKEN` via `Authorization: Bearer <token>` or `X-Admin-Token: <token>`):
+- `GET /healthz` — liveness check (`{"status":"ok"}`, exempt from auth by default for k8s probes)
+- `GET /readyz` — readiness check with active session, audit, and request counters (exempt from auth by default; configurable via `obs.auth_health_endpoints`)
 - `GET /stats` — JSON snapshot of request, action, signal, PoW, mandate, Web Bot Auth, paywall, MCP, labyrinth, watermark, audit, and top-20 JA4 counters
 - `GET /metrics` — Prometheus text exposition format (`guardkit_*`)
+- `GET /traces` — recent structured request traces with filters (`?limit=50&action=block&min_score=60&trace_id=...`)
+- `POST /reload` — hot-reload `Config` JSON live from request body or `--config PATH` without restarting
 - `POST /decode` — decode zero-width watermarks and look up `gk-ref-*` attribution records from leaked text
-- `GET /state` / `POST /sync` — export and merge `StateSnapshot` JSON across peer `guardkit` instances
+- `GET /state` / `POST /sync` — export and merge `StateSnapshot` JSON (sessions, paywall credits, MCP tool pins, mandate usage) across peer `guardkit` instances
 - `POST /mandates` / `POST /mandates/revoke` — register or revoke Ed25519 owner-signed agent mandates
 - `POST /web-bot-auth/keys` — register RFC 9421 operator keys or Ed25519 JWKS directories (`/.well-known/http-message-signatures-directory`)
 - `POST /paywall/credits` / `POST /paywall/receipt` — grant prepaid operator crawl credits or mint signed x402 `PAYMENT-SIGNATURE` receipts
@@ -228,7 +236,8 @@ Measured locally against `target_app.py` + `guardkit` (`lab/guard.json`):
 - [x] **G4:** Zero-dependency in-app adapters for Python (WSGI/Flask, Django, ASGI/FastAPI) and Node.js (Express, Fastify)
 - [x] **IETF RFC 9421 Web Bot Auth:** Standard `Signature-Agent` / `Signature-Input` / `Signature` Ed25519 verification + RFC 7517/8037 JWKS directories & RFC 7638 thumbprints
 - [x] **HTTP 402 / x402 Paywall:** Pay-Per-Crawl `Crawler-Price` + x402 v2 `PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE` + prepaid operator credits
-- [x] **MCP Security Gateway (OWASP MCP Top 10):** Streamable HTTP JSON-RPC 2.0 `tools/call` allowlists/quotas + `tools/list` SHA-256 rug-pull pinning & Tool Poisoning heuristics
+- [x] **MCP Security Gateway (OWASP MCP Top 10):** Streamable HTTP JSON-RPC 2.0 `tools/call` allowlists/quotas + `tools/list` SHA-256 rug-pull pinning & Tool Poisoning / BiDi / Unicode-Tag heuristics
+- [x] **Production Observability & Hardening:** Authenticated admin API (`--admin-token` / `GUARDKIT_ADMIN_TOKEN`), W3C `traceparent` + `X-Request-Id`, `GET /readyz`, `GET /traces`, `POST /reload`, `--log-json`, graceful `Ctrl+C` state flush, canonical path forwarding, bounded request body streaming, and multi-platform GitHub Release workflow
 
 ---
 

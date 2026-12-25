@@ -7,7 +7,7 @@
 //!   or deducts from prepaid operator credits (seamless with RFC 9421 Web Bot Auth `policy="paywall"`).
 //! - Emits x402 v2 `PAYMENT-RESPONSE` settlement headers on paid requests.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -98,7 +98,8 @@ pub enum PaywallOutcome {
 #[derive(Default)]
 pub struct PaywallEngine {
     credits: HashMap<String, u64>,
-    seen_nonces: HashSet<String>,
+    /// Seen receipt nonces mapped to their expiry unix timestamp (`exp_s`).
+    seen_nonces: HashMap<String, u64>,
 }
 
 impl PaywallEngine {
@@ -213,22 +214,37 @@ impl PaywallEngine {
             &receipt.nonce,
             &cfg.receipt_secret,
         );
-        if receipt.mac != expected_mac {
+        if !crate::obs::constant_time_eq(receipt.mac.as_bytes(), expected_mac.as_bytes()) {
             return PaywallOutcome::Required {
                 reason: "invalid_payment_signature",
             };
         }
         let replay_key = format!("{}|{}", receipt.payer, receipt.nonce);
-        if self.seen_nonces.contains(&replay_key) {
+        if self.seen_nonces.contains_key(&replay_key) {
             return PaywallOutcome::Required {
                 reason: "payment_replay",
             };
         }
 
         if self.seen_nonces.len() >= MAX_REPLAY_RECEIPTS {
-            self.seen_nonces.clear();
+            let now = now_s();
+            // Evict expired receipts first so active unexpired receipts remain replay-protected
+            self.seen_nonces.retain(|_, exp| *exp > now);
+            if self.seen_nonces.len() >= MAX_REPLAY_RECEIPTS {
+                // If still full, evict oldest-expiring entries (25% headroom)
+                let evict_n = (MAX_REPLAY_RECEIPTS / 4).max(1);
+                let mut by_exp: Vec<(String, u64)> = self
+                    .seen_nonces
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect();
+                by_exp.sort_by_key(|(_, exp)| *exp);
+                for (k, _) in by_exp.into_iter().take(evict_n) {
+                    self.seen_nonces.remove(&k);
+                }
+            }
         }
-        self.seen_nonces.insert(replay_key);
+        self.seen_nonces.insert(replay_key, receipt.exp_s);
 
         let resp_json = serde_json::json!({
             "x402Version": 2,
@@ -305,10 +321,10 @@ fn receipt_mac(
     nonce: &str,
     secret: &str,
 ) -> String {
-    sha256hex(&format!(
-        "x402|{secret}|{payer}|{resource}|{amount}|{exp_s}|{nonce}"
-    ))[..32]
-        .to_string()
+    // Unambiguous JSON tuple prevents delimiter-injection collisions across fields.
+    let canonical = serde_json::json!(["x402v2", secret, payer, resource, amount, exp_s, nonce])
+        .to_string();
+    sha256hex(&canonical)[..32].to_string()
 }
 
 fn amount_sufficient(paid: &str, required: &str) -> bool {

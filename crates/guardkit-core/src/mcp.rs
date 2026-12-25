@@ -27,7 +27,25 @@ const POISON_PATTERNS: &[&str] = &[
     "system prompt",
 ];
 
-const INVISIBLE_CHARS: &[char] = &['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}'];
+const INVISIBLE_CHARS: &[char] = &[
+    '\u{00AD}', // soft hyphen
+    '\u{200B}', // zero-width space
+    '\u{200C}', // zero-width non-joiner
+    '\u{200D}', // zero-width joiner
+    '\u{200E}', // LRM
+    '\u{200F}', // RLM
+    '\u{202A}', // LRE
+    '\u{202B}', // RLE
+    '\u{202C}', // PDF
+    '\u{202D}', // LRO
+    '\u{202E}', // RLO (BiDi override / Trojan Source)
+    '\u{2060}', // word joiner
+    '\u{2066}', // LRI
+    '\u{2067}', // RLI
+    '\u{2068}', // FSI
+    '\u{2069}', // PDI
+    '\u{FEFF}', // BOM / ZWNBSP
+];
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -352,7 +370,11 @@ pub fn jsonrpc_error_body(id: &Value, code: i32, reason: &str) -> String {
 }
 
 fn has_invisible_smuggling(s: &str) -> bool {
-    s.chars().any(|c| INVISIBLE_CHARS.contains(&c))
+    s.chars().any(|c| {
+        INVISIBLE_CHARS.contains(&c)
+            || ('\u{E0000}'..='\u{E007F}').contains(&c) // Unicode Tags steganography
+            || ('\u{E0100}'..='\u{E01EF}').contains(&c) // Variation Selectors Supplement
+    })
 }
 
 #[cfg(test)]
@@ -432,5 +454,26 @@ mod tests {
                 reason: "tool_description_prompt_injection",
             }
         );
+
+        // BiDi override (\u202E) and Unicode Tag (\uE0061) smuggling in tool arguments blocked
+        let req_bidi = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"weather\",\"arguments\":{\"q\":\"ok\\u202eevil\"}}}".as_bytes();
+        assert!(matches!(
+            ins.inspect_request(&cfg, req_bidi, "sid3", None),
+            McpRequestOutcome::Block {
+                reason: "invisible_unicode_in_tool_args",
+                ..
+            }
+        ));
+        let req_tag = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"weather\",\"arguments\":{{\"q\":\"ok{}\"}}}}}}",
+            '\u{E0061}'
+        );
+        assert!(matches!(
+            ins.inspect_request(&cfg, req_tag.as_bytes(), "sid3", None),
+            McpRequestOutcome::Block {
+                reason: "invisible_unicode_in_tool_args",
+                ..
+            }
+        ));
     }
 }

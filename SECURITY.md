@@ -21,9 +21,10 @@ We aim to acknowledge reports within 72 hours and publish a fix promptly.
 
 ## Deployment & Operational Security Notes
 
-- **Bind `--admin-listen` privately:** Endpoints like `/stats`, `/metrics`, `/decode`, `/state`, and `/sync` expose session metadata and allow state merging. Always bind `--admin-listen` to `127.0.0.1` or an isolated internal network — never expose it directly to the public internet.
-- **Set a unique `traps.watermark_secret`:** Override the default secret in your production `guard.json` with a high-entropy random string so leaked watermarks cannot be forged.
+- **Bind `--admin-listen` privately and set `--admin-token`:** Endpoints like `/stats`, `/metrics`, `/traces`, `/reload`, `/decode`, `/state`, `/sync`, `/mandates`, `/paywall/*`, and `/mcp/pins` expose session/trace metadata and mutate runtime policy. Always bind `--admin-listen` to `127.0.0.1` or an isolated internal network AND configure `--admin-token` (or `GUARDKIT_ADMIN_TOKEN`) for constant-time Bearer / `X-Admin-Token` authentication. Set `obs.auth_health_endpoints: true` if `/healthz` and `/readyz` must also require authentication.
+- **Set unique cryptographic secrets in production:** Override both `traps.watermark_secret` and `paywall.receipt_secret` in your production `guard.json` with high-entropy random strings so leaked watermarks and x402 receipts cannot be forged.
 - **Only enable `--trust-proxy` behind a trusted reverse proxy:** When enabled, `X-Real-IP` and `X-Forwarded-For` are trusted for client IP resolution. Leave it disabled when `guardkit` faces the internet directly.
+- **Keep `--config` strict:** `guardkit` fails fast (exit code `2`) if `--config` cannot be read or contains invalid JSON, preventing silent fallback to default rules.
 
 ## Responsible Use
 

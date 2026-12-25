@@ -3,32 +3,30 @@
 
 use guardkit_proxy::proxy;
 
-fn print_usage() {
-    eprintln!(
-        "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]\n\
-         \x20               [--tls-cert PEM --tls-key PEM] [--admin-listen ADDR]\n\
-         \x20               [--admin-token TOKEN] [--state-file PATH] [--log-json] [--trust-proxy]\n\
-         \x20      guardkit --decode-watermark TEXT [--config PATH]\n\
-         \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
-         \x20      guardkit --keygen\n\
-         \x20      guardkit --verify-audit FILE\n\
-         \n\
-         Options:\n\
-         \x20 --listen ADDR               Bind address (default: 0.0.0.0:8080)\n\
-         \x20 --upstream URL              Upstream HTTP base URL (default: http://127.0.0.1:3000)\n\
-         \x20 --config PATH               Optional JSON config file for guardkit-core\n\
-         \x20 --tls-cert PATH             TLS certificate chain PEM (enables TLS termination + JA4 + HTTP/2)\n\
-         \x20 --tls-key PATH              TLS private key PEM (requires --tls-cert)\n\
-         \x20 --admin-listen ADDR         Internal admin/observability address (/healthz, /readyz, /stats, /metrics, /traces, /audit, /decode, /state, /sync, /reload, /mandates, /web-bot-auth/keys, /paywall/*, /mcp/pins)\n\
-         \x20 --admin-token TOKEN         Require Bearer / X-Admin-Token on admin endpoints (or env GUARDKIT_ADMIN_TOKEN)\n\
-         \x20 --state-file PATH           Persist sessions, credits, mandate usage & MCP pins across restarts (flushed every 30s & on Ctrl+C)\n\
-         \x20 --log-json                  Emit one structured JSON log line to stdout per handled request\n\
-         \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
-         \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
-         \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries\n\
-         \x20 --keygen                    Generate a fresh Ed25519 keypair (JSON) for agent mandates\n\
-         \x20 --verify-audit FILE         Verify an exported /audit JSON hash-chain offline"
-    );
+fn usage_text() -> &'static str {
+    "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]\n\
+     \x20               [--tls-cert PEM --tls-key PEM] [--admin-listen ADDR]\n\
+     \x20               [--admin-token TOKEN] [--state-file PATH] [--log-json] [--trust-proxy]\n\
+     \x20      guardkit --decode-watermark TEXT [--config PATH]\n\
+     \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
+     \x20      guardkit --keygen\n\
+     \x20      guardkit --verify-audit FILE\n\
+     \n\
+     Options:\n\
+     \x20 --listen ADDR               Bind address (default: 0.0.0.0:8080)\n\
+     \x20 --upstream URL              Upstream HTTP base URL (default: http://127.0.0.1:3000)\n\
+     \x20 --config PATH               Optional JSON config file for guardkit-core\n\
+     \x20 --tls-cert PATH             TLS certificate chain PEM (enables TLS termination + JA4 + HTTP/2)\n\
+     \x20 --tls-key PATH              TLS private key PEM (requires --tls-cert)\n\
+     \x20 --admin-listen ADDR         Internal admin/observability address (/healthz, /readyz, /stats, /metrics, /traces, /audit, /decode, /state, /sync, /reload, /mandates, /web-bot-auth/keys, /paywall/*, /mcp/pins)\n\
+     \x20 --admin-token TOKEN         Require Bearer / X-Admin-Token on admin endpoints (or env GUARDKIT_ADMIN_TOKEN)\n\
+     \x20 --state-file PATH           Persist sessions, credits, mandate usage & MCP pins across restarts (flushed every 30s & on Ctrl+C)\n\
+     \x20 --log-json                  Emit one structured JSON log line to stdout per handled request\n\
+     \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
+     \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
+     \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries\n\
+     \x20 --keygen                    Generate a fresh Ed25519 keypair (JSON) for agent mandates\n\
+     \x20 --verify-audit FILE         Verify an exported /audit JSON hash-chain offline"
 }
 
 fn main() {
@@ -123,12 +121,12 @@ fn main() {
                 }));
             }
             "-h" | "--help" => {
-                print_usage();
+                println!("{}", usage_text());
                 return;
             }
             other => {
                 eprintln!("error: unknown argument: {other}");
-                print_usage();
+                eprintln!("{}", usage_text());
                 std::process::exit(2);
             }
         }
@@ -170,12 +168,15 @@ fn main() {
         std::process::exit(2);
     }
 
-    let mut core_cfg = config.as_deref().map(|path| match std::fs::read_to_string(path) {
-        Ok(txt) => guardkit_core::Config::from_json(&txt),
-        Err(e) => {
-            eprintln!("warning: failed to read config {path}: {e}; using defaults");
-            guardkit_core::Config::default()
-        }
+    let mut core_cfg = config.as_deref().map(|path| {
+        let txt = std::fs::read_to_string(path).unwrap_or_else(|e| {
+            eprintln!("error: failed to read config '{path}': {e}");
+            std::process::exit(2);
+        });
+        guardkit_core::Config::try_from_json(&txt).unwrap_or_else(|e| {
+            eprintln!("error: invalid JSON in config '{path}': {e}");
+            std::process::exit(2);
+        })
     });
 
     if log_json {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::service::service_fn;
@@ -97,6 +97,27 @@ fn plain_response(status: StatusCode, msg: impl Into<Bytes>) -> Response<ProxyBo
         .header(header::CACHE_CONTROL, "no-store")
         .body(full_body(msg))
         .unwrap()
+}
+
+const MAX_BEACON_BODY_BYTES: usize = 4 * 1024;
+const MAX_ADMIN_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+enum BodyReadError {
+    TooLarge,
+    Io,
+}
+
+async fn collect_limited(body: Incoming, limit: usize) -> Result<Bytes, BodyReadError> {
+    match Limited::new(body, limit).collect().await {
+        Ok(col) => Ok(col.to_bytes()),
+        Err(err) => {
+            if err.is::<LengthLimitError>() {
+                Err(BodyReadError::TooLarge)
+            } else {
+                Err(BodyReadError::Io)
+            }
+        }
+    }
 }
 
 fn empty_response(status: StatusCode) -> Response<ProxyBody> {
@@ -598,7 +619,14 @@ async fn handle(
     }
 
     // --- 3) forward upstream via hyper-util client ---
-    let mut upstream_req = match build_upstream_request(req, &h.upstream, &peer, tls_meta, &verdict) {
+    let mut upstream_req = match build_upstream_request(
+        req,
+        &h.upstream,
+        &norm_path,
+        &peer,
+        tls_meta,
+        &verdict,
+    ) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("bad upstream request: {e}");
@@ -762,17 +790,18 @@ fn attach_trace_headers(
 fn build_upstream_request(
     req: Request<Incoming>,
     upstream_base: &str,
+    norm_path: &str,
     peer: &SocketAddr,
     tls_meta: Option<&ConnTlsMeta>,
     verdict: &guardkit_core::Verdict,
 ) -> Result<Request<Incoming>, String> {
     let (mut parts, body) = req.into_parts();
-    let pq = parts
-        .uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/");
-    let target_str = format!("{upstream_base}{pq}");
+    // Forward the exact canonical normalized path that GuardKit inspected/authorized
+    // (preserving query string) to eliminate allowlist/upstream parser differentials.
+    let target_str = match parts.uri.query() {
+        Some(q) => format!("{upstream_base}{norm_path}?{q}"),
+        None => format!("{upstream_base}{norm_path}"),
+    };
     let target_uri: Uri = target_str
         .parse()
         .map_err(|e| format!("invalid uri {target_str}: {e}"))?;
@@ -977,16 +1006,22 @@ async fn try_guard_route(
                 tokens.push(t.clone());
             }
         }
-        // Parse optional JS behavioral telemetry from header or JSON POST body (capped at 2 KiB)
+        // Parse optional JS behavioral telemetry from header or JSON POST body (hard-capped stream)
         let mut telemetry: Option<guardkit_core::BeaconTelemetry> = headers
             .get("x-guard-telemetry")
             .and_then(|raw| serde_json::from_str(raw).ok());
         if telemetry.is_none() {
-            if let Ok(col) = req.into_body().collect().await {
-                let b = col.to_bytes();
-                if !b.is_empty() && b.len() <= 2048 {
+            match collect_limited(req.into_body(), MAX_BEACON_BODY_BYTES).await {
+                Ok(b) if !b.is_empty() => {
                     telemetry = serde_json::from_slice(&b).ok();
                 }
+                Err(BodyReadError::TooLarge) => {
+                    return Some(plain_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Beacon payload too large",
+                    ));
+                }
+                _ => {}
             }
         }
         if !tokens.is_empty() || telemetry.is_some() {
@@ -1142,12 +1177,16 @@ pub async fn serve_admin_listener_with_options(
     }
 }
 
-fn check_admin_auth(req: &Request<Incoming>, opts: &AdminOptions, cfg: &guardkit_core::Config) -> bool {
+fn check_admin_auth(
+    req: &Request<Incoming>,
+    norm_path: &str,
+    opts: &AdminOptions,
+    cfg: &guardkit_core::Config,
+) -> bool {
     let Some(ref expected) = opts.token else {
         return true;
     };
-    let path = req.uri().path();
-    if !cfg.obs.auth_health_endpoints && (path == "/healthz" || path == "/readyz") {
+    if !cfg.obs.auth_health_endpoints && (norm_path == "/healthz" || norm_path == "/readyz") {
         return true;
     }
     if let Some(auth) = req
@@ -1173,13 +1212,28 @@ fn check_admin_auth(req: &Request<Incoming>, opts: &AdminOptions, cfg: &guardkit
     false
 }
 
+async fn read_admin_body(body: Incoming) -> Result<Bytes, Response<ProxyBody>> {
+    match collect_limited(body, MAX_ADMIN_BODY_BYTES).await {
+        Ok(b) => Ok(b),
+        Err(BodyReadError::TooLarge) => Err(plain_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Admin payload too large",
+        )),
+        Err(BodyReadError::Io) => Err(plain_response(
+            StatusCode::BAD_REQUEST,
+            "Failed to read body",
+        )),
+    }
+}
+
 async fn handle_admin(
     req: Request<Incoming>,
     core: &GuardCore,
     opts: &AdminOptions,
 ) -> Response<ProxyBody> {
     let cfg = core.config();
-    if !check_admin_auth(&req, opts, &cfg) {
+    let norm_path = guardkit_core::obs::normalize_path(req.uri().path());
+    if !check_admin_auth(&req, &norm_path, opts, &cfg) {
         return Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header(header::CONTENT_TYPE, "application/json")
@@ -1188,7 +1242,7 @@ async fn handle_admin(
             .unwrap();
     }
 
-    match (req.method().as_str(), req.uri().path()) {
+    match (req.method().as_str(), norm_path.as_str()) {
         ("GET", "/healthz") => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
@@ -1246,9 +1300,9 @@ async fn handle_admin(
                 .unwrap()
         }
         ("POST", "/reload") => {
-            let bytes = match req.into_body().collect().await {
-                Ok(col) => col.to_bytes(),
-                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
             let new_cfg = if !bytes.is_empty() {
                 match serde_json::from_slice::<guardkit_core::Config>(&bytes) {
@@ -1311,10 +1365,11 @@ async fn handle_admin(
                 .unwrap()
         }
         ("POST", "/decode") => {
-            let text = match req.into_body().collect().await {
-                Ok(col) => String::from_utf8_lossy(&col.to_bytes()).into_owned(),
-                Err(_) => String::new(),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             let (watermarks, attributions) = core.decode_leaked_text(&text);
             let canaries = guardkit_core::watermark::extract_canary_ids(&text);
             let payload = serde_json::json!({
@@ -1340,9 +1395,9 @@ async fn handle_admin(
                 .unwrap()
         }
         ("POST", "/sync") => {
-            let bytes = match req.into_body().collect().await {
-                Ok(col) => col.to_bytes(),
-                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
             match serde_json::from_slice::<guardkit_core::StateSnapshot>(&bytes) {
                 Ok(snap) => {
@@ -1369,9 +1424,9 @@ async fn handle_admin(
                 .unwrap()
         }
         ("POST", "/mandates") => {
-            let bytes = match req.into_body().collect().await {
-                Ok(col) => col.to_bytes(),
-                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
             let signed: guardkit_core::mandate::SignedMandate = match serde_json::from_slice(&bytes) {
                 Ok(m) => m,
@@ -1387,9 +1442,9 @@ async fn handle_admin(
             }
         }
         ("POST", "/mandates/revoke") => {
-            let bytes = match req.into_body().collect().await {
-                Ok(col) => col.to_bytes(),
-                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
             let v: serde_json::Value = match serde_json::from_slice(&bytes) {
                 Ok(v) => v,
@@ -1404,9 +1459,9 @@ async fn handle_admin(
                 .unwrap()
         }
         ("POST", "/replay") => {
-            let bytes = match req.into_body().collect().await {
-                Ok(col) => col.to_bytes(),
-                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
             let candidate: guardkit_core::Config = match serde_json::from_slice(&bytes) {
                 Ok(c) => c,
@@ -1422,9 +1477,9 @@ async fn handle_admin(
                 .unwrap()
         }
         ("POST", "/web-bot-auth/keys") => {
-            let bytes = match req.into_body().collect().await {
-                Ok(col) => col.to_bytes(),
-                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
             let v: serde_json::Value = match serde_json::from_slice(&bytes) {
                 Ok(v) => v,
@@ -1462,9 +1517,9 @@ async fn handle_admin(
             }
         }
         ("POST", "/paywall/credits") => {
-            let bytes = match req.into_body().collect().await {
-                Ok(col) => col.to_bytes(),
-                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
             let v: serde_json::Value = match serde_json::from_slice(&bytes) {
                 Ok(v) => v,
@@ -1485,9 +1540,9 @@ async fn handle_admin(
                 .unwrap()
         }
         ("POST", "/paywall/receipt") => {
-            let bytes = match req.into_body().collect().await {
-                Ok(col) => col.to_bytes(),
-                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
             let v: serde_json::Value = match serde_json::from_slice(&bytes) {
                 Ok(v) => v,
@@ -1532,9 +1587,9 @@ async fn handle_admin(
                 .unwrap()
         }
         ("POST", "/mcp/pins") => {
-            let bytes = match req.into_body().collect().await {
-                Ok(col) => col.to_bytes(),
-                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
             };
             let v: serde_json::Value = match serde_json::from_slice(&bytes) {
                 Ok(v) => v,
@@ -1581,21 +1636,21 @@ async fn handle_mcp_request(
     let cfg = h.core.config();
     let path = guardkit_core::obs::normalize_path(req.uri().path());
     let (parts, body) = req.into_parts();
-    let req_bytes = match body.collect().await {
-        Ok(col) => col.to_bytes(),
-        Err(_) => {
+    let req_bytes = match collect_limited(body, cfg.mcp.max_body_bytes).await {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            return (
+                plain_response(StatusCode::PAYLOAD_TOO_LARGE, "MCP payload too large"),
+                None,
+            )
+        }
+        Err(BodyReadError::Io) => {
             return (
                 plain_response(StatusCode::BAD_REQUEST, "Failed to read MCP body"),
                 None,
             )
         }
     };
-    if req_bytes.len() > cfg.mcp.max_body_bytes {
-        return (
-            plain_response(StatusCode::PAYLOAD_TOO_LARGE, "MCP payload too large"),
-            None,
-        );
-    }
 
     let (rpc_method, rpc_id, tool_name) = match h.core.inspect_mcp_request(
         &path,
@@ -1633,13 +1688,11 @@ async fn handle_mcp_request(
         }
     };
 
-    // Rebuild upstream request with buffered JSON-RPC payload
-    let pq = parts
-        .uri
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/");
-    let target_str = format!("{}{pq}", h.upstream);
+    // Rebuild upstream request with buffered JSON-RPC payload and normalized path
+    let target_str = match parts.uri.query() {
+        Some(q) => format!("{}{path}?{q}", h.upstream),
+        None => format!("{}{path}", h.upstream),
+    };
     let target_uri: Uri = match target_str.parse() {
         Ok(u) => u,
         Err(_) => return (plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"), tool_name),

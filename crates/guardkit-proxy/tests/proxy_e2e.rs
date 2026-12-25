@@ -1080,6 +1080,7 @@ async fn proxy_admin_auth_traces_reload_and_path_traversal_hardening() {
     let upstream = spawn_mock_upstream().await;
     let mut cfg = Config::default();
     cfg.allowlist.paths.push("/healthz".into());
+    cfg.allowlist.paths.push("/echo".into());
     let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
 
     let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1111,7 +1112,7 @@ async fn proxy_admin_auth_traces_reload_and_path_traversal_hardening() {
         .unwrap();
     assert_eq!(ready.status(), StatusCode::OK);
 
-    // 2) /stats and /traces without token -> 401 Unauthorized
+    // 2) /stats and /healthz/../stats without token -> 401 Unauthorized
     let unauth = client
         .request(
             Request::builder()
@@ -1122,6 +1123,45 @@ async fn proxy_admin_auth_traces_reload_and_path_traversal_hardening() {
         .await
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let unauth_trav = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/healthz/../stats"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_trav.status(), StatusCode::UNAUTHORIZED);
+
+    // 2.5) Allowlisted path via traversal `/secret/../echo?k=1` MUST forward normalized `/echo?k=1`
+    let canon = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/secret/../echo?k=1"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(canon.status(), StatusCode::OK);
+    let canon_body = canon.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&canon_body[..], b"query=k=1|body=");
+
+    // 2.6) Oversized beacon payload is rejected mid-stream with 413 Payload Too Large
+    let big_beacon = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/__ghp/beacon"))
+                .body(Full::new(Bytes::from(vec![b'x'; 16 * 1024])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(big_beacon.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     // 3) Path traversal attempt `/healthz/../secret` with curl must NOT match `/healthz` allowlist!
     let trav = client

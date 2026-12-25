@@ -293,6 +293,11 @@ impl Config {
         serde_json::from_str(s).unwrap_or_else(|_| Config::default())
     }
 
+    /// Strict JSON parser that surfaces syntax/type errors instead of silently using defaults.
+    pub fn try_from_json(s: &str) -> Result<Config, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+
     /// Normalized honeypot prefix (always starts with '/', no trailing '/').
     pub fn honeypot_prefix(&self) -> String {
         let trimmed = self.honeypot.prefix.trim().trim_end_matches('/');
@@ -1784,13 +1789,13 @@ impl GuardCore {
         if s >= th.trap {
             return "trap";
         }
+        // Optional x402/Pay-Per-Crawl mode: route bots above trigger_score to HTTP 402 paywall
+        if cfg.paywall.enabled
+            && cfg.paywall.trigger_score.is_some_and(|t| s >= t)
+        {
+            return "paywall";
+        }
         if s >= th.challenge {
-            // Optional x402/Pay-Per-Crawl mode: route bots above trigger_score to HTTP 402 paywall
-            if cfg.paywall.enabled
-                && cfg.paywall.trigger_score.is_some_and(|t| s >= t)
-            {
-                return "paywall";
-            }
             // grace: session already passed PoW within 30 days -> downgrade to warn
             if let Some(st) = self.lock().sessions.get(sid) {
                 if st.passed_until > now_s() {
