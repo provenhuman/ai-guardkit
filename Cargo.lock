@@ -267,6 +267,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "serde",
+ "serde_json",
  "tokio",
  "tower-service",
 ]
@@ -293,6 +294,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "serde_json",
  "tokio",
  "tokio-rustls",
 ]

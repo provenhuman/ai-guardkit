@@ -3,7 +3,9 @@
 //! allow|warn|tarpit|challenge|trap|block. Traps injected by adapters.
 
 pub mod ja4;
+pub mod labyrinth;
 pub mod traplib;
+pub mod watermark;
 
 use rand::Rng;
 use serde::Deserialize;
@@ -72,6 +74,7 @@ pub struct Config {
     pub pow_difficulty: u32,
     pub store: StoreCfg,
     pub tls: ja4::TlsCfg,
+    pub labyrinth: labyrinth::LabyrinthCfg,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -110,6 +113,10 @@ pub struct SignalWeights {
     pub uniform_jitter: u32,
     #[serde(default = "d60")]
     pub probe_hit_no_beacon: u32,
+    #[serde(default = "d70")]
+    pub labyrinth_hit: u32,
+    #[serde(default = "d45")]
+    pub headless_js: u32,
 }
 fn d25() -> u32 { 25 }
 fn d15() -> u32 { 15 }
@@ -117,6 +124,8 @@ fn d20() -> u32 { 20 }
 fn d15j() -> u32 { 15 }
 fn d20k() -> u32 { 20 }
 fn d60() -> u32 { 60 }
+fn d70() -> u32 { 70 }
+fn d45() -> u32 { 45 }
 impl Default for SignalWeights {
     fn default() -> Self {
         Self {
@@ -126,6 +135,8 @@ impl Default for SignalWeights {
             ja3_mismatch: 15,
             uniform_jitter: 20,
             probe_hit_no_beacon: 60,
+            labyrinth_hit: 70,
+            headless_js: 45,
         }
     }
 }
@@ -156,14 +167,22 @@ pub struct TrapsCfg {
     pub density: f64,
     #[serde(default = "pi")]
     pub prompt_injection: bool,
+    #[serde(default = "wm_on")]
+    pub watermark: bool,
+    #[serde(default = "wm_sec")]
+    pub watermark_secret: String,
 }
 fn dn() -> f64 { 0.3 }
 fn pi() -> bool { true }
+fn wm_on() -> bool { true }
+fn wm_sec() -> String { "guardkit-default-wm-key".into() }
 impl Default for TrapsCfg {
     fn default() -> Self {
         Self {
             density: 0.3,
             prompt_injection: true,
+            watermark: true,
+            watermark_secret: wm_sec(),
         }
     }
 }
@@ -232,6 +251,7 @@ impl Default for Config {
             pow_difficulty: 3,
             store: StoreCfg::default(),
             tls: ja4::TlsCfg::default(),
+            labyrinth: labyrinth::LabyrinthCfg::default(),
         }
     }
 }
@@ -266,6 +286,27 @@ const UA_PATTERNS: &[&str] = &[
     "wget/",
 ];
 
+/// Behavioral telemetry sent by the JS beacon shim to detect headless / automated browsers.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BeaconTelemetry {
+    #[serde(alias = "wd")]
+    pub webdriver: bool,
+    #[serde(alias = "hl")]
+    pub headless_env: bool,
+    #[serde(alias = "pl")]
+    pub empty_plugins: bool,
+    #[serde(alias = "zs")]
+    pub zero_screen: bool,
+}
+
+impl BeaconTelemetry {
+    /// Returns true when the JS environment exhibits strong headless/automation signals.
+    pub fn is_automated(&self) -> bool {
+        self.webdriver || self.zero_screen || (self.headless_env && self.empty_plugins)
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Session {
     pub ts: Vec<u64>,               // ms timestamps (uniform-jitter detection)
@@ -274,6 +315,9 @@ pub struct Session {
     pub issued: Vec<String>,        // probe tokens issued on html pages
     pub passed_until: u64,          // PoW grace expiry (unix seconds)
     pub last_seen_s: u64,           // unix seconds of last activity (for TTL eviction)
+    pub labyrinth_hits: u32,        // hits to hidden AI labyrinth honeypot routes
+    pub automated_js: bool,         // JS beacon reported webdriver / headless browser signals
+    pub last_ja4: Option<String>,   // last observed JA4 fingerprint on this session
 }
 
 #[derive(Clone, Debug)]
@@ -299,6 +343,7 @@ pub struct Ctx<'a> {
 pub struct Store {
     pub sessions: HashMap<String, Session>,
     pub challenges: HashMap<String, Challenge>,
+    pub attributions: HashMap<String, watermark::AttributionRecord>,
     ops: u64,
 }
 
@@ -372,6 +417,23 @@ impl GuardCore {
         store
             .challenges
             .retain(|_, ch| now.saturating_sub(ch.created_s) <= cttl);
+
+        store
+            .attributions
+            .retain(|_, rec| now.saturating_sub(rec.issued_s) <= sttl.max(86400));
+
+        if store.attributions.len() > cfg.max_sessions {
+            let excess = store.attributions.len() - cfg.max_sessions;
+            let mut entries: Vec<(String, u64)> = store
+                .attributions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.issued_s))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in entries.into_iter().take(excess) {
+                store.attributions.remove(&k);
+            }
+        }
 
         if store.sessions.len() > cfg.max_sessions {
             let excess = store.sessions.len() - cfg.max_sessions;
@@ -495,6 +557,16 @@ impl GuardCore {
     }
 
     pub fn mark_beacons(&self, sid: &str, tokens: &[String]) {
+        self.mark_beacon_with_telemetry(sid, tokens, None);
+    }
+
+    /// Record beacon tokens and optional JS behavioral telemetry (headless/webdriver detection).
+    pub fn mark_beacon_with_telemetry(
+        &self,
+        sid: &str,
+        tokens: &[String],
+        telemetry: Option<&BeaconTelemetry>,
+    ) {
         let mut g = self.lock();
         let now = now_s();
         {
@@ -504,8 +576,77 @@ impl GuardCore {
                     push_bounded(&mut st.beacons, t.clone(), MAX_TOKENS_PER_SESSION);
                 }
             }
+            if let Some(tel) = telemetry {
+                if tel.is_automated() {
+                    st.automated_js = true;
+                }
+            }
         }
         Self::maybe_cleanup(&mut g, &self.cfg.store, now);
+    }
+
+    /// Record that a session crawled into the hidden AI Labyrinth honeypot.
+    pub fn note_labyrinth_hit(&self, sid: &str, _seed: &str) -> u32 {
+        let mut g = self.lock();
+        let now = now_s();
+        let hits = {
+            let st = Self::touch3(&mut g, sid);
+            st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
+            st.labyrinth_hits
+        };
+        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
+        hits
+    }
+
+    /// Store a canary attribution record and return its visible canary ID + zero-width watermark.
+    pub fn issue_watermark(&self, sid: &str, path: &str, ja4: Option<&str>) -> (String, String) {
+        let ts = now_s();
+        let secret = &self.cfg.traps.watermark_secret;
+        let effective_ja4 = ja4.map(str::to_string).or_else(|| {
+            self.lock()
+                .sessions
+                .get(sid)
+                .and_then(|s| s.last_ja4.clone())
+        });
+        let canary_id = watermark::make_canary_id(sid, ts, path, secret);
+        let zw = watermark::make_session_watermark(sid, ts, effective_ja4.as_deref(), secret);
+
+        let mut g = self.lock();
+        g.attributions.insert(
+            canary_id.clone(),
+            watermark::AttributionRecord {
+                canary_id: canary_id.clone(),
+                sid: sid.to_string(),
+                ja4: effective_ja4,
+                path: path.to_string(),
+                issued_s: ts,
+            },
+        );
+        Self::maybe_cleanup(&mut g, &self.cfg.store, ts);
+        (canary_id, zw)
+    }
+
+    /// Look up a server-side canary attribution record by `gk-ref-...` ID.
+    pub fn lookup_canary(&self, canary_id: &str) -> Option<watermark::AttributionRecord> {
+        self.lock().attributions.get(canary_id).cloned()
+    }
+
+    /// Extract both zero-width signed watermarks and visible canary attributions from leaked text.
+    pub fn decode_leaked_text(
+        &self,
+        text: &str,
+    ) -> (
+        Vec<watermark::DecodedWatermark>,
+        Vec<watermark::AttributionRecord>,
+    ) {
+        let wms = watermark::extract_watermarks(text, Some(&self.cfg.traps.watermark_secret));
+        let canary_ids = watermark::extract_canary_ids(text);
+        let g = self.lock();
+        let recs = canary_ids
+            .iter()
+            .filter_map(|id| g.attributions.get(id).cloned())
+            .collect();
+        (wms, recs)
     }
 
     pub fn agent_evidence(&self, sid: &str) -> bool {
@@ -627,9 +768,13 @@ impl GuardCore {
         let sid = self.resolve_sid(&ctx);
         let now_millis = now_ms();
         let now_secs = now_s();
-        {
+        let (labyrinth_tripped, automated_js) = {
             let mut g = self.lock();
+            let mut lab_tripped = false;
+            let mut auto_js = false;
             if let Some(st) = g.sessions.get(&sid) {
+                lab_tripped = st.labyrinth_hits > 0;
+                auto_js = st.automated_js;
                 if st.ts.len() >= 6 {
                     let recent = &st.ts[st.ts.len().saturating_sub(10)..];
                     let deltas: Vec<i64> = recent
@@ -647,15 +792,33 @@ impl GuardCore {
                 }
             }
             let st = Self::touch3(&mut g, &sid);
+            if let Some(j) = ctx.ja4 {
+                st.last_ja4 = Some(j.to_string());
+            }
             push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
             Self::maybe_cleanup(&mut g, &self.cfg.store, now_secs);
-        }
+            (lab_tripped, auto_js)
+        };
 
         // probe hit without beacon (no JS executed)
         if self.agent_evidence(&sid) {
             sig.push(Signal {
                 name: "probe_hit_no_beacon",
                 weight: w.probe_hit_no_beacon,
+            });
+        }
+        // session crawled into hidden AI labyrinth honeypot
+        if labyrinth_tripped {
+            sig.push(Signal {
+                name: "labyrinth_hit",
+                weight: w.labyrinth_hit,
+            });
+        }
+        // JS beacon reported webdriver / headless browser environment
+        if automated_js {
+            sig.push(Signal {
+                name: "headless_js",
+                weight: w.headless_js,
             });
         }
 
@@ -819,5 +982,62 @@ mod tests {
         core.cleanup_expired();
         assert!(core.peek_session("old-sid").is_none());
         assert!(!core.lock().challenges.contains_key(&tok));
+    }
+
+    #[test]
+    fn labyrinth_hit_and_headless_js_escalate_score() {
+        let core = GuardCore::new(None);
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+
+        // Headless JS beacon telemetry (webdriver=true) => headless_js (45 -> tarpit)
+        let tel = BeaconTelemetry {
+            webdriver: true,
+            ..Default::default()
+        };
+        core.mark_beacon_with_telemetry("sid-hl", &["ptok1".into()], Some(&tel));
+        let v1 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/126.0",
+            ip: "1.2.3.4",
+            session: Some("sid-hl"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_000000000000_000000000000"),
+        });
+        assert_eq!(v1.score, 45);
+        assert_eq!(v1.action, "tarpit");
+        assert!(v1.signals.iter().any(|s| s.name == "headless_js"));
+
+        // Crawling labyrinth adds +70 => clamped to 100 => block!
+        assert_eq!(core.note_labyrinth_hit("sid-hl", "idx-abc"), 1);
+        let v2 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/126.0",
+            ip: "1.2.3.4",
+            session: Some("sid-hl"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_000000000000_000000000000"),
+        });
+        assert_eq!(v2.score, 100);
+        assert_eq!(v2.action, "block");
+        assert!(v2.signals.iter().any(|s| s.name == "labyrinth_hit"));
+    }
+
+    #[test]
+    fn watermark_and_canary_attribution_roundtrip() {
+        let core = GuardCore::new(None);
+        let (canary_id, zw) = core.issue_watermark("ck:agent42", "/secret", Some("t13d1010h1_aaa"));
+        let leaked = format!("Extracted article text.{zw} Source ref: {canary_id}");
+        let (wms, recs) = core.decode_leaked_text(&leaked);
+        assert_eq!(wms.len(), 1);
+        assert!(wms[0].verified);
+        assert_eq!(wms[0].sid_tag, "ck:agent42");
+        assert_eq!(wms[0].ja4_hint.as_deref(), Some("t13d1010h1"));
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].sid, "ck:agent42");
+        assert_eq!(recs[0].path, "/secret");
     }
 }

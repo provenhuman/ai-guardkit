@@ -1,4 +1,7 @@
-//! Trap generators: unicode/PI traps, canaries, probe tokens, html injection, PoW challenge page.
+//! Trap generators: unicode/PI traps, canaries, probe tokens, JS telemetry shim,
+//! visible-prose zero-width watermarking, labyrinth entry links, and PoW challenge page.
+
+use crate::labyrinth;
 use crate::{random_hex, sha256hex};
 
 pub const INVIS: &[char] = &['\u{2060}', '\u{FEFF}', '\u{200B}', '\u{200C}', '\u{200D}'];
@@ -10,6 +13,17 @@ pub const TRANSPARENT_GIF: &[u8] = &[
     0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00,
     0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
 ];
+
+/// Full options for rich HTML active-deception injection.
+pub struct TrapContext<'a> {
+    pub prefix: &'a str,
+    pub tokens: &'a [String],
+    pub density: f64,
+    pub prompt_injection: bool,
+    pub watermark: Option<&'a str>,
+    pub canary_id: Option<&'a str>,
+    pub labyrinth_seed: Option<&'a str>,
+}
 
 /// Interleave a payload with invisible chars (density of insertion positions).
 pub fn make_trap(payload: &str, density: f64) -> String {
@@ -53,48 +67,105 @@ pub fn inject_html_with_prefix(
     density: f64,
     pi: bool,
 ) -> String {
-    let pfx = prefix.trim_end_matches('/');
-    let mut out = String::new();
-    for t in tokens {
-        out.push_str(&format!(
+    inject_html_rich(
+        html,
+        &TrapContext {
+            prefix,
+            tokens,
+            density,
+            prompt_injection: pi,
+            watermark: None,
+            canary_id: None,
+            labyrinth_seed: None,
+        },
+    )
+}
+
+/// Rich active-deception HTML injector:
+/// 1. Embeds `<meta name="generator-ref" content="gk-ref-...">` in `<head>` (when canary present).
+/// 2. Weaves a signed zero-width session watermark into visible prose (`</p>`, `</h1>`, `</h2>`, `</main>`)
+///    so scrapers that strip hidden elements still carry the attribution token.
+/// 3. Splices probe `<img>`, behavioral telemetry JS beacon shim (`webdriver`/`headless`/`plugins`/`screen`),
+///    hidden AI-labyrinth honeypot link, and optional trap `<div>` before `</body>`.
+pub fn inject_html_rich(html: &str, ctx: &TrapContext<'_>) -> String {
+    let pfx = ctx.prefix.trim_end_matches('/');
+    let mut doc = html.to_string();
+
+    // 1) Inject canary metadata tag into <head> if available
+    if let Some(cid) = ctx.canary_id {
+        let meta_tag = format!(r#"<meta name="generator-ref" content="{cid}">"#);
+        let low = doc.to_ascii_lowercase();
+        if let Some(pos) = low.find("</head>") {
+            doc.insert_str(pos, &meta_tag);
+        }
+    }
+
+    // 2) Weave zero-width watermark into visible prose (survives hidden-node stripping)
+    if let Some(wm) = ctx.watermark {
+        let low = doc.to_ascii_lowercase();
+        let prose_pos = low
+            .find("</p>")
+            .or_else(|| low.find("</h1>"))
+            .or_else(|| low.find("</h2>"))
+            .or_else(|| low.find("</main>"));
+        if let Some(pos) = prose_pos {
+            doc.insert_str(pos, wm);
+        }
+    }
+
+    // 3) Build footer injection bundle: probe imgs + telemetry JS beacon + labyrinth link + trap div
+    let mut bundle = String::new();
+    for t in ctx.tokens {
+        bundle.push_str(&format!(
             r#"<img src="{pfx}/probe/{t}" width="1" height="1" alt="" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none" data-gk-probe="1">"#
         ));
     }
 
-    // Beacon script (idempotent POST back to {pfx}/beacon/{t})
-    let tok_list = tokens
+    // Upgraded JS beacon shim: reports headless / automation environment signals alongside beacon
+    let tok_list = ctx
+        .tokens
         .iter()
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(",");
-    out.push_str(&format!(
-        r#"<script data-gk-shim>(async()=>{{for(const t of [{tok_list}])try{{await fetch("{pfx}/beacon/"+t,{{method:"POST",credentials:"same-origin"}})}}catch{{}}}})()</script>"#
+    bundle.push_str(&format!(
+        r#"<script data-gk-shim>(async()=>{{const ua=navigator.userAgent||"";const mob=/mobile|android|iphone|ipad/i.test(ua);const tel=JSON.stringify({{wd:navigator.webdriver===true,hl:(/headless/i.test(ua)||(navigator.languages||[]).length===0||(window.outerWidth===0&&window.outerHeight===0)),pl:(!mob&&(navigator.plugins||[]).length===0),zs:(typeof screen!=="undefined"&&(screen.width===0||screen.height===0))}});for(const t of [{tok_list}])try{{await fetch("{pfx}/beacon/"+t,{{method:"POST",credentials:"same-origin",headers:{{"content-type":"application/json"}},body:tel}})}}catch{{}}}})()</script>"#
     ));
 
-    // Invisible trap div at body end
-    let filler = if pi {
+    if let Some(seed) = ctx.labyrinth_seed {
+        bundle.push_str(&labyrinth::hidden_entry_link(pfx, seed));
+    }
+
+    let filler = if ctx.prompt_injection {
         PI_FILLED
     } else {
         "GUARDKIT-CANARY-NODE"
     };
-    out.push_str(&format!(
-        r#"<div data-gk-trap hidden>{}</div>"#,
-        make_trap(filler, density)
+    let wm_fallback = if ctx.watermark.is_some()
+        && !doc.contains(ctx.watermark.unwrap_or(""))
+    {
+        ctx.watermark.unwrap_or("")
+    } else {
+        ""
+    };
+    bundle.push_str(&format!(
+        r#"<div data-gk-trap hidden>{}{wm_fallback}</div>"#,
+        make_trap(filler, ctx.density)
     ));
 
     // Splice before </body> (case-insensitive scan; ASCII lowercase preserves byte indices)
-    let low = html.to_ascii_lowercase();
+    let low = doc.to_ascii_lowercase();
     match low.rfind("</body>") {
-        Some(i) => format!("{}{out}{}", &html[..i], &html[i..]),
+        Some(i) => format!("{}{bundle}{}", &doc[..i], &doc[i..]),
         None => match low.find("<body") {
             Some(b) => {
                 let end = match low[b..].find('>') {
                     Some(r) => b + r + 1,
                     None => b,
                 };
-                format!("{}{out}{}", &html[..end], &html[end..])
+                format!("{}{bundle}{}", &doc[..end], &doc[end..])
             }
-            None => format!("{out}{html}"), // no body tag: prepend
+            None => format!("{bundle}{doc}"),
         },
     }
 }
@@ -210,6 +281,7 @@ pub fn challenge_html(prefix: &str, token: &str, difficulty: u32, redirect_path:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watermark;
 
     #[test]
     fn canary_prefix() {
@@ -233,6 +305,36 @@ mod tests {
         assert!(out.contains("/__ghp/beacon/"));
         assert!(out.contains("</body>"));
         assert!(out.contains("data-gk-shim"));
+        assert!(out.contains("navigator.webdriver"));
+    }
+
+    #[test]
+    fn inject_rich_embeds_watermark_in_prose_and_labyrinth_link() {
+        let secret = "sec1";
+        let wm = watermark::make_session_watermark("ck:test99", 1_700_000_000, None, secret);
+        let h = "<html><head><title>Doc</title></head><body><p>Visible article text.</p></body></html>";
+        let out = inject_html_rich(
+            h,
+            &TrapContext {
+                prefix: "/__ghp",
+                tokens: &["pt1".into()],
+                density: 0.3,
+                prompt_injection: false,
+                watermark: Some(&wm),
+                canary_id: Some("gk-ref-0123456789ab"),
+                labyrinth_seed: Some("idx-aabbccddeeff"),
+            },
+        );
+        assert!(out.contains(r#"<meta name="generator-ref" content="gk-ref-0123456789ab">"#));
+        assert!(out.contains("/__ghp/labyrinth/idx-aabbccddeeff"));
+        // Even if we extract only the visible <p>...</p> content (stripping hidden divs), watermark survives!
+        let p_start = out.find("<p>").unwrap();
+        let p_end = out.find("</p>").unwrap();
+        let visible_p = &out[p_start..p_end];
+        let decoded = watermark::extract_watermarks(visible_p, Some(secret));
+        assert_eq!(decoded.len(), 1);
+        assert!(decoded[0].verified);
+        assert_eq!(decoded[0].sid_tag, "ck:test99");
     }
 
     #[test]

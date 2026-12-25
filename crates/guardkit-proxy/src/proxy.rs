@@ -234,9 +234,14 @@ async fn handle(
 
     // --- 1) guard routes ---
     if let Some(subpath) = uri.path().strip_prefix(&prefix) {
-        if let Some(resp) = try_guard_route(&h.core, &headers, &ua, &ip, subpath) {
+        if let Some(resp) =
+            try_guard_route(h, &prefix, &headers, &ua, &ip, uri.path(), subpath, tls_meta, req)
+                .await
+        {
             return resp;
         }
+        // Unmatched guard subpath -> cannot reuse consumed `req`? Handled only when subpath matches!
+        return plain_response(StatusCode::NOT_FOUND, "Not Found");
     }
 
     // --- 2) inspect -> action ---
@@ -300,13 +305,32 @@ async fn handle(
                     let count = h.core.cfg.honeypot.tokens_per_page;
                     let toks = guardkit_core::traplib::probe_tokens(&sid, count);
                     h.core.register_probes(&sid, &toks);
+                    let wm_pair = if h.core.cfg.traps.watermark {
+                        Some(h.core.issue_watermark(
+                            &sid,
+                            uri.path(),
+                            tls_meta.map(|m| m.ja4.as_str()),
+                        ))
+                    } else {
+                        None
+                    };
+                    let lab_seed = if h.core.cfg.labyrinth.enabled {
+                        Some(guardkit_core::labyrinth::entry_seed(&sid, uri.path()))
+                    } else {
+                        None
+                    };
                     let html = String::from_utf8_lossy(&bytes);
-                    let injected = guardkit_core::traplib::inject_html_with_prefix(
+                    let injected = guardkit_core::traplib::inject_html_rich(
                         &html,
-                        &prefix,
-                        &toks,
-                        h.core.cfg.traps.density,
-                        h.core.cfg.traps.prompt_injection,
+                        &guardkit_core::traplib::TrapContext {
+                            prefix: &prefix,
+                            tokens: &toks,
+                            density: h.core.cfg.traps.density,
+                            prompt_injection: h.core.cfg.traps.prompt_injection,
+                            watermark: wm_pair.as_ref().map(|(_, zw)| zw.as_str()),
+                            canary_id: wm_pair.as_ref().map(|(cid, _)| cid.as_str()),
+                            labyrinth_seed: lab_seed.as_deref(),
+                        },
                     );
                     let out_bytes = Bytes::from(injected);
                     parts.headers.remove(header::CONTENT_LENGTH);
@@ -457,21 +481,27 @@ fn is_injectable_html(headers: &HeaderMap) -> bool {
     !compressed
 }
 
-fn try_guard_route(
-    core: &GuardCore,
+#[allow(clippy::too_many_arguments)]
+async fn try_guard_route(
+    h: &Handler,
+    prefix: &str,
     headers: &HashMap<String, String>,
     ua: &str,
     ip: &str,
+    full_path: &str,
     subpath: &str,
+    tls_meta: Option<&ConnTlsMeta>,
+    req: Request<Incoming>,
 ) -> Option<Response<ProxyBody>> {
+    let core = &h.core;
     let ctx = guardkit_core::Ctx {
         headers,
         method: "GET",
         ua,
         ip,
         session: None,
-        ja3_browser: None,
-        ja4: None,
+        ja3_browser: tls_meta.map(|m| m.is_browser),
+        ja4: tls_meta.map(|m| m.ja4.as_str()),
     };
     let sid = core.resolve_sid(&ctx);
 
@@ -503,10 +533,58 @@ fn try_guard_route(
                 tokens.push(t.clone());
             }
         }
-        if !tokens.is_empty() {
-            core.mark_beacons(&sid, &tokens);
+        // Parse optional JS behavioral telemetry from header or JSON POST body (capped at 2 KiB)
+        let mut telemetry: Option<guardkit_core::BeaconTelemetry> = headers
+            .get("x-guard-telemetry")
+            .and_then(|raw| serde_json::from_str(raw).ok());
+        if telemetry.is_none() {
+            if let Ok(col) = req.into_body().collect().await {
+                let b = col.to_bytes();
+                if !b.is_empty() && b.len() <= 2048 {
+                    telemetry = serde_json::from_slice(&b).ok();
+                }
+            }
+        }
+        if !tokens.is_empty() || telemetry.is_some() {
+            core.mark_beacon_with_telemetry(&sid, &tokens, telemetry.as_ref());
         }
         return Some(empty_response(StatusCode::NO_CONTENT));
+    }
+
+    if core.cfg.labyrinth.enabled
+        && (subpath == "/labyrinth" || subpath.starts_with("/labyrinth/"))
+    {
+        let seed = subpath.strip_prefix("/labyrinth/").unwrap_or("root");
+        core.note_labyrinth_hit(&sid, seed);
+        if core.cfg.labyrinth.delay_ms > 0 {
+            if let Ok(_permit) = h.tarpit_sem.try_acquire() {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    core.cfg.labyrinth.delay_ms,
+                ))
+                .await;
+            }
+        }
+        let wm_pair = if core.cfg.traps.watermark {
+            Some(core.issue_watermark(&sid, full_path, tls_meta.map(|m| m.ja4.as_str())))
+        } else {
+            None
+        };
+        let page = guardkit_core::labyrinth::render_page(
+            prefix,
+            seed,
+            &core.cfg.labyrinth,
+            wm_pair.as_ref().map(|(_, zw)| zw.as_str()),
+            wm_pair.as_ref().map(|(cid, _)| cid.as_str()),
+        );
+        return Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .header("x-robots-tag", "noindex, nofollow")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(page))
+                .unwrap(),
+        );
     }
 
     if subpath == "/solve" {

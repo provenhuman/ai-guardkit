@@ -16,10 +16,10 @@ guardkit-rs/
 ```
 
 ## Contract (same as python/node ports)
-- `inspect(Ctx) -> Verdict` — score + action matrix allow|warn|tarpit|challenge|trap|block.
-- Signals: UA suspicious, missing accept-language, no sec-fetch, JA3 mismatch, uniform jitter, probe-hit-no-beacon.
-- Actions: warn=forward; tarpit=sleep 0.4–2.5s + forward; challenge=PoW page; trap=forward+inject traps into html; block=403.
-- Traplib: `make_trap`(unicode/PI chars), `canary`(sha256 prefix), `probe_tokens`, `inject_html`.
+- `inspect(Ctx) -> Verdict` — score + action matrix `allow|warn|tarpit|challenge|trap|block`.
+- Signals: UA suspicious, missing accept-language, no sec-fetch, JA4/TLS mismatch, uniform jitter, probe-hit-no-beacon, `labyrinth_hit`, `headless_js`.
+- Actions: `warn`=forward; `tarpit`=sleep (config `min_ms..max_ms`, semaphore-bounded) + forward; `challenge`=SHA-256 PoW page; `trap`=forward + inject probes, JS telemetry shim, visible-prose signed watermark, canary `<meta>`, and hidden AI labyrinth link; `block`=403.
+- Active deception: `watermark` (signed zero-width codec + `gk-ref-*` canary attribution + `--decode-watermark` CLI), `labyrinth` (deterministic infinite synthetic technical graph at `/__ghp/labyrinth/*`), `traplib` (`make_trap`, `canary`, `probe_tokens`, `inject_html_rich`).
 
 ## Build & run
 ```bash
@@ -29,6 +29,8 @@ cargo build -p guardkit-proxy --release               # static binary 'guardkit'
      --upstream http://127.0.0.1:3000 \
      --tls-cert cert.pem --tls-key key.pem \
      --config ../guard.json                           # guard config (optional)
+# decode a leaked text snippet back to session ID / timestamp / JA4 hint:
+./target/release/guardkit --decode-watermark-file leaked.txt --config ../guard.json
 # axum adapter example in an existing app:
 use guardkit_axum::{guard_middleware, GuardCore};
 let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
@@ -41,7 +43,7 @@ let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
 | G2 | **Streaming injection (no buffer cap)** | Proxy buffers html responses today; switch to chunked pass-through with traplib splice on-the-fly for huge pages | 🟡 |
 | G3 | **FP downgrade rules** | Action-matrix grace already wired (challenge→warn after PoW); add allowlist-IPs + session-passport so legit headless browsers aren't trapped | 🟡 |
 | G4 | **Django/Flask-native adapters** | Keep python/node ports as in-app hooks; add django middleware + flask extension for the two biggest existing stacks | 🟢 |
-| G5 | **Poisoned corpus / watermarks** | Inject unicode/PI traps with canary-hash watermark; agent that ingests page leaks token → we fingerprint its model version | 🟢 |
+| G5 | **Poisoned corpus / watermarks & AI labyrinth** | Reversible MAC-signed zero-width watermarks woven into visible prose + `gk-ref-*` canary attribution + deterministic infinite AI labyrinth (`/__ghp/labyrinth/*`) + headless JS beacon telemetry | ✅ done |
 | G6 | **Cross-surface coordination** | Session store keyed by guard_sid cookie vs IP-hash; correlate beacon tokens across endpoints (same session hitting probe from two IPs) | 🔵 |
 
 ## VM lab blueprint (deploy + red-team other LLMs)

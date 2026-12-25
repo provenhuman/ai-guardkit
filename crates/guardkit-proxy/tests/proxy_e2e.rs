@@ -44,7 +44,7 @@ async fn spawn_mock_upstream() -> SocketAddr {
                                     .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
                                     .header("x-upstream-tag", "ok")
                                     .body(Full::new(Bytes::from(
-                                        "<html><body><main>Hello GuardKit</main></body></html>",
+                                        "<html><head><title>Home</title></head><body><main><p>Hello GuardKit</p></main></body></html>",
                                     )))
                                     .unwrap(),
                                 "/large" => {
@@ -224,7 +224,7 @@ async fn proxy_trap_injects_html_and_preserves_headers() {
     let upstream = spawn_mock_upstream().await;
     let mut cfg = Config::default();
     cfg.thresholds.trap = 60;
-    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
     let client = http_client();
 
     let req = Request::builder()
@@ -248,8 +248,69 @@ async fn proxy_trap_injects_html_and_preserves_headers() {
     let html = String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes()).into_owned();
     assert!(html.contains("/__ghp/probe/"));
     assert!(html.contains("/__ghp/beacon/"));
+    assert!(html.contains("/__ghp/labyrinth/"));
+    assert!(html.contains("generator-ref"));
     assert!(html.contains("data-gk-trap"));
     assert!(html.contains("Hello GuardKit"));
+    let (wms, recs) = core.decode_leaked_text(&html);
+    assert_eq!(wms.len(), 1);
+    assert!(wms[0].verified);
+    assert_eq!(recs.len(), 1);
+}
+
+#[tokio::test]
+async fn proxy_labyrinth_and_beacon_telemetry_end_to_end() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.labyrinth.delay_ms = 0;
+    cfg.thresholds.block = 90;
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    // 1) Bot follows hidden labyrinth link -> receives synthetic page with watermark + child links
+    let lab_req = Request::builder()
+        .uri(format!("http://{proxy_addr}/__ghp/labyrinth/idx-e2e"))
+        .header(header::COOKIE, "guard_sid=scraper77")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let lab_res = client.request(lab_req).await.unwrap();
+    assert_eq!(lab_res.status(), StatusCode::OK);
+    assert_eq!(
+        lab_res.headers().get("x-robots-tag").unwrap().to_str().unwrap(),
+        "noindex, nofollow"
+    );
+    let lab_html =
+        String::from_utf8_lossy(&lab_res.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(lab_html.contains("/__ghp/labyrinth/sec-"));
+    let (wms, _) = core.decode_leaked_text(&lab_html);
+    assert_eq!(wms.len(), 1);
+    assert_eq!(wms[0].sid_tag, "ck:scraper77");
+
+    // 2) Same session sends JS beacon JSON reporting navigator.webdriver=true
+    let beacon_req = Request::builder()
+        .method("POST")
+        .uri(format!("http://{proxy_addr}/__ghp/beacon/ptok77"))
+        .header(header::COOKIE, "guard_sid=scraper77")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(
+            r#"{"wd":true,"hl":false,"pl":false,"zs":false}"#,
+        )))
+        .unwrap();
+    let beacon_res = client.request(beacon_req).await.unwrap();
+    assert_eq!(beacon_res.status(), StatusCode::NO_CONTENT);
+
+    // 3) Next request with spotless browser headers gets BLOCKED (labyrinth_hit=70 + headless_js=45 => 100 >= 90)!
+    let next_req = Request::builder()
+        .uri(format!("http://{proxy_addr}/"))
+        .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+        .header(header::ACCEPT_LANGUAGE, "en-US")
+        .header("sec-fetch-mode", "navigate")
+        .header(header::COOKIE, "guard_sid=scraper77")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let next_res = client.request(next_req).await.unwrap();
+    assert_eq!(next_res.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

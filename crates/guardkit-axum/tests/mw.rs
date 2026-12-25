@@ -39,7 +39,9 @@ impl Service<HRequest<Vec<u8>>> for App {
                     .status(200)
                     .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
                     .header("x-app-header", "preserved")
-                    .body(bok("<html><body><h1>hi</h1></body></html>"))
+                    .body(bok(
+                        "<html><head><title>App</title></head><body><h1>hi</h1><p>content</p></body></html>",
+                    ))
                     .unwrap());
             }
             Ok(full(b"ok-inner".to_vec()))
@@ -165,8 +167,89 @@ fn trap_action_injects_probes_and_preserves_headers() {
     let body = body_string(resp);
     assert!(body.contains("/__ghp/probe/"));
     assert!(body.contains("/__ghp/beacon/"));
+    assert!(body.contains("/__ghp/labyrinth/"));
+    assert!(body.contains("generator-ref"));
     assert!(body.contains("data-gk-shim"));
     assert!(body.contains("data-gk-trap"));
+    // Watermark embedded in visible prose decodes back to this session
+    let (wms, recs) = svc.core().decode_leaked_text(&body);
+    assert_eq!(wms.len(), 1);
+    assert!(wms[0].verified);
+    assert_eq!(recs.len(), 1);
+}
+
+#[test]
+fn labyrinth_serves_synthetic_page_and_escalates_session() {
+    let mut cfg = Config::default();
+    cfg.labyrinth.delay_ms = 0; // fast test
+    let svc = mk(GuardCore::new(Some(cfg)));
+
+    let lab = run(
+        &svc,
+        get("/__ghp/labyrinth/idx-seed1", &[("cookie", "guard_sid=crawler1")]),
+    );
+    assert_eq!(lab.status().as_u16(), 200);
+    assert_eq!(
+        lab.headers().get("x-robots-tag").unwrap().to_str().unwrap(),
+        "noindex, nofollow"
+    );
+    let lab_html = body_string(lab);
+    assert!(lab_html.contains("/__ghp/labyrinth/sec-"));
+    let (wms, _) = svc.core().decode_leaked_text(&lab_html);
+    assert_eq!(wms.len(), 1);
+    assert_eq!(wms[0].sid_tag, "ck:crawler1");
+
+    // Next normal browser request from that crawler session gets challenged (labyrinth_hit=70 >= 60)
+    let next = run(
+        &svc,
+        get(
+            "/",
+            &[
+                ("user-agent", "Mozilla/5.0 Chrome/126.0"),
+                ("accept-language", "en-US"),
+                ("sec-fetch-mode", "navigate"),
+                ("cookie", "guard_sid=crawler1"),
+            ],
+        ),
+    );
+    assert!(body_string(next).contains("data-gk-challenge"));
+}
+
+#[test]
+fn beacon_telemetry_flags_webdriver_headless_agent() {
+    let mut cfg = Config::default();
+    cfg.tarpit.min_ms = 1;
+    cfg.tarpit.max_ms = 2;
+    cfg.thresholds.block = 45;
+    let svc = mk(GuardCore::new(Some(cfg)));
+
+    let b = run(
+        &svc,
+        post(
+            "/__ghp/beacon/ptok9",
+            vec![],
+            &[
+                ("cookie", "guard_sid=pw1"),
+                ("x-guard-telemetry", r#"{"wd":true,"hl":false,"pl":false,"zs":false}"#),
+            ],
+        ),
+    );
+    assert_eq!(b.status().as_u16(), 204);
+
+    // Subsequent request with perfect browser headers still gets blocked (headless_js=45 >= 45)
+    let resp = run(
+        &svc,
+        get(
+            "/",
+            &[
+                ("user-agent", "Mozilla/5.0 Chrome/126.0"),
+                ("accept-language", "en-US"),
+                ("sec-fetch-mode", "navigate"),
+                ("cookie", "guard_sid=pw1"),
+            ],
+        ),
+    );
+    assert_eq!(resp.status().as_u16(), 403);
 }
 
 #[test]

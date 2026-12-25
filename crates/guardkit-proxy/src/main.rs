@@ -6,14 +6,18 @@ use guardkit_proxy::proxy;
 fn print_usage() {
     eprintln!(
         "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH] [--tls-cert PEM --tls-key PEM] [--trust-proxy]\n\
+         \x20      guardkit --decode-watermark TEXT [--config PATH]\n\
+         \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
          \n\
          Options:\n\
-         \x20 --listen ADDR    Bind address (default: 0.0.0.0:8080)\n\
-         \x20 --upstream URL   Upstream HTTP base URL (default: http://127.0.0.1:3000)\n\
-         \x20 --config PATH    Optional JSON config file for guardkit-core\n\
-         \x20 --tls-cert PATH  TLS certificate chain PEM (enables TLS termination + JA4)\n\
-         \x20 --tls-key PATH   TLS private key PEM (requires --tls-cert)\n\
-         \x20 --trust-proxy    Trust X-Real-IP / X-Forwarded-For headers for client IP"
+         \x20 --listen ADDR               Bind address (default: 0.0.0.0:8080)\n\
+         \x20 --upstream URL              Upstream HTTP base URL (default: http://127.0.0.1:3000)\n\
+         \x20 --config PATH               Optional JSON config file for guardkit-core\n\
+         \x20 --tls-cert PATH             TLS certificate chain PEM (enables TLS termination + JA4)\n\
+         \x20 --tls-key PATH              TLS private key PEM (requires --tls-cert)\n\
+         \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
+         \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
+         \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries"
     );
 }
 
@@ -25,6 +29,8 @@ fn main() {
     let mut tls_cert: Option<String> = None;
     let mut tls_key: Option<String> = None;
     let mut trust_proxy = false;
+    let mut decode_text: Option<String> = None;
+    let mut decode_file: Option<String> = None;
 
     let mut it = args.into_iter().skip(1);
     while let Some(arg) = it.next() {
@@ -60,6 +66,18 @@ fn main() {
                 }));
             }
             "--trust-proxy" => trust_proxy = true,
+            "--decode-watermark" => {
+                decode_text = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --decode-watermark requires a value");
+                    std::process::exit(2);
+                }));
+            }
+            "--decode-watermark-file" => {
+                decode_file = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --decode-watermark-file requires a path");
+                    std::process::exit(2);
+                }));
+            }
             "-h" | "--help" => {
                 print_usage();
                 return;
@@ -84,6 +102,40 @@ fn main() {
             guardkit_core::Config::default()
         }
     });
+
+    if decode_text.is_some() || decode_file.is_some() {
+        let cfg = core_cfg.unwrap_or_default();
+        let text = match (decode_text, decode_file) {
+            (Some(t), _) => t,
+            (None, Some(path)) => std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                eprintln!("error: failed to read '{path}': {e}");
+                std::process::exit(1);
+            }),
+            (None, None) => unreachable!(),
+        };
+        let wms = guardkit_core::watermark::extract_watermarks(
+            &text,
+            Some(&cfg.traps.watermark_secret),
+        );
+        let canaries = guardkit_core::watermark::extract_canary_ids(&text);
+        println!("watermarks_found={}", wms.len());
+        for wm in &wms {
+            println!(
+                "  sid={} ts={} ja4_hint={} verified={} mac={}",
+                wm.sid_tag,
+                wm.ts_s,
+                wm.ja4_hint.as_deref().unwrap_or("-"),
+                wm.verified,
+                wm.mac
+            );
+        }
+        println!("canaries_found={}", canaries.len());
+        for c in &canaries {
+            println!("  canary={c}");
+        }
+        return;
+    }
+
     let core = proxy::GuardCore::new(core_cfg);
 
     let addr: std::net::SocketAddr = listen.parse().unwrap_or_else(|e| {
