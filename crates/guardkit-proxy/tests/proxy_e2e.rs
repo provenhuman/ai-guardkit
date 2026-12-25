@@ -165,8 +165,10 @@ async fn proxy_forwards_browser_post_query_and_large_body() {
 #[tokio::test]
 async fn proxy_pow_challenge_solve_and_pass_flow() {
     let upstream = spawn_mock_upstream().await;
-    let mut cfg = Config::default();
-    cfg.pow_difficulty = 2; // fast solve in test
+    let cfg = Config {
+        pow_difficulty: 2, // fast solve in test
+        ..Default::default()
+    };
     let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
     let client = http_client();
 
@@ -479,4 +481,102 @@ async fn proxy_streams_and_injects_traps_into_3mib_html() {
     assert!(wms[0].verified);
     assert_eq!(wms[0].sid_tag, "ck:stream3mb");
     assert_eq!(recs.len(), 1);
+}
+
+#[tokio::test]
+async fn proxy_cross_surface_and_admin_state_sync() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.thresholds.trap = 60;
+    cfg.labyrinth.delay_ms = 0;
+
+    // Node 1 + admin 1
+    let (proxy1_addr, core1) = spawn_proxy(upstream, Some(cfg.clone())).await;
+    let admin1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin1_addr = admin1_listener.local_addr().unwrap();
+    let c1 = core1.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin1_listener, c1).await;
+    });
+
+    // Node 2 + admin 2
+    let (proxy2_addr, core2) = spawn_proxy(upstream, Some(cfg)).await;
+    let admin2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin2_addr = admin2_listener.local_addr().unwrap();
+    let c2 = core2.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin2_listener, c2).await;
+    });
+
+    let client = http_client();
+
+    // 1) Session A fetches /html on Node 1 -> receives labyrinth link
+    let res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy1_addr}/html"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .header(header::COOKIE, "guard_sid=originA")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = String::from_utf8_lossy(&res.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    let marker = "/__ghp/labyrinth/";
+    let start = html.find(marker).unwrap() + marker.len();
+    let end = html[start..].find('"').unwrap() + start;
+    let seed = &html[start..end];
+
+    // 2) Different session B crawls session A's labyrinth seed on Node 1 -> BOTH A and B flagged (labyrinth=70 + cross_surface=50 => 100 block)
+    let _ = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy1_addr}/__ghp/labyrinth/{seed}"))
+                .header(header::COOKIE, "guard_sid=rotatedB")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 3) Sync Node 1 state -> Node 2 via GET /state + POST /sync
+    let state_res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin1_addr}/state"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let state_bytes = state_res.into_body().collect().await.unwrap().to_bytes();
+
+    let sync_res = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin2_addr}/sync"))
+                .body(Full::new(state_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_res.status(), StatusCode::OK);
+
+    // 4) Now Session A tries hitting Node 2 with spotless browser headers -> BLOCKED (403) thanks to cross-surface + state sync!
+    let blocked = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy2_addr}/"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::COOKIE, "guard_sid=originA")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
 }

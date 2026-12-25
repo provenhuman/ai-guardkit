@@ -120,7 +120,7 @@ pub fn parse_client_hello(buf: &[u8]) -> Option<ClientHelloInfo> {
     let ciphers_bytes = cur.read_slice(ciphers_len)?;
     let mut ciphers = Vec::with_capacity(ciphers_len / 2);
     let mut has_grease = false;
-    for chunk in ciphers_bytes.chunks_exact(2) {
+    for chunk in ciphers_bytes.as_chunks::<2>().0 {
         let cs = u16::from_be_bytes([chunk[0], chunk[1]]);
         if is_grease(cs) {
             has_grease = true;
@@ -381,7 +381,7 @@ fn parse_sig_algs(data: &[u8], out: &mut Vec<u16>, has_grease: &mut bool) {
     let Some(list) = cur.read_slice(list_len) else {
         return;
     };
-    for chunk in list.chunks_exact(2) {
+    for chunk in list.as_chunks::<2>().0 {
         let alg = u16::from_be_bytes([chunk[0], chunk[1]]);
         if is_grease(alg) {
             *has_grease = true;
@@ -399,11 +399,11 @@ fn parse_supported_versions(data: &[u8], has_grease: &mut bool) -> Option<u16> {
     }
     let list = cur.read_slice(list_len)?;
     let mut best: Option<u16> = None;
-    for chunk in list.chunks_exact(2) {
+    for chunk in list.as_chunks::<2>().0 {
         let v = u16::from_be_bytes([chunk[0], chunk[1]]);
         if is_grease(v) {
             *has_grease = true;
-        } else if best.map_or(true, |b| v > b) {
+        } else if best.is_none_or(|b| v > b) {
             best = Some(v);
         }
     }

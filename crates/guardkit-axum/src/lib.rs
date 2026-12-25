@@ -215,7 +215,9 @@ where
                         None
                     };
                     let lab_seed = if core.cfg.labyrinth.enabled {
-                        Some(guardkit_core::labyrinth::entry_seed(&sid, uri.path()))
+                        let s = guardkit_core::labyrinth::entry_seed(&sid, uri.path());
+                        core.register_labyrinth_seed(&sid, &s);
+                        Some(s)
                     } else {
                         None
                     };

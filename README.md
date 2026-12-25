@@ -17,7 +17,7 @@ guardkit-rs/
 
 ## Contract (same as python/node ports)
 - `inspect(Ctx) -> Verdict` — score + action matrix `allow|warn|tarpit|challenge|trap|block`.
-- Signals: UA suspicious, missing accept-language, no sec-fetch, JA4/TLS mismatch, uniform jitter, probe-hit-no-beacon, `labyrinth_hit`, `headless_js`.
+- Signals: UA suspicious, missing accept-language, no sec-fetch, JA4/TLS mismatch, uniform jitter, probe-hit-no-beacon, `labyrinth_hit`, `headless_js`, `cross_surface`.
 - Actions: `warn`=forward; `tarpit`=sleep (config `min_ms..max_ms`, semaphore-bounded) + forward; `challenge`=SHA-256 PoW page; `trap`=forward + inject probes, JS telemetry shim, visible-prose signed watermark, canary `<meta>`, and hidden AI labyrinth link; `block`=403.
 - Active deception: `watermark` (signed zero-width codec + `gk-ref-*` canary attribution + `--decode-watermark` CLI), `labyrinth` (deterministic infinite synthetic technical graph at `/__ghp/labyrinth/*`), `traplib` (`make_trap`, `canary`, `probe_tokens`, `inject_html_rich`).
 
@@ -48,7 +48,7 @@ let svc = guard_middleware(GuardCore::new(None)).wrap(inner_service);
 | G3 | **FP downgrade rules & observability** | PoW grace downgrade + IP/CIDR/path/UA allowlists (`AllowlistCfg`) + `--admin-listen` (`/healthz`, `/stats`, `/metrics` Prometheus, `/decode`) | ✅ done |
 | G4 | **Django/Flask-native adapters** | Keep python/node ports as in-app hooks; add django middleware + flask extension for the two biggest existing stacks | 🟢 |
 | G5 | **Poisoned corpus / watermarks & AI labyrinth** | Reversible MAC-signed zero-width watermarks woven into visible prose + `gk-ref-*` canary attribution + deterministic infinite AI labyrinth (`/__ghp/labyrinth/*`) + headless JS beacon telemetry | ✅ done |
-| G6 | **Cross-surface coordination** | Session store keyed by guard_sid cookie vs IP-hash; correlate beacon tokens across endpoints (same session hitting probe from two IPs) | 🔵 |
+| G6 | **Cross-surface coordination & persistence** | Correlates probe/beacon/labyrinth tokens across rotating IPs/sessions (`cross_surface` signal on both origin & caller) + atomic `--state-file` persistence + admin `/state` & `/sync` multi-node merge | ✅ done |
 
 ## VM lab blueprint (deploy + red-team other LLMs)
 ```

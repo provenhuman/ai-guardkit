@@ -26,10 +26,7 @@ impl AllowlistCfg {
                 return true;
             }
         }
-        if !self.user_agents.is_empty() && ua_matches_any(ua, &self.user_agents) {
-            return true;
-        }
-        false
+        !self.user_agents.is_empty() && ua_matches_any(ua, &self.user_agents)
     }
 }
 

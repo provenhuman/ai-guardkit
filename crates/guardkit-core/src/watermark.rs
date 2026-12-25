@@ -4,7 +4,7 @@
 //! Unicode alphabet framed by `\u{FEFF}` sentinels so it survives naive HTML-to-text
 //! extraction and can later be decoded from leaked LLM outputs or scraped corpora.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::sha256hex;
 
@@ -12,7 +12,7 @@ const SENTINEL: char = '\u{FEFF}';
 const ZW_ALPHABET: [char; 4] = ['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}'];
 
 /// Attribution record stored server-side for canary IDs (fallback when zero-width chars are stripped).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttributionRecord {
     pub canary_id: String,
     pub sid: String,
@@ -114,7 +114,7 @@ pub fn extract_canary_ids(text: &str) -> Vec<String> {
     while let Some(idx) = rest.find(marker) {
         let after = &rest[idx + marker.len()..];
         if after.len() >= 12 && after.as_bytes()[..12].iter().all(|b| b.is_ascii_hexdigit()) {
-            let id = format!("{marker}{}", &after[..12].to_ascii_lowercase());
+            let id = format!("{marker}{}", after[..12].to_ascii_lowercase());
             if !out.contains(&id) {
                 out.push(id);
             }
@@ -131,7 +131,7 @@ fn decode_symbols(symbols: &[u8], secret: Option<&str>) -> Option<DecodedWaterma
         return None;
     }
     let mut bytes = Vec::with_capacity(symbols.len() / 4);
-    for chunk in symbols.chunks_exact(4) {
+    for chunk in symbols.as_chunks::<4>().0 {
         let b = (chunk[0] << 6) | (chunk[1] << 4) | (chunk[2] << 2) | chunk[3];
         bytes.push(b);
     }

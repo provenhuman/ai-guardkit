@@ -121,6 +121,8 @@ pub struct SignalWeights {
     pub labyrinth_hit: u32,
     #[serde(default = "d45")]
     pub headless_js: u32,
+    #[serde(default = "d50")]
+    pub cross_surface: u32,
 }
 fn d25() -> u32 { 25 }
 fn d15() -> u32 { 15 }
@@ -130,6 +132,7 @@ fn d20k() -> u32 { 20 }
 fn d60() -> u32 { 60 }
 fn d70() -> u32 { 70 }
 fn d45() -> u32 { 45 }
+fn d50() -> u32 { 50 }
 impl Default for SignalWeights {
     fn default() -> Self {
         Self {
@@ -141,6 +144,7 @@ impl Default for SignalWeights {
             probe_hit_no_beacon: 60,
             labyrinth_hit: 70,
             headless_js: 45,
+            cross_surface: 50,
         }
     }
 }
@@ -312,7 +316,8 @@ impl BeaconTelemetry {
     }
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Session {
     pub ts: Vec<u64>,               // ms timestamps (uniform-jitter detection)
     pub hits: HashMap<String, u64>, // probe token -> last hit ms
@@ -323,14 +328,33 @@ pub struct Session {
     pub labyrinth_hits: u32,        // hits to hidden AI labyrinth honeypot routes
     pub automated_js: bool,         // JS beacon reported webdriver / headless browser signals
     pub last_ja4: Option<String>,   // last observed JA4 fingerprint on this session
+    pub cross_surface_hits: u32,    // probe/beacon/labyrinth token used from a different session/IP (G6)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Challenge {
     pub diff: u32,
     pub path: String,
     pub sid: String,
     pub created_s: u64,
+}
+
+/// Maps an issued probe token or labyrinth seed back to the originating session (Gap G6).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TokenOwner {
+    pub sid: String,
+    pub issued_s: u64,
+}
+
+/// Portable snapshot of GuardCore state for persistence (`--state-file`) and multi-node sync (`/sync`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StateSnapshot {
+    pub sessions: HashMap<String, Session>,
+    pub challenges: HashMap<String, Challenge>,
+    pub attributions: HashMap<String, watermark::AttributionRecord>,
+    pub probe_owners: HashMap<String, TokenOwner>,
+    pub labyrinth_owners: HashMap<String, TokenOwner>,
 }
 
 /// Request context handed to inspect(). Adapters fill what they know.
@@ -436,6 +460,8 @@ pub struct Store {
     pub sessions: HashMap<String, Session>,
     pub challenges: HashMap<String, Challenge>,
     pub attributions: HashMap<String, watermark::AttributionRecord>,
+    pub probe_owners: HashMap<String, TokenOwner>,
+    pub labyrinth_owners: HashMap<String, TokenOwner>,
     pub stats: Stats,
     ops: u64,
 }
@@ -582,6 +608,16 @@ impl GuardCore {
                 store.challenges.remove(&k);
             }
         }
+
+        store
+            .probe_owners
+            .retain(|_, o| now.saturating_sub(o.issued_s) <= sttl);
+        store
+            .labyrinth_owners
+            .retain(|_, o| now.saturating_sub(o.issued_s) <= sttl);
+        let owner_cap = cfg.max_sessions.saturating_mul(2).max(1024);
+        evict_oldest_owners(&mut store.probe_owners, owner_cap);
+        evict_oldest_owners(&mut store.labyrinth_owners, owner_cap);
     }
 
     /// Public helper used by tests/ports: seed ts history of a session (create if absent).
@@ -644,11 +680,40 @@ impl GuardCore {
                 }
             }
         }
+        for t in tokens {
+            if !t.is_empty() {
+                g.probe_owners.insert(
+                    t.clone(),
+                    TokenOwner {
+                        sid: sid.to_string(),
+                        issued_s: now,
+                    },
+                );
+            }
+        }
+        Self::maybe_cleanup(&mut g, &self.cfg.store, now);
+    }
+
+    /// Associate a labyrinth entry seed with the session it was injected for (cross-surface G6).
+    pub fn register_labyrinth_seed(&self, sid: &str, seed: &str) {
+        if seed.is_empty() {
+            return;
+        }
+        let mut g = self.lock();
+        let now = now_s();
+        g.labyrinth_owners.insert(
+            seed.to_string(),
+            TokenOwner {
+                sid: sid.to_string(),
+                issued_s: now,
+            },
+        );
         Self::maybe_cleanup(&mut g, &self.cfg.store, now);
     }
 
     /// Record a probe image/resource fetch for `sid`.
     /// Inserts a new hit timestamp on first hit or updates it on repeat hits.
+    /// If `tok` was issued to a different session/IP, correlates both sessions (Gap G6).
     pub fn note_probe_hit(&self, sid: &str, tok: &str) -> bool {
         self.note_probe_hit_at(sid, tok, now_ms())
     }
@@ -660,19 +725,22 @@ impl GuardCore {
         }
         let mut s = self.lock();
         let now = now_s();
+        let origin_sid = s.probe_owners.get(tok).map(|o| o.sid.clone());
+        let is_cross = origin_sid.as_deref().is_some_and(|orig| orig != sid);
+
         {
             let st = Self::touch3(&mut s, sid);
-            if st.hits.len() >= MAX_TOKENS_PER_SESSION && !st.hits.contains_key(tok) {
-                if let Some(oldest_key) = st
-                    .hits
-                    .iter()
-                    .min_by_key(|(_, ts)| **ts)
-                    .map(|(k, _)| k.clone())
-                {
-                    st.hits.remove(&oldest_key);
-                }
+            record_hit_bounded(st, tok, ts_ms);
+            if is_cross {
+                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
             }
-            st.hits.insert(tok.to_string(), ts_ms);
+        }
+        if is_cross {
+            if let Some(orig) = origin_sid {
+                let st = Self::touch3(&mut s, &orig);
+                record_hit_bounded(st, tok, ts_ms);
+                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+            }
         }
         Self::maybe_cleanup(&mut s, &self.cfg.store, now);
         true
@@ -683,6 +751,7 @@ impl GuardCore {
     }
 
     /// Record beacon tokens and optional JS behavioral telemetry (headless/webdriver detection).
+    /// Also correlates cross-surface beacon tokens issued to another IP/session (Gap G6).
     pub fn mark_beacon_with_telemetry(
         &self,
         sid: &str,
@@ -691,6 +760,17 @@ impl GuardCore {
     ) {
         let mut g = self.lock();
         let now = now_s();
+        let automated = telemetry.map(|t| t.is_automated()).unwrap_or(false);
+
+        let mut cross_origins: Vec<(String, String)> = Vec::new();
+        for t in tokens {
+            if let Some(owner) = g.probe_owners.get(t) {
+                if owner.sid != sid {
+                    cross_origins.push((owner.sid.clone(), t.clone()));
+                }
+            }
+        }
+
         {
             let st = Self::touch3(&mut g, sid);
             for t in tokens {
@@ -698,27 +778,143 @@ impl GuardCore {
                     push_bounded(&mut st.beacons, t.clone(), MAX_TOKENS_PER_SESSION);
                 }
             }
-            if let Some(tel) = telemetry {
-                if tel.is_automated() {
-                    st.automated_js = true;
-                }
+            if automated {
+                st.automated_js = true;
+            }
+            if !cross_origins.is_empty() {
+                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
             }
         }
+
+        for (orig, tok) in cross_origins {
+            let st = Self::touch3(&mut g, &orig);
+            if !st.beacons.iter().any(|b| b == &tok) {
+                push_bounded(&mut st.beacons, tok, MAX_TOKENS_PER_SESSION);
+            }
+            if automated {
+                st.automated_js = true;
+            }
+            st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+        }
+
         Self::maybe_cleanup(&mut g, &self.cfg.store, now);
     }
 
     /// Record that a session crawled into the hidden AI Labyrinth honeypot.
-    pub fn note_labyrinth_hit(&self, sid: &str, _seed: &str) -> u32 {
+    /// If `seed` was issued to a different session/IP, escalates both sessions (Gap G6).
+    pub fn note_labyrinth_hit(&self, sid: &str, seed: &str) -> u32 {
         let mut g = self.lock();
         let now = now_s();
         g.stats.labyrinth_pages_served += 1;
+        let origin_sid = g.labyrinth_owners.get(seed).map(|o| o.sid.clone());
+        let is_cross = origin_sid.as_deref().is_some_and(|orig| orig != sid);
+
         let hits = {
             let st = Self::touch3(&mut g, sid);
             st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
+            if is_cross {
+                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+            }
             st.labyrinth_hits
         };
+        if is_cross {
+            if let Some(orig) = origin_sid {
+                let st = Self::touch3(&mut g, &orig);
+                st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
+                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+            }
+        }
         Self::maybe_cleanup(&mut g, &self.cfg.store, now);
         hits
+    }
+
+    /// Export a portable state snapshot for disk persistence or peer synchronization (Gap G6).
+    pub fn export_state(&self) -> StateSnapshot {
+        let mut g = self.lock();
+        Self::cleanup_store(&mut g, &self.cfg.store, now_s());
+        StateSnapshot {
+            sessions: g.sessions.clone(),
+            challenges: g.challenges.clone(),
+            attributions: g.attributions.clone(),
+            probe_owners: g.probe_owners.clone(),
+            labyrinth_owners: g.labyrinth_owners.clone(),
+        }
+    }
+
+    /// Merge an incoming state snapshot (e.g. from `--state-file` or peer `/sync`), preserving
+    /// the strictest security flags and longest PoW grace windows. Returns merged session count.
+    pub fn import_state(&self, snap: StateSnapshot) -> usize {
+        let mut g = self.lock();
+        let now = now_s();
+        let merged_sessions = snap.sessions.len();
+
+        for (sid, inc) in snap.sessions {
+            match g.sessions.get_mut(&sid) {
+                Some(cur) => {
+                    cur.passed_until = cur.passed_until.max(inc.passed_until);
+                    cur.last_seen_s = cur.last_seen_s.max(inc.last_seen_s);
+                    cur.labyrinth_hits = cur.labyrinth_hits.max(inc.labyrinth_hits);
+                    cur.cross_surface_hits = cur.cross_surface_hits.max(inc.cross_surface_hits);
+                    cur.automated_js |= inc.automated_js;
+                    if cur.last_ja4.is_none() {
+                        cur.last_ja4 = inc.last_ja4;
+                    }
+                    for (k, v) in inc.hits {
+                        cur.hits
+                            .entry(k)
+                            .and_modify(|e| *e = (*e).max(v))
+                            .or_insert(v);
+                    }
+                    for b in inc.beacons {
+                        if !cur.beacons.iter().any(|x| x == &b) {
+                            push_bounded(&mut cur.beacons, b, MAX_TOKENS_PER_SESSION);
+                        }
+                    }
+                    for iss in inc.issued {
+                        if !cur.issued.iter().any(|x| x == &iss) {
+                            push_bounded(&mut cur.issued, iss, MAX_TOKENS_PER_SESSION);
+                        }
+                    }
+                }
+                None => {
+                    g.sessions.insert(sid, inc);
+                }
+            }
+        }
+        for (k, v) in snap.challenges {
+            g.challenges.entry(k).or_insert(v);
+        }
+        for (k, v) in snap.attributions {
+            g.attributions.entry(k).or_insert(v);
+        }
+        for (k, v) in snap.probe_owners {
+            g.probe_owners.entry(k).or_insert(v);
+        }
+        for (k, v) in snap.labyrinth_owners {
+            g.labyrinth_owners.entry(k).or_insert(v);
+        }
+
+        Self::cleanup_store(&mut g, &self.cfg.store, now);
+        merged_sessions
+    }
+
+    /// Atomically persist current state to a JSON file on disk (writes `.tmp` then renames).
+    pub fn save_state_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let snap = self.export_state();
+        let data = serde_json::to_vec(&snap)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, data)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Load and merge state from a JSON file on disk.
+    pub fn load_state_file(&self, path: &std::path::Path) -> std::io::Result<usize> {
+        let data = std::fs::read(path)?;
+        let snap: StateSnapshot = serde_json::from_slice(&data)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(self.import_state(snap))
     }
 
     /// Store a canary attribution record and return its visible canary ID + zero-width watermark.
@@ -921,13 +1117,15 @@ impl GuardCore {
         // uniform jitter over last 10 deltas (CV) - computed BEFORE pushing current ts
         let now_millis = now_ms();
         let now_secs = now_s();
-        let (labyrinth_tripped, automated_js) = {
+        let (labyrinth_tripped, automated_js, cross_surface_tripped) = {
             let mut g = self.lock();
             let mut lab_tripped = false;
             let mut auto_js = false;
+            let mut cross_tripped = false;
             if let Some(st) = g.sessions.get(&sid) {
                 lab_tripped = st.labyrinth_hits > 0;
                 auto_js = st.automated_js;
+                cross_tripped = st.cross_surface_hits > 0;
                 if st.ts.len() >= 6 {
                     let recent = &st.ts[st.ts.len().saturating_sub(10)..];
                     let deltas: Vec<i64> = recent
@@ -950,7 +1148,7 @@ impl GuardCore {
             }
             push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
             Self::maybe_cleanup(&mut g, &self.cfg.store, now_secs);
-            (lab_tripped, auto_js)
+            (lab_tripped, auto_js, cross_tripped)
         };
 
         // probe hit without beacon (no JS executed)
@@ -972,6 +1170,13 @@ impl GuardCore {
             sig.push(Signal {
                 name: "headless_js",
                 weight: w.headless_js,
+            });
+        }
+        // probe/beacon/labyrinth token traversed across different IPs/sessions (G6)
+        if cross_surface_tripped {
+            sig.push(Signal {
+                name: "cross_surface",
+                weight: w.cross_surface,
             });
         }
 
@@ -1046,6 +1251,35 @@ fn push_bounded<T>(v: &mut Vec<T>, item: T, max_len: usize) {
         v.drain(0..drain_n);
     }
     v.push(item);
+}
+
+fn record_hit_bounded(st: &mut Session, tok: &str, ts_ms: u64) {
+    if st.hits.len() >= MAX_TOKENS_PER_SESSION && !st.hits.contains_key(tok) {
+        if let Some(oldest_key) = st
+            .hits
+            .iter()
+            .min_by_key(|(_, ts)| **ts)
+            .map(|(k, _)| k.clone())
+        {
+            st.hits.remove(&oldest_key);
+        }
+    }
+    st.hits.insert(tok.to_string(), ts_ms);
+}
+
+fn evict_oldest_owners(map: &mut HashMap<String, TokenOwner>, cap: usize) {
+    if map.len() <= cap {
+        return;
+    }
+    let excess = map.len() - cap;
+    let mut entries: Vec<(String, u64)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.issued_s))
+        .collect();
+    entries.sort_by_key(|(_, ts)| *ts);
+    for (k, _) in entries.into_iter().take(excess) {
+        map.remove(&k);
+    }
 }
 
 fn cv(deltas: &[i64]) -> Option<f64> {
@@ -1271,5 +1505,90 @@ mod tests {
         assert!(prom.contains("guardkit_requests_total 3"));
         assert!(prom.contains("guardkit_allowlisted_total 2"));
         assert!(prom.contains("guardkit_actions_total{action=\"challenge\"} 1"));
+    }
+
+    #[test]
+    fn cross_surface_probe_and_labyrinth_correlate_both_sessions() {
+        let core = GuardCore::new(None);
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+
+        // Session A receives probe token & labyrinth seed
+        core.register_probes("ip:aaaa", &["p_shared_tok".into()]);
+        core.register_labyrinth_seed("ip:aaaa", "idx-shared");
+
+        // Different IP / session B hits the probe token -> both A and B get cross_surface (50)
+        core.note_probe_hit("ip:bbbb", "p_shared_tok");
+        let va = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/126.0",
+            ip: "1.1.1.1",
+            session: Some("ip:aaaa"),
+            ja3_browser: Some(true),
+            ja4: None,
+            path: Some("/"),
+        });
+        let vb = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/126.0",
+            ip: "2.2.2.2",
+            session: Some("ip:bbbb"),
+            ja3_browser: Some(true),
+            ja4: None,
+            path: Some("/"),
+        });
+        assert!(va.signals.iter().any(|s| s.name == "cross_surface"));
+        assert!(vb.signals.iter().any(|s| s.name == "cross_surface"));
+        assert_eq!(va.score, 50);
+        assert_eq!(vb.score, 50);
+
+        // Session C crawls session A's labyrinth seed -> both A and C get labyrinth_hit (70) + cross_surface (50) => block!
+        core.note_labyrinth_hit("ip:cccc", "idx-shared");
+        let va2 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/126.0",
+            ip: "1.1.1.1",
+            session: Some("ip:aaaa"),
+            ja3_browser: Some(true),
+            ja4: None,
+            path: Some("/"),
+        });
+        let vc = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/126.0",
+            ip: "3.3.3.3",
+            session: Some("ip:cccc"),
+            ja3_browser: Some(true),
+            ja4: None,
+            path: Some("/"),
+        });
+        assert_eq!(va2.action, "block");
+        assert_eq!(vc.action, "block");
+    }
+
+    #[test]
+    fn state_snapshot_export_import_and_file_roundtrip() {
+        let core1 = GuardCore::new(None);
+        core1.note_labyrinth_hit("ck:sync1", "idx-1");
+        let (cid, _) = core1.issue_watermark("ck:sync1", "/doc", Some("t13d1010h1_a"));
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "guardkit-state-test-{}.json",
+            random_hex(6)
+        ));
+        core1.save_state_file(&tmp_path).unwrap();
+
+        let core2 = GuardCore::new(None);
+        let merged = core2.load_state_file(&tmp_path).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(merged, 1);
+        assert_eq!(core2.peek_session("ck:sync1").unwrap().labyrinth_hits, 1);
+        assert_eq!(core2.lookup_canary(&cid).unwrap().sid, "ck:sync1");
     }
 }

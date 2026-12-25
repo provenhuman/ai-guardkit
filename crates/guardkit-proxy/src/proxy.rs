@@ -359,7 +359,9 @@ async fn handle(
             None
         };
         let lab_seed = if h.core.cfg.labyrinth.enabled {
-            Some(guardkit_core::labyrinth::entry_seed(&sid, uri.path()))
+            let s = guardkit_core::labyrinth::entry_seed(&sid, uri.path());
+            h.core.register_labyrinth_seed(&sid, &s);
+            Some(s)
         } else {
             None
         };
@@ -762,6 +764,35 @@ async fn handle_admin(req: Request<Incoming>, core: &GuardCore) -> Response<Prox
                 .header(header::CACHE_CONTROL, "no-store")
                 .body(full_body(payload.to_string()))
                 .unwrap()
+        }
+        ("GET", "/state") => {
+            let snap = core.export_state();
+            let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
+        }
+        ("POST", "/sync") => {
+            let bytes = match req.into_body().collect().await {
+                Ok(col) => col.to_bytes(),
+                Err(_) => return plain_response(StatusCode::BAD_REQUEST, "Failed to read body"),
+            };
+            match serde_json::from_slice::<guardkit_core::StateSnapshot>(&bytes) {
+                Ok(snap) => {
+                    let merged = core.import_state(snap);
+                    let payload = serde_json::json!({ "merged_sessions": merged });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(full_body(payload.to_string()))
+                        .unwrap()
+                }
+                Err(e) => plain_response(StatusCode::BAD_REQUEST, format!("Invalid snapshot: {e}")),
+            }
         }
         _ => plain_response(StatusCode::NOT_FOUND, "Not Found"),
     }
