@@ -531,13 +531,64 @@ async fn handle(
             try_guard_route(h, &prefix, &headers, &ua, &ip, &norm_path, subpath, tls_meta, req)
                 .await
         {
-            return attach_trace_headers(resp, &trace_id, &traceparent);
+            return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
         }
-        return attach_trace_headers(
+        return attach_response_headers(
             plain_response(StatusCode::NOT_FOUND, "Not Found"),
             &trace_id,
             &traceparent,
+            &cfg.consent,
         );
+    }
+
+    // --- 1.1) W3C TDMRep (`/.well-known/tdmrep.json`) & Content Signals (`/robots.txt`) ---
+    if method == hyper::Method::GET && cfg.consent.is_enabled() {
+        if norm_path == "/.well-known/tdmrep.json" && cfg.consent.tdm_reservation {
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "public, max-age=300")
+                .body(full_body(guardkit_core::consent::render_tdmrep_json(
+                    &cfg.consent,
+                )))
+                .unwrap();
+            return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
+        }
+        if norm_path == "/robots.txt" && cfg.consent.content_signals_robots {
+            let up_timeout =
+                Duration::from_millis(cfg.proxy.upstream_response_timeout_ms.max(100));
+            let existing_txt = if let Ok(up_uri) = format!("{}/robots.txt", h.upstream).parse::<Uri>() {
+                let mut rb = Request::builder().method("GET").uri(up_uri.clone());
+                if let Some(auth) = up_uri.authority() {
+                    rb = rb.header(header::HOST, auth.as_str());
+                }
+                if let Ok(up_req) = rb.body(Full::new(Bytes::new())) {
+                    match tokio::time::timeout(up_timeout, h.buffered_client.request(up_req)).await {
+                        Ok(Ok(res)) if res.status().is_success() => {
+                            collect_limited(res.into_body(), 64 * 1024)
+                                .await
+                                .ok()
+                                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let merged = guardkit_core::consent::merge_robots_txt(
+                existing_txt.as_deref(),
+                &cfg.consent,
+            );
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .body(full_body(merged))
+                .unwrap();
+            return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
+        }
     }
 
     // --- 1.5) Ed25519 agent mandate check (AI Gateway mode) ---
@@ -693,11 +744,92 @@ async fn handle(
     let mut payment_response_header: Option<String> = None;
     let mut paid_payer_header: Option<String> = None;
 
+    let user_triggered_agent =
+        verified_agent_header.is_none() && guardkit_core::consent::is_user_triggered_agent(&ua);
+    let consent_lang = guardkit_core::consent::select_lang(
+        headers.get("accept-language").map(String::as_str),
+    );
+    let target_return_to = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let needs_consent_ui = !shadow_mode
+        && cfg.consent.is_enabled()
+        && method == hyper::Method::GET
+        && verified_agent_header.is_none()
+        && !user_triggered_agent
+        && !guardkit_core::consent::is_search_crawler_ua(&ua)
+        && !cfg.consent.is_exempt_path(&norm_path)
+        && !cfg.allowlist.is_allowed(&ip, Some(&norm_path), &ua)
+        && !h.core.has_valid_consent(&headers, &sid);
+
     let mut resp = if shadow_mode {
         None
+    } else if cfg.consent.is_enabled() && user_triggered_agent {
+        match cfg.consent.user_triggered_policy.as_str() {
+            "block" => Some(
+                Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(full_body(guardkit_core::consent::render_bot_policy_json(
+                        &cfg.consent,
+                        "user_triggered_agent_prohibited",
+                    )))
+                    .unwrap(),
+            ),
+            "paywall" if cfg.paywall.enabled => {
+                match h.core.check_paywall(&norm_path, method.as_str(), &headers, &sid, None) {
+                    guardkit_core::paywall::PaywallOutcome::Free => None,
+                    guardkit_core::paywall::PaywallOutcome::Paid {
+                        payer,
+                        payment_response_b64,
+                        ..
+                    } => {
+                        payment_response_header = Some(payment_response_b64);
+                        paid_payer_header = Some(payer);
+                        None
+                    }
+                    guardkit_core::paywall::PaywallOutcome::Required { reason } => {
+                        let ch = guardkit_core::paywall::build_challenge(
+                            &cfg.paywall,
+                            &norm_path,
+                            reason,
+                        );
+                        Some(
+                            Response::builder()
+                                .status(StatusCode::PAYMENT_REQUIRED)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .header(header::CACHE_CONTROL, "no-store")
+                                .header("payment-required", ch.payment_required_b64)
+                                .header("crawler-price", ch.crawler_price)
+                                .body(full_body(ch.body_json))
+                                .unwrap(),
+                        )
+                    }
+                }
+            }
+            _ => None, // "allow_with_notice": pass through with machine headers + audit record
+        }
     } else {
         match verdict.action {
-            "block" => Some(plain_response(StatusCode::FORBIDDEN, "Forbidden")),
+            "block" => {
+                if cfg.consent.is_enabled() && verified_wba_operator.is_some() {
+                    Some(
+                        Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(full_body(guardkit_core::consent::render_bot_policy_json(
+                                &cfg.consent,
+                                "automated_access_prohibited",
+                            )))
+                            .unwrap(),
+                    )
+                } else {
+                    Some(plain_response(StatusCode::FORBIDDEN, "Forbidden"))
+                }
+            }
             "paywall" => {
                 match h.core.check_paywall(
                     &norm_path,
@@ -736,20 +868,54 @@ async fn handle(
                 }
             }
             "challenge" => {
-                let target_path = uri
-                    .path_and_query()
-                    .map(|pq| pq.as_str())
-                    .unwrap_or("/");
-                Some(challenge_response(&h.core, &prefix, &sid, target_path))
+                if needs_consent_ui && cfg.consent.should_show_interstitial("challenge") {
+                    Some(consent_interstitial_response(
+                        &h.core,
+                        &cfg.consent,
+                        &prefix,
+                        &sid,
+                        consent_lang,
+                        target_return_to,
+                        true,
+                    ))
+                } else {
+                    Some(challenge_response(&h.core, &prefix, &sid, target_return_to))
+                }
             }
             "tarpit" => {
-                if let Ok(_permit) = h.tarpit_sem.try_acquire() {
-                    let delay = h.core.tarpit_delay_ms();
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                if needs_consent_ui && cfg.consent.should_show_interstitial("tarpit") {
+                    Some(consent_interstitial_response(
+                        &h.core,
+                        &cfg.consent,
+                        &prefix,
+                        &sid,
+                        consent_lang,
+                        target_return_to,
+                        false,
+                    ))
+                } else {
+                    if let Ok(_permit) = h.tarpit_sem.try_acquire() {
+                        let delay = h.core.tarpit_delay_ms();
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    }
+                    None
                 }
-                None
             }
-            _ => None,
+            other => {
+                if needs_consent_ui && cfg.consent.should_show_interstitial(other) {
+                    Some(consent_interstitial_response(
+                        &h.core,
+                        &cfg.consent,
+                        &prefix,
+                        &sid,
+                        consent_lang,
+                        target_return_to,
+                        false,
+                    ))
+                } else {
+                    None
+                }
+            }
         }
     };
 
@@ -775,7 +941,7 @@ async fn handle(
             mcp_tool: None,
             unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
         });
-        return attach_trace_headers(early, &trace_id, &traceparent);
+        return attach_response_headers(early, &trace_id, &traceparent, &cfg.consent);
     }
 
     // --- 2.5) MCP Security Gateway inspection (OWASP MCP Top 10) ---
@@ -955,7 +1121,21 @@ async fn handle(
         unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
     });
 
-    // --- 4) streaming trap injection on uncompressed text/html when action == trap (Gap G2) ---
+    // --- 4) streaming HTML injection: traps (Gap G2) and/or visible Consent notice banner ---
+    let consent_banner_html = if needs_consent_ui
+        && cfg.consent.mode.eq_ignore_ascii_case("notice")
+        && is_injectable_html(&parts.headers)
+    {
+        Some(guardkit_core::consent::render_notice_banner(
+            &cfg.consent,
+            &prefix,
+            consent_lang,
+            target_return_to,
+        ))
+    } else {
+        None
+    };
+
     if !shadow_mode && verdict.action == "trap" && is_injectable_html(&parts.headers) {
         let count = cfg.honeypot.tokens_per_page;
         let toks = guardkit_core::traplib::probe_tokens(&sid, count);
@@ -976,7 +1156,7 @@ async fn handle(
         } else {
             None
         };
-        let injector = guardkit_core::stream_inject::HtmlStreamInjector::new(
+        let injector = guardkit_core::stream_inject::HtmlStreamInjector::new_with_extra_footer(
             &guardkit_core::traplib::TrapContext {
                 prefix: &prefix,
                 tokens: &toks,
@@ -986,6 +1166,7 @@ async fn handle(
                 canary_id: wm_pair.as_ref().map(|(cid, _)| cid.as_str()),
                 labyrinth_seed: lab_seed.as_deref(),
             },
+            consent_banner_html.as_deref(),
         );
         // Remove Content-Length so hyper uses chunked transfer encoding on the injected stream
         parts.headers.remove(header::CONTENT_LENGTH);
@@ -995,19 +1176,56 @@ async fn handle(
             injector,
             finished: false,
         };
-        return attach_trace_headers(
+        return attach_response_headers(
             Response::from_parts(parts, stream_body.boxed()),
             &trace_id,
             &traceparent,
+            &cfg.consent,
+        );
+    }
+
+    if let Some(banner) = consent_banner_html {
+        let injector = guardkit_core::stream_inject::HtmlStreamInjector::for_footer_only(banner);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::TRANSFER_ENCODING);
+        let stream_body = StreamingTrapBody {
+            inner: body,
+            injector,
+            finished: false,
+        };
+        return attach_response_headers(
+            Response::from_parts(parts, stream_body.boxed()),
+            &trace_id,
+            &traceparent,
+            &cfg.consent,
         );
     }
 
     // Stream response straight through with zero extra buffering
-    attach_trace_headers(
+    attach_response_headers(
         Response::from_parts(parts, body.boxed()),
         &trace_id,
         &traceparent,
+        &cfg.consent,
     )
+}
+
+fn attach_response_headers(
+    mut resp: Response<ProxyBody>,
+    trace_id: &str,
+    traceparent: &str,
+    consent: &guardkit_core::consent::ConsentCfg,
+) -> Response<ProxyBody> {
+    resp = attach_trace_headers(resp, trace_id, traceparent);
+    for (k, v) in guardkit_core::consent::machine_headers(consent) {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            resp.headers_mut().insert(hn, hv);
+        }
+    }
+    resp
 }
 
 fn attach_trace_headers(
@@ -1307,6 +1525,73 @@ async fn try_guard_route(
         );
     }
 
+    if subpath == "/consent" {
+        let form_bytes = match collect_limited(req.into_body(), 4096).await {
+            Ok(b) => b,
+            Err(BodyReadError::TooLarge) => {
+                return Some(plain_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Consent payload too large",
+                ))
+            }
+            Err(BodyReadError::Io) => {
+                return Some(plain_response(
+                    StatusCode::BAD_REQUEST,
+                    "Failed to read consent form",
+                ))
+            }
+        };
+        let form = guardkit_core::consent::parse_form_urlencoded(&form_bytes);
+        let return_to = guardkit_core::consent::sanitize_return_to(
+            form.get("return_to").map(String::as_str).unwrap_or("/"),
+        );
+
+        let (effective_sid, set_sid_cookie) = if sid.starts_with("ck:") {
+            (sid.clone(), None)
+        } else {
+            let (ck_sid, signed_val) = core.mint_session_cookie();
+            (
+                ck_sid,
+                Some(format!(
+                    "guard_sid={signed_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+                )),
+            )
+        };
+
+        // Optional combined PoW verification when consent interstitial was paired with a PoW challenge
+        if let (Some(tok), Some(nonce)) = (form.get("pow_token"), form.get("pow_nonce")) {
+            if !tok.is_empty() && !nonce.is_empty() {
+                let _ = core.pow_verify_for(tok, nonce, Some(&effective_sid));
+            }
+        }
+
+        let lang = guardkit_core::consent::select_lang(
+            headers.get("accept-language").map(String::as_str),
+        );
+        let (consent_cookie, _) = core.record_consent(
+            &effective_sid,
+            ip,
+            tls_meta.map(|m| m.ja4.as_str()),
+            ua,
+            lang,
+        );
+        let max_age_s = cfg.consent.cookie_ttl_days.max(1).saturating_mul(86_400);
+        let mut resp = Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::LOCATION, return_to)
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(
+                header::SET_COOKIE,
+                format!(
+                    "guard_consent={consent_cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_s}"
+                ),
+            );
+        if let Some(sid_ck) = set_sid_cookie {
+            resp = resp.header(header::SET_COOKIE, sid_ck);
+        }
+        return Some(resp.body(full_body(Bytes::new())).unwrap());
+    }
+
     if subpath == "/solve" {
         let tok = headers
             .get("x-guard-challenge")
@@ -1349,6 +1634,51 @@ fn challenge_response(
         &tok,
         core.config().pow_difficulty,
         redirect_path,
+    );
+
+    let mut b = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(ck) = set_cookie {
+        b = b.header(header::SET_COOKIE, ck);
+    }
+    b.body(full_body(html)).unwrap()
+}
+
+fn consent_interstitial_response(
+    core: &GuardCore,
+    consent_cfg: &guardkit_core::consent::ConsentCfg,
+    prefix: &str,
+    sid: &str,
+    lang: &str,
+    redirect_path: &str,
+    with_pow: bool,
+) -> Response<ProxyBody> {
+    let (effective_sid, set_cookie) = if sid.starts_with("ck:") {
+        (sid.to_string(), None)
+    } else {
+        let (ck_sid, signed_val) = core.mint_session_cookie();
+        (
+            ck_sid,
+            Some(format!(
+                "guard_sid={signed_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+            )),
+        )
+    };
+
+    let pow_tok = if with_pow {
+        Some(core.pow_issue(&effective_sid, redirect_path))
+    } else {
+        None
+    };
+    let diff = core.config().pow_difficulty;
+    let html = guardkit_core::consent::render_interstitial_page(
+        consent_cfg,
+        prefix,
+        lang,
+        redirect_path,
+        pow_tok.as_deref().map(|t| (t, diff)),
     );
 
     let mut b = Response::builder()
@@ -1656,6 +1986,24 @@ async fn handle_admin(
         ("GET", "/audit") => {
             let bundle = core.audit_bundle();
             let json = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
+        }
+        ("GET", "/consent/evidence") => {
+            let query = req.uri().query().unwrap_or("");
+            let sid = query
+                .split('&')
+                .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == "sid").map(|(_, v)| v))
+                .unwrap_or("");
+            if sid.is_empty() {
+                return plain_response(StatusCode::BAD_REQUEST, "sid query parameter is required");
+            }
+            let ev = core.consent_evidence(sid);
+            let json = serde_json::to_string_pretty(&ev).unwrap_or_else(|_| "{}".into());
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")

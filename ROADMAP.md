@@ -17,36 +17,36 @@ Sizes are rough estimates for a single developer: **S** ≤ 1 day, **M** ≤ 1 w
 
 ### Consent & AI Usage Notice layer (new)
 Dual-channel notice that the resource is intended for humans and not for AI agents. Pair it with verifiable consent evidence.
-- [ ] **M** `consent` config section with these fields:
+- [x] **M** `consent` config section with these fields:
   - `mode`: `off | notice | interstitial`;
   - `interstitial_from_action`: default `challenge`;
   - `terms_version`, `terms_url`, `cookie_ttl_days`;
   - localized texts for humans and agents (RU/EN via `Accept-Language`);
   - exempt paths;
   - policy for user-triggered agents: `allow_with_notice | block | paywall`, default `allow_with_notice`.
-- [ ] **S** Machine-readable channel on every response:
+- [x] **S** Machine-readable channel on every response:
   - `Content-Usage` _(draft: IETF AIPREF)_;
   - `tdm-reservation` / `tdm-policy` (W3C TDMRep);
   - `Link: <terms>; rel="license"`;
   - optional RSL license link.
-- [ ] **S** Serve or merge `robots.txt` with Content Signals (`search`, `ai-input`, `ai-train`) and `/.well-known/tdmrep.json` when upstream does not provide them.
-- [ ] **M** Human channel:
+- [x] **S** Serve or merge `robots.txt` with Content Signals (`search`, `ai-input`, `ai-train`) and `/.well-known/tdmrep.json` when upstream does not provide them.
+- [x] **M** Human channel:
   - a non-blocking banner (`notice`, injected through `HtmlStreamInjector`), or a full interstitial;
   - a plain HTML form, so it works without JS and passes WCAG keyboard and screen-reader checks;
   - in `interstitial` mode, combine it with the PoW challenge page into one step.
-- [ ] **S** A visible "Notice to AI agents and automated systems" block in HTML. Never hidden text.
-- [ ] **M** `POST /__ghp/consent`:
+- [x] **S** A visible "Notice to AI agents and automated systems" block in HTML. Never hidden text.
+- [x] **M** `POST /__ghp/consent`:
   - set an HMAC-signed `guard_consent` cookie containing the terms hash, timestamp, and sid;
   - append a `consent_granted` row to the Ed25519 hash-chained audit log, with IP hash only (no raw IP), JA4, UA, and terms hash.
-- [ ] **S** New signal `consent_misrepresentation`: the session consented "as human", then tripped labyrinth, probe-without-beacon, headless telemetry, or cross-surface signals.
-- [ ] **S** Exemptions:
+- [x] **S** New signal `consent_misrepresentation`: the session consented "as human", then tripped labyrinth, probe-without-beacon, headless telemetry, or cross-surface signals.
+- [x] **S** Exemptions:
   - verified search crawlers (reverse DNS / published ranges / Web Bot Auth);
   - verified Web Bot Auth agents, which get a machine `403` JSON policy or a `402` offer instead of the banner;
   - allowlisted paths, `robots.txt`, `/.well-known/*`.
-- [ ] **S** Admin `GET /consent/evidence?sid=` exports a signed evidence bundle (consent + subsequent signals + watermark attributions).
-- [ ] **S** Change the default to `traps.prompt_injection = false`. The visible notice replaces hidden injection.
-- [ ] **S** Docs: legal positioning (browsewrap vs clickwrap), GDPR / 152-FZ data minimization, SEO interstitial caveats. Mark it as "not legal advice".
-- [ ] **M** e2e tests: notice injection, interstitial + PoW, consent cookie, audit row, misrepresentation escalation, crawler exemptions, machine headers.
+- [x] **S** Admin `GET /consent/evidence?sid=` exports a signed evidence bundle (consent + subsequent signals + watermark attributions).
+- [x] **S** Change the default to `traps.prompt_injection = false`. The visible notice replaces hidden injection.
+- [x] **S** Docs: legal positioning (browsewrap vs clickwrap), GDPR / 152-FZ data minimization, SEO interstitial caveats. Mark it as "not legal advice".
+- [x] **M** e2e tests: notice injection, interstitial + PoW, consent cookie, audit row, misrepresentation escalation, crawler exemptions, machine headers.
 
 ### Security hardening
 - [x] **M** Session identity hardening. Right now the client controls `guard_sid` and `x-guard-session`. Rotating them resets per-session MCP and mandate quotas and evades scoring history. To fix:

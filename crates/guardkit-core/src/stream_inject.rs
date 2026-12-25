@@ -23,15 +23,35 @@ pub struct HtmlStreamInjector {
 
 impl HtmlStreamInjector {
     pub fn new(ctx: &TrapContext<'_>) -> Self {
+        Self::new_with_extra_footer(ctx, None)
+    }
+
+    /// Construct a streaming injector that splices full traps PLUS an optional extra HTML footer
+    /// (e.g. visible Consent & AI Usage Notice banner) right before `</body>`.
+    pub fn new_with_extra_footer(ctx: &TrapContext<'_>, extra_footer: Option<&str>) -> Self {
         let meta_tag = ctx
             .canary_id
             .map(|cid| format!(r#"<meta name="generator-ref" content="{cid}">"#).into_bytes());
         let watermark = ctx.watermark.map(|w| w.as_bytes().to_vec());
-        let footer_bundle = Some(build_footer_bundle(ctx, None).into_bytes());
+        let mut footer = build_footer_bundle(ctx, None);
+        if let Some(extra) = extra_footer {
+            footer.push_str(extra);
+        }
         Self {
             meta_tag,
             watermark,
-            footer_bundle,
+            footer_bundle: Some(footer.into_bytes()),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Construct a lightweight streaming injector that ONLY splices an extra HTML footer
+    /// (used for non-blocking `consent.mode == "notice"` banners on normal pages).
+    pub fn for_footer_only(extra_footer: String) -> Self {
+        Self {
+            meta_tag: None,
+            watermark: None,
+            footer_bundle: Some(extra_footer.into_bytes()),
             pending: Vec::new(),
         }
     }

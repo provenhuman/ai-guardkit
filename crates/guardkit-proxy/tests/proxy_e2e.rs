@@ -1237,13 +1237,13 @@ async fn proxy_admin_auth_traces_reload_and_path_traversal_hardening() {
     let canon_body = canon.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&canon_body[..], b"query=k=1|body=");
 
-    // 2.6) Oversized beacon payload is rejected mid-stream with 413 Payload Too Large
+    // 2.6) Oversized beacon payload (>4 KiB) is rejected mid-stream with 413 Payload Too Large
     let big_beacon = client
         .request(
             Request::builder()
                 .method("POST")
                 .uri(format!("http://{proxy_addr}/__ghp/beacon"))
-                .body(Full::new(Bytes::from(vec![b'x'; 16 * 1024])))
+                .body(Full::new(Bytes::from(vec![b'x'; 5 * 1024])))
                 .unwrap(),
         )
         .await
@@ -1378,4 +1378,253 @@ async fn proxy_shadow_mode_observes_without_blocking_and_graceful_drain_works() 
         .expect("server must exit promptly on graceful drain")
         .unwrap();
     assert!(res.is_ok());
+}
+
+#[tokio::test]
+async fn proxy_consent_dual_channel_interstitial_misrepresentation_and_evidence() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.consent.mode = "notice".into();
+    cfg.consent.rsl_license_url = Some("https://example.org/rsl.xml".into());
+    cfg.labyrinth.delay_ms = 0;
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let ac = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin_listener, ac).await;
+    });
+
+    let client = http_client();
+
+    // 1) Machine channel: /.well-known/tdmrep.json & /robots.txt Content Signals
+    let tdm = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/.well-known/tdmrep.json"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tdm.status(), StatusCode::OK);
+    assert_eq!(
+        tdm.headers().get("content-usage").unwrap().to_str().unwrap(),
+        "train-ai=n, ai-use=n"
+    );
+    assert_eq!(
+        tdm.headers().get("tdm-reservation").unwrap().to_str().unwrap(),
+        "1"
+    );
+    let tdm_body =
+        String::from_utf8_lossy(&tdm.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(tdm_body.contains("\"tdm-reservation\":1"));
+
+    let robots = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/robots.txt"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(robots.status(), StatusCode::OK);
+    let robots_txt =
+        String::from_utf8_lossy(&robots.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(robots_txt.contains("Content-Signal: search=yes, ai-input=no, ai-train=no"));
+    assert!(robots_txt.contains("License: https://example.org/rsl.xml"));
+
+    // 2) Normal human browser (Accept-Language: ru) receives non-blocking RU banner + visible AI notice
+    let r_human = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "ru-RU,ru;q=0.9")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_human.status(), StatusCode::OK);
+    assert!(r_human.headers().contains_key("content-usage"));
+    assert!(r_human.headers().contains_key("link"));
+    let html_human =
+        String::from_utf8_lossy(&r_human.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(html_human.contains("data-gk-consent-banner"));
+    assert!(html_human.contains("data-gk-ai-notice"));
+    assert!(html_human.contains("Я человек, продолжить"));
+
+    // 3) Search crawler (Googlebot) is exempt from banner/interstitial
+    let r_gbot = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 (compatible; Googlebot/2.1)")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_gbot.status(), StatusCode::OK);
+    let html_gbot =
+        String::from_utf8_lossy(&r_gbot.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(!html_gbot.contains("data-gk-consent-banner"));
+
+    // 4) User-triggered agent (ChatGPT-User) allowed with machine headers & no human banner
+    let r_uagent = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 ChatGPT-User/1.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_uagent.status(), StatusCode::OK);
+    assert!(r_uagent.headers().contains_key("content-usage"));
+    let html_ua =
+        String::from_utf8_lossy(&r_uagent.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(!html_ua.contains("data-gk-consent-banner"));
+
+    // 5) Suspicious curl (challenge action) gets combined Consent Interstitial + PoW in one step!
+    let r_curl = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "curl/8.4.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_curl.status(), StatusCode::OK);
+    let curl_html =
+        String::from_utf8_lossy(&r_curl.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(curl_html.contains("data-gk-consent-interstitial"));
+    assert!(curl_html.contains("name=\"pow_token\""));
+
+    // 6) Submit POST /__ghp/consent -> receives 303 + signed guard_consent & guard_sid cookies
+    let r_post = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/__ghp/consent"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .body(Full::new(Bytes::from("return_to=%2Fhtml&human_confirm=1")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_post.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        r_post.headers().get(header::LOCATION).unwrap().to_str().unwrap(),
+        "/html"
+    );
+    let cookies: Vec<String> = r_post
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").to_string())
+        .collect();
+    let cookie_header = cookies.join("; ");
+    assert!(cookie_header.contains("guard_consent="));
+    assert!(cookie_header.contains("guard_sid="));
+
+    // Extract raw sid (ck:<raw>) from guard_sid=<raw>.<mac>
+    let sid_raw = cookies
+        .iter()
+        .find_map(|c| c.strip_prefix("guard_sid="))
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap();
+    let canonical_sid = format!("ck:{sid_raw}");
+
+    // 7) Subsequent GET /html with signed guard_consent cookie does NOT show banner again
+    let r_after = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::COOKIE, &cookie_header)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_after.status(), StatusCode::OK);
+    let html_after =
+        String::from_utf8_lossy(&r_after.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(!html_after.contains("data-gk-consent-banner"));
+
+    // 8) Session consented "as human", then crawls hidden labyrinth -> consent_misrepresentation + block!
+    let _ = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/__ghp/labyrinth/idx-liar"))
+                .header(header::COOKIE, &cookie_header)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let r_blocked = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::COOKIE, &cookie_header)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_blocked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(core.stats_snapshot().consent_granted, 1);
+    assert_eq!(core.stats_snapshot().consent_misrepresented, 1);
+
+    // 9) Admin GET /consent/evidence?sid=... returns verifiable evidence bundle (IP hashed, never raw IP!)
+    let ev_res = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/consent/evidence?sid={canonical_sid}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ev_res.status(), StatusCode::OK);
+    let ev: serde_json::Value =
+        serde_json::from_slice(&ev_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ev["audit_chain_verified"], true);
+    assert_eq!(ev["consent"]["terms_version"], "v1");
+    assert_ne!(ev["consent"]["ip_hash"], "127.0.0.1");
+    let rows = ev["audit_rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["kind"] == "consent_granted"));
+    assert!(rows.iter().any(|r| {
+        r["signals"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|x| x == "consent_misrepresentation"))
+    }));
 }

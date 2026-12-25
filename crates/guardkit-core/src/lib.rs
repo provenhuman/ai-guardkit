@@ -3,6 +3,7 @@
 //! allow|warn|tarpit|challenge|trap|block. Traps injected by adapters.
 
 pub mod allowlist;
+pub mod consent;
 pub mod ja4;
 pub mod labyrinth;
 pub mod mandate;
@@ -128,6 +129,7 @@ pub struct Config {
     pub mcp: mcp::McpCfg,
     pub obs: obs::ObsCfg,
     pub proxy: ProxyCfg,
+    pub consent: consent::ConsentCfg,
 }
 fn default_mode() -> String {
     "enforce".into()
@@ -207,6 +209,8 @@ pub struct SignalWeights {
     pub cross_surface: u32,
     #[serde(default = "d35")]
     pub clock_skew_js: u32,
+    #[serde(default = "d55")]
+    pub consent_misrepresentation: u32,
 }
 fn d25() -> u32 { 25 }
 fn d15() -> u32 { 15 }
@@ -218,6 +222,7 @@ fn d70() -> u32 { 70 }
 fn d45() -> u32 { 45 }
 fn d50() -> u32 { 50 }
 fn d35() -> u32 { 35 }
+fn d55() -> u32 { 55 }
 impl Default for SignalWeights {
     fn default() -> Self {
         Self {
@@ -231,6 +236,7 @@ impl Default for SignalWeights {
             headless_js: 45,
             cross_surface: 50,
             clock_skew_js: 35,
+            consent_misrepresentation: 55,
         }
     }
 }
@@ -267,14 +273,14 @@ pub struct TrapsCfg {
     pub watermark_secret: String,
 }
 fn dn() -> f64 { 0.3 }
-fn pi() -> bool { true }
+fn pi() -> bool { false }
 fn wm_on() -> bool { true }
 fn wm_sec() -> String { "guardkit-default-wm-key".into() }
 impl Default for TrapsCfg {
     fn default() -> Self {
         Self {
             density: 0.3,
-            prompt_injection: true,
+            prompt_injection: false,
             watermark: true,
             watermark_secret: wm_sec(),
         }
@@ -366,6 +372,7 @@ impl Default for Config {
             mcp: mcp::McpCfg::default(),
             obs: obs::ObsCfg::default(),
             proxy: ProxyCfg::default(),
+            consent: consent::ConsentCfg::default(),
         }
     }
 }
@@ -403,6 +410,7 @@ impl Config {
                     "watermark_secret": watermark_secret
                 },
                 "labyrinth": { "enabled": true, "delay_ms": 120, "links_per_page": 5, "paragraphs": 4 },
+                "consent": { "mode": "notice", "interstitial_from_action": "challenge", "terms_version": "v1", "terms_url": "/terms" },
                 "allowlist": { "ips": [], "paths": ["/healthz", "/robots.txt", "/sitemap.xml", "/static/*"], "user_agents": [] },
                 "obs": { "json_logs": true, "max_traces": 512, "auth_health_endpoints": false },
                 "proxy": { "max_connections": 4096, "upstream_connect_timeout_ms": 5000, "upstream_response_timeout_ms": 30000, "http1_header_read_timeout_ms": 10000, "http2_max_concurrent_streams": 128, "drain_timeout_s": 15 }
@@ -417,6 +425,7 @@ impl Config {
                     "watermark_secret": watermark_secret
                 },
                 "labyrinth": { "enabled": true, "delay_ms": 120 },
+                "consent": { "mode": "notice", "interstitial_from_action": "challenge", "terms_version": "v1", "terms_url": "/terms", "tdm_reservation": true, "content_signals_robots": true },
                 "allowlist": { "ips": [], "paths": ["/healthz", "/robots.txt", "/sitemap.xml", "/.well-known/*"], "user_agents": [] },
                 "web_bot_auth": { "enabled": true, "trusted_keys": [] },
                 "paywall": {
@@ -574,6 +583,7 @@ pub struct Session {
     pub clock_skew_js: bool,        // JS beacon timing contradicted server clock or rAF rendering
     pub last_ja4: Option<String>,   // last observed JA4 fingerprint on this session
     pub cross_surface_hits: u32,    // probe/beacon/labyrinth token used from a different session/IP (G6)
+    pub consent_granted_s: u64,     // unix seconds when visitor explicitly confirmed human consent
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -639,6 +649,8 @@ pub struct Stats {
     pub mcp_calls_allowed: u64,
     pub mcp_calls_blocked: u64,
     pub mcp_poisoning_detected: u64,
+    pub consent_granted: u64,
+    pub consent_misrepresented: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
@@ -663,6 +675,8 @@ pub struct StatsSnapshot {
     pub mcp_calls_allowed: u64,
     pub mcp_calls_blocked: u64,
     pub mcp_poisoning_detected: u64,
+    pub consent_granted: u64,
+    pub consent_misrepresented: u64,
     pub active_sessions: usize,
     pub active_challenges: usize,
     pub stored_attributions: usize,
@@ -733,6 +747,11 @@ impl StatsSnapshot {
         let _ = writeln!(out, "guardkit_mcp_total{{result=\"blocked\"}} {}", self.mcp_calls_blocked);
         let _ = writeln!(out, "guardkit_mcp_total{{result=\"poisoning_detected\"}} {}", self.mcp_poisoning_detected);
 
+        let _ = writeln!(out, "# HELP guardkit_consent_total Explicit human consent & misrepresentation counters.");
+        let _ = writeln!(out, "# TYPE guardkit_consent_total counter");
+        let _ = writeln!(out, "guardkit_consent_total{{result=\"granted\"}} {}", self.consent_granted);
+        let _ = writeln!(out, "guardkit_consent_total{{result=\"misrepresented\"}} {}", self.consent_misrepresented);
+
         let _ = writeln!(out, "# HELP guardkit_active_sessions Active tracked sessions in memory.");
         let _ = writeln!(out, "# TYPE guardkit_active_sessions gauge");
         let _ = writeln!(out, "guardkit_active_sessions {}", self.active_sessions);
@@ -750,6 +769,7 @@ pub struct Store {
     pub sessions: HashMap<String, Session>,
     pub challenges: HashMap<String, Challenge>,
     pub attributions: HashMap<String, watermark::AttributionRecord>,
+    pub consents: HashMap<String, consent::ConsentRecord>,
     pub probe_owners: HashMap<String, TokenOwner>,
     pub labyrinth_owners: HashMap<String, TokenOwner>,
     pub stats: Stats,
@@ -1208,12 +1228,127 @@ impl GuardCore {
             mcp_calls_allowed: g.stats.mcp_calls_allowed,
             mcp_calls_blocked: g.stats.mcp_calls_blocked,
             mcp_poisoning_detected: g.stats.mcp_poisoning_detected,
+            consent_granted: g.stats.consent_granted,
+            consent_misrepresented: g.stats.consent_misrepresented,
             active_sessions: g.sessions.len(),
             active_challenges: g.challenges.len(),
             stored_attributions: g.attributions.len(),
             audit_rows,
             top_ja4,
         }
+    }
+
+    /// Verify whether `sid` already holds a valid, unexpired, HMAC-signed human consent cookie
+    /// (or a recorded consent grant in the active session store).
+    pub fn has_valid_consent(&self, headers: &HashMap<String, String>, sid: &str) -> bool {
+        let cfg = self.config();
+        if let Some(ck) = consent::extract_consent_cookie(headers) {
+            if consent::verify_consent_cookie(
+                ck,
+                &cfg.consent.terms_hash(),
+                cfg.consent.cookie_ttl_days,
+                sid,
+                &cfg.store.session_secret,
+            )
+            .is_some()
+            {
+                return true;
+            }
+        }
+        self.lock()
+            .sessions
+            .get(sid)
+            .map(|s| s.consent_granted_s > 0)
+            .unwrap_or(false)
+    }
+
+    /// Record explicit human consent ("I am human, continue"), mint a signed `guard_consent` cookie,
+    /// store minimized evidence (IP hash only, never raw IP), and append to the Ed25519 audit chain.
+    pub fn record_consent(
+        &self,
+        sid: &str,
+        ip: &str,
+        ja4: Option<&str>,
+        ua: &str,
+        lang: &str,
+    ) -> (String, consent::ConsentRecord) {
+        let cfg = self.config();
+        let ts_s = now_s();
+        let terms_hash = cfg.consent.terms_hash();
+        let ip_hash = sha256hex(ip)[..16].to_string();
+        let cookie_val = consent::sign_consent_cookie(
+            &terms_hash,
+            ts_s,
+            sid,
+            &cfg.store.session_secret,
+        );
+        let rec = consent::ConsentRecord {
+            sid: sid.to_string(),
+            granted_s: ts_s,
+            terms_version: cfg.consent.terms_version.clone(),
+            terms_hash: terms_hash.clone(),
+            ip_hash: ip_hash.clone(),
+            ja4: ja4.map(str::to_string),
+            ua: ua.chars().take(256).collect(),
+            lang: lang.to_string(),
+        };
+        {
+            let mut g = self.lock();
+            Self::touch3(&mut g, sid).consent_granted_s = ts_s;
+            if g.consents.len() >= cfg.store.max_sessions.max(1024) {
+                g.consents.clear();
+            }
+            g.consents.insert(sid.to_string(), rec.clone());
+            g.stats.consent_granted += 1;
+        }
+        self.lock_mandates().record_audit(
+            "consent_granted",
+            sid,
+            "POST",
+            &format!("{}/consent", cfg.honeypot_prefix()),
+            0,
+            "allow",
+            Vec::new(),
+            None,
+            Some(format!(
+                "terms={}:{};ip_hash={};ja4={};lang={}",
+                cfg.consent.terms_version,
+                terms_hash,
+                ip_hash,
+                ja4.unwrap_or("-"),
+                lang
+            )),
+        );
+        (cookie_val, rec)
+    }
+
+    /// Export a verifiable evidence bundle for a given session ID (`GET /consent/evidence?sid=`).
+    pub fn consent_evidence(&self, sid: &str) -> serde_json::Value {
+        let (consent_rec, watermarks) = {
+            let g = self.lock();
+            let c = g.consents.get(sid).cloned();
+            let wms: Vec<watermark::AttributionRecord> = g
+                .attributions
+                .values()
+                .filter(|r| r.sid == sid)
+                .cloned()
+                .collect();
+            (c, wms)
+        };
+        let bundle = self.audit_bundle();
+        let rows: Vec<mandate::AuditRow> = bundle
+            .rows
+            .into_iter()
+            .filter(|r| r.sid == sid)
+            .collect();
+        serde_json::json!({
+            "sid": sid,
+            "consent": consent_rec,
+            "audit_gate_pk": bundle.gate_pk,
+            "audit_chain_verified": bundle.verified,
+            "audit_rows": rows,
+            "watermarks": watermarks,
+        })
     }
 
     /// Parse a raw TLS `ClientHello` record and classify it against `cfg.tls`.
@@ -1924,12 +2059,21 @@ impl GuardCore {
         // uniform jitter over last 10 deltas (CV) - computed BEFORE pushing current ts
         let now_millis = now_ms();
         let now_secs = now_s();
-        let (labyrinth_tripped, automated_js, clock_skew_js, cross_surface_tripped, ts_len, js_observed) = {
+        let (
+            labyrinth_tripped,
+            automated_js,
+            clock_skew_js,
+            cross_surface_tripped,
+            had_consent,
+            ts_len,
+            js_observed,
+        ) = {
             let mut g = self.lock();
             let mut lab_tripped = false;
             let mut auto_js = false;
             let mut clk_skew = false;
             let mut cross_tripped = false;
+            let mut consented = false;
             let mut prev_ts_len = 0usize;
             let mut has_js_obs = false;
             if let Some(st) = g.sessions.get(&sid) {
@@ -1937,6 +2081,7 @@ impl GuardCore {
                 auto_js = st.automated_js;
                 clk_skew = st.clock_skew_js;
                 cross_tripped = st.cross_surface_hits > 0;
+                consented = st.consent_granted_s > 0;
                 prev_ts_len = st.ts.len();
                 has_js_obs = !st.beacons.is_empty() || !st.hits.is_empty();
                 if st.ts.len() >= 6 {
@@ -1961,11 +2106,20 @@ impl GuardCore {
             }
             push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
             Self::maybe_cleanup(&mut g, &cfg.store, now_secs);
-            (lab_tripped, auto_js, clk_skew, cross_tripped, prev_ts_len, has_js_obs)
+            (
+                lab_tripped,
+                auto_js,
+                clk_skew,
+                cross_tripped,
+                consented,
+                prev_ts_len,
+                has_js_obs,
+            )
         };
 
         // probe hit without beacon (no JS executed)
-        if self.agent_evidence(&sid) {
+        let probe_tripped = self.agent_evidence(&sid);
+        if probe_tripped {
             sig.push(Signal {
                 name: "probe_hit_no_beacon",
                 weight: w.probe_hit_no_beacon,
@@ -1998,6 +2152,32 @@ impl GuardCore {
                 name: "cross_surface",
                 weight: w.cross_surface,
             });
+        }
+        // Session explicitly confirmed "I am human" consent, then triggered bot-only evidence!
+        let cookie_consented = !had_consent
+            && consent::extract_consent_cookie(ctx.headers)
+                .and_then(|ck| {
+                    consent::verify_consent_cookie(
+                        ck,
+                        &cfg.consent.terms_hash(),
+                        cfg.consent.cookie_ttl_days,
+                        &sid,
+                        &cfg.store.session_secret,
+                    )
+                })
+                .is_some();
+        if (had_consent || cookie_consented)
+            && (probe_tripped
+                || labyrinth_tripped
+                || automated_js
+                || clock_skew_js
+                || cross_surface_tripped)
+        {
+            sig.push(Signal {
+                name: "consent_misrepresentation",
+                weight: w.consent_misrepresentation,
+            });
+            self.lock().stats.consent_misrepresented += 1;
         }
 
         // Honest uncertainty tracking (Pixel methodology): explicitly note unobserved channels

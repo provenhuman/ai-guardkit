@@ -83,15 +83,20 @@ cargo build -p guardkit-proxy --release
 ### 2. Run as a Reverse Proxy
 
 ```bash
-# HTTP mode with authenticated admin observability, JSON logs, and state persistence
+# Generate a production-ready config with fresh random secrets for your scenario
+./target/release/guardkit init --preset anti-scraper --output guard.json
+# Available presets: anti-scraper | publisher | mcp-gateway | agent-gateway
+
+# HTTP mode with authenticated admin observability, JSON logs, shadow dry-run, and state persistence
 ./target/release/guardkit \
   --listen 0.0.0.0:8080 \
-  --upstream http://127.0.0.1:3000 \
+  --upstream https://api.example.com \
   --admin-listen 127.0.0.1:9090 \
   --admin-token "$GUARDKIT_ADMIN_TOKEN" \
   --state-file guardkit-state.json \
   --log-json \
-  --config lab/guard.json
+  --strict-secrets \
+  --config guard.json
 
 # TLS mode (enables Layer-0 FoxIO JA4 fingerprinting + HTTP/2 ALPN before rustls handshake)
 ./target/release/guardkit \
@@ -152,6 +157,7 @@ Requests accumulate a bounded risk score (`0..=100`) from independent signals (a
 | `clock_skew_js` | 35 | Two-channel JS beacon timing contradicts server elapsed clock or renders 0 rAF frames on a visible tab |
 | `headless_js` | 45 | JS beacon reports `navigator.webdriver`, zero screen dimensions, or headless browser traits |
 | `cross_surface` | 50 | Probe, beacon, or labyrinth token issued to one session/IP is fetched from a different session/IP |
+| `consent_misrepresentation` | 55 | Session explicitly confirmed "I am human" consent (`POST /__ghp/consent`) and then triggered bot-only evidence |
 | `probe_hit_no_beacon` | 60 | Session fetched an injected `<img>` probe without executing the companion JS beacon |
 | `labyrinth_hit` | 70 | Session crawled a hidden `rel="nofollow"` AI labyrinth honeypot link |
 
@@ -174,8 +180,10 @@ Requests matching `allowlist` (`ips` / IPv4 & IPv6 CIDRs, `paths` / prefix globs
 
 ```text
 Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
-                [--tls-cert PEM --tls-key PEM] [--admin-listen ADDR]
-                [--admin-token TOKEN] [--state-file PATH] [--log-json] [--trust-proxy]
+                [--tls-cert PEM --tls-key PEM] [--upstream-ca PEM]
+                [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH]
+                [--log-json] [--shadow] [--trust-proxy] [--strict-secrets]
+       guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]
        guardkit --decode-watermark TEXT [--config PATH]
        guardkit --decode-watermark-file PATH [--config PATH]
        guardkit --keygen
@@ -200,6 +208,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 - `POST /paywall/credits` / `POST /paywall/receipt` — grant prepaid operator crawl credits or mint signed x402 `PAYMENT-SIGNATURE` receipts
 - `GET /mcp/pins` / `POST /mcp/pins` — inspect, pre-pin, or reset canonical SHA-256 hashes of MCP `tools/list` definitions
 - `GET /audit` — export the Ed25519-signed hash-chained audit log (verifiable offline via `--verify-audit`)
+- `GET /consent/evidence?sid=...` — export a verifiable evidence bundle (consent record with hashed IP, audit rows, and watermark attributions)
 - `POST /replay` — run a side-effect-free what-if policy replay of recorded audit rows against a candidate `Config` JSON
 
 ---
