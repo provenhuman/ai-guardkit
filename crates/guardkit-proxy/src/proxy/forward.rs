@@ -55,6 +55,8 @@ pub(crate) fn build_upstream_request(
     );
 
     // Upstream HTTP connector speaks HTTP/1.1; normalize HTTP/2 client requests before forwarding.
+    // RFC 9113 §8.2.3: coalesce multiple HTTP/2 `cookie` header fields with "; " before HTTP/1.1!
+    coalesce_cookie_headers(&mut parts.headers);
     parts.version = hyper::Version::HTTP_11;
 
     if let Some(auth) = target_uri.authority() {
@@ -124,6 +126,28 @@ pub(crate) fn build_upstream_request(
     Ok(Request::from_parts(parts, body))
 }
 
+pub(crate) fn coalesce_cookie_headers(headers: &mut HeaderMap) {
+    let mut joined = String::new();
+    let mut count = 0usize;
+    for val in headers.get_all(header::COOKIE) {
+        if let Ok(s) = val.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                if !joined.is_empty() {
+                    joined.push_str("; ");
+                }
+                joined.push_str(trimmed);
+                count += 1;
+            }
+        }
+    }
+    if count > 1 {
+        if let Ok(hv) = HeaderValue::from_str(&joined) {
+            headers.insert(header::COOKIE, hv);
+        }
+    }
+}
+
 pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let mut extra: HashSet<String> = HashSet::new();
     for val in headers.get_all(header::CONNECTION) {
@@ -187,4 +211,24 @@ pub(crate) fn is_injectable_html(headers: &HeaderMap) -> bool {
         })
         .unwrap_or(false);
     !compressed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_http2_multiple_cookie_headers_for_http1_upstream() {
+        let mut hm = HeaderMap::new();
+        hm.append(header::COOKIE, HeaderValue::from_static("a=1"));
+        hm.append(header::COOKIE, HeaderValue::from_static("b=2"));
+        hm.append(header::COOKIE, HeaderValue::from_static("c=3"));
+        coalesce_cookie_headers(&mut hm);
+        let vals: Vec<&str> = hm
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(vals, vec!["a=1; b=2; c=3"]);
+    }
 }

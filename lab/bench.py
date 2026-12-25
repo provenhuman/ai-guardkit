@@ -126,11 +126,12 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         "/healthz w/ curl UA",
     ))
 
-    # 3) Plain curl scraper -> PoW challenge + verify PoW redemption & solve cost
+    # 3) Plain curl scraper -> PoW challenge (HTTP: score 60) or active trap (TLS w/ JA4: score 75)
     lats = []
     challenged = 0
     pow_solved = False
     pow_solve_ms = 0.0
+    pow_required = False
     for i in range(rounds):
         code, hdrs_c, data, ms = http_req(
             f"{target_url}/article",
@@ -141,6 +142,7 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         text = data.decode("utf-8", errors="replace")
         if "data-gk-challenge" in text:
             challenged += 1
+            pow_required = True
             if not pow_solved:
                 m_tok = re.search(r'const token = "([^"]+)"', text)
                 m_tgt = re.search(r'const target = "([^"]+)"', text)
@@ -161,6 +163,40 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
                         ctx=ctx,
                     )
                     pow_solved = (s_code == 200 and s_data == b"ok")
+        elif "data-gk-trap" in text or code == 403:
+            challenged += 1
+    if not pow_required:
+        # Over TLS with JA4 mismatch (+15), curl escalates directly to trap(75); still test PoW via score=60 request
+        c_p, hdrs_c, d_p, _ = http_req(
+            f"{target_url}/article",
+            headers={
+                "User-Agent": "curl/8.4.0",
+                "Accept-Language": "en-US",
+                "Cookie": sid_cookie("curl-tls-pow"),
+            },
+            ctx=ctx,
+        )
+        t_p = d_p.decode("utf-8", errors="replace")
+        if "data-gk-challenge" in t_p:
+            m_tok = re.search(r'const token = "([^"]+)"', t_p)
+            m_tgt = re.search(r'const target = "([^"]+)"', t_p)
+            set_ck = hdrs_c.get("Set-Cookie") or hdrs_c.get("set-cookie") or ""
+            issued_ck = set_ck.split(";", 1)[0] if "guard_sid=" in set_ck else sid_cookie("curl-tls")
+            if m_tok and m_tgt:
+                t0 = time.perf_counter()
+                nonce = solve_pow(m_tok.group(1), m_tgt.group(1))
+                pow_solve_ms = (time.perf_counter() - t0) * 1000.0
+                s_code, _, s_data, _ = http_req(
+                    f"{target_url}/__ghp/solve",
+                    method="POST",
+                    headers={
+                        "Cookie": issued_ck,
+                        "x-guard-challenge": m_tok.group(1),
+                        "x-guard-nonce": nonce,
+                    },
+                    ctx=ctx,
+                )
+                pow_solved = (s_code == 200 and s_data == b"ok")
     rows.append((
         "plain_curl",
         rounds,
@@ -174,9 +210,12 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     flood_lats = []
     flood_ok = 0
     for i in range(flood_count):
+        hdrs_f = {"User-Agent": "curl/8.4.0", "Cookie": sid_cookie(f"flood{i}")}
+        if target_url.startswith("https://"):
+            hdrs_f["Accept-Language"] = "en-US"  # keep score at 60 (challenge) when JA4 adds +15
         code, _, data, ms = http_req(
             f"{target_url}/article",
-            headers={"User-Agent": "curl/8.4.0", "Cookie": sid_cookie(f"flood{i}")},
+            headers=hdrs_f,
             ctx=ctx,
         )
         flood_lats.append(ms)
@@ -216,9 +255,12 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         )
         lats.append(ms)
         if code == 200:
-            info = json.loads(data.decode("utf-8"))
-            if info.get("action") in ("tarpit", "challenge", "trap", "block"):
+            if b"data-gk-challenge" in data or b"data-gk-consent-interstitial" in data:
                 detected += 1
+            else:
+                info = json.loads(data.decode("utf-8"))
+                if info.get("action") in ("tarpit", "challenge", "trap", "block"):
+                    detected += 1
         elif code == 403:
             detected += 1
     rows.append((
@@ -255,9 +297,14 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         )
         clk_lats.append(ms)
         if code == 200:
-            info = json.loads(data.decode("utf-8"))
-            if int(info.get("score") or "0") >= 35:
+            if b"data-gk-challenge" in data or b"data-gk-consent-interstitial" in data:
                 clk_det += 1
+            else:
+                info = json.loads(data.decode("utf-8"))
+                if int(info.get("score") or "0") >= 35:
+                    clk_det += 1
+        elif code == 403:
+            clk_det += 1
     rows.append((
         "clock_raf_spoof",
         rounds,
@@ -311,13 +358,17 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         headers={"Cookie": ck_leak},
         ctx=ctx,
     )
+    leak_hdrs = {
+        "User-Agent": BROWSER_UA,
+        "Sec-Fetch-Mode": "navigate",
+        "Cookie": ck_leak,
+    }
+    if target_url.startswith("https://"):
+        # Over TLS, labyrinth(70) + ja4(15) = 85 -> trap (without Accept-Language it would reach 100 -> block!)
+        leak_hdrs["Accept-Language"] = "en-US"
     _, _, t_data, t_ms = http_req(
         f"{target_url}/article",
-        headers={
-            "User-Agent": BROWSER_UA,
-            "Sec-Fetch-Mode": "navigate",
-            "Cookie": ck_leak,
-        },
+        headers=leak_hdrs,
         ctx=ctx,
     )
     raw_html = t_data.decode("utf-8", errors="replace")
@@ -375,7 +426,12 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         headers={"User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1)"},
         ctx=ctx,
     )
-    spoof_gbot_blocked = (g_code == 403) or (b"data-gk-challenge" in g_data) or (b"data-gk-consent-interstitial" in g_data)
+    spoof_gbot_blocked = (
+        g_code == 403
+        or b"data-gk-challenge" in g_data
+        or b"data-gk-consent-interstitial" in g_data
+        or b"data-gk-trap" in g_data
+    )
 
     # Raw path traversal via http.client so urllib doesn't normalize '..' before sending
     import http.client
@@ -390,7 +446,12 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
     trav_body = resp_trav.read()
     trav_ms = (time.perf_counter() - t_trav0) * 1000.0
     conn.close()
-    traversal_blocked = (resp_trav.status == 403) or (b"data-gk-challenge" in trav_body) or (b"data-gk-consent-interstitial" in trav_body)
+    traversal_blocked = (
+        resp_trav.status == 403
+        or b"data-gk-challenge" in trav_body
+        or b"data-gk-consent-interstitial" in trav_body
+        or b"data-gk-trap" in trav_body
+    )
 
     rows.append((
         "redteam_spoof_trav",

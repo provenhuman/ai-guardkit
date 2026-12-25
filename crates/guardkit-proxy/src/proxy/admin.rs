@@ -64,6 +64,7 @@ pub async fn serve_admin_listener_with_options(
                 continue;
             }
         };
+        let _ = sock.set_nodelay(true);
         let c = core.clone();
         let o = opts.clone();
         tokio::spawn(async move {

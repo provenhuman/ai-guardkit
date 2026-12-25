@@ -24,6 +24,8 @@ ARTICLE_HTML = """<!doctype html>
 
 
 class DemoHandler(BaseHTTPRequestHandler):
+    disable_nagle_algorithm = True
+
     def log_message(self, fmt, *args):
         pass  # keep lab output clean
 

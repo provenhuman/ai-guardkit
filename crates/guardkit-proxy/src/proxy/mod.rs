@@ -268,6 +268,7 @@ pub async fn serve_listener_with_options(
                 continue;
             }
         };
+        let _ = sock.set_nodelay(true);
         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
             eprintln!("connection limit ({max_conns}) reached, rejecting {peer}");
             drop(sock);
@@ -417,6 +418,7 @@ pub async fn serve_tls_listener_with_reload(
                 continue;
             }
         };
+        let _ = sock.set_nodelay(true);
         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
             eprintln!("connection limit ({max_conns}) reached, rejecting {peer}");
             drop(sock);

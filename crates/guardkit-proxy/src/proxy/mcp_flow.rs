@@ -11,7 +11,7 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode, Uri};
 
-use super::forward::strip_hop_by_hop;
+use super::forward::{coalesce_cookie_headers, strip_hop_by_hop};
 use super::{collect_limited, full_body, plain_response, BodyReadError, ConnTlsMeta, Handler, ProxyBody};
 
 #[allow(clippy::too_many_arguments)]
@@ -139,6 +139,7 @@ pub(crate) async fn handle_mcp_request(
         );
     }
 
+    coalesce_cookie_headers(&mut up_parts.headers);
     up_parts.version = hyper::Version::HTTP_11;
     if let Ok(v) = HeaderValue::from_str(traceparent) {
         up_parts
