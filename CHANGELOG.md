@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-26
+
+### Security
+- **Hop-by-Hop Header Abuse Protection (`CVE-2026-26365` class):** `strip_hop_by_hop` now protects critical end-to-end headers (`Cookie`, `Authorization`, `Content-Length`, `Host`, `X-Forwarded-*`, `X-Real-IP`, `Origin`, `Referer`, `User-Agent`, `Content-Type`, `Accept-Language`, `Sec-Fetch-*`) from client-supplied `Connection:` header stripping.
+- **Strict Ingress Framing Anti-Smuggling (`CVE-2026-2835` / `CVE-2026-2833` / `h2c`):** rejects ambiguous or malicious framing with `400 Bad Request` (`x-guard-reason`) before pipeline evaluation (`CL + TE`, conflicting or non-numeric `Content-Length`, `HTTP/1.0` / `HTTP/2` `Transfer-Encoding`, multiple or non-`chunked` `TE`, and `Upgrade: h2c`).
+- **Upstream Framework & Cookie Isolation (`CVE-2025-29927` class):** strips configurable untrusted internal framework headers (`x-middleware-subrequest`, `x-original-url`, `x-rewrite-url`) before forwarding, supports optional `proxy.origin_token` (`X-Guard-Origin-Token`), and strips upstream `Set-Cookie` attempts to overwrite GuardKit's signed `guard_sid` / `guard_consent` cookies.
+- **Scoped Reverse-Proxy Trust:** added `proxy.trusted_proxy_cidrs` so `--trust-proxy` only honors `X-Forwarded-For` / `X-Real-IP` from explicitly authorized proxy peer CIDRs.
+- **MCP `tools/call` Argument Scanner (`CVE-2025-6514`, `CVE-2025-53109`, `CVE-2026-83816`):** recursively inspects MCP tool arguments for path traversal (`../`, `%2e%2e`, null bytes) and shell command-injection / `--exec` flag smuggling (`mcp.scan_tool_arguments`, enabled by default).
+- **Recon & Fuzzer Detection:** added `recon_probe` signal (`/.env`, `/.git/`, `/wp-login.php`, `/wp-includes/`, `/xmlrpc.php`, `/phpinfo.php`, `/.aws/`, `/actuator/env`, etc.) and expanded `UA_PATTERNS` for common automated recon/fuzzing tools.
+
+### Added
+- **`guardkit doctor` & `--strict` (`GUARDKIT_STRICT=1`):** built-in preflight security auditor verifying customized crypto secrets, loopback-isolated authenticated admin listeners, `trusted_proxy_cidrs`, TLS/JA4 posture, MCP least-agency allowlists, non-root execution, and restrictive `0600`/`0640` permissions on config and TLS key files on Unix.
+- **Interstitial OpenGraph Metadata:** optional `consent.og_site_name`, `og_title`, `og_description`, and `og_image` (HTML-escaped and URL-scheme validated) so link previews render cleanly without bypassing Consent/PoW enforcement.
+- **Brand Assets:** license-clean SVG marks (`assets/ai-guardkit-mark.svg`, `assets/provenhuman-mark.svg`) and README banner (`assets/ai-guardkit-banner.jpg`).
+
+### Changed
+- Upgraded `webpki-roots` to `1.0` (eliminating duplicate `0.26` dependency in `Cargo.lock`) and updated `lab/Dockerfile` Rust builder image to `1.100-slim-bookworm`.
+- Grouped Dependabot updates in `.github/dependabot.yml` to reduce PR churn.
+
 ## [0.1.0] - 2026-12-25
 
 ### Added
