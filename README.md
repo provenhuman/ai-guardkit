@@ -233,6 +233,25 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 
 ---
 
+## DoS & Connection-Exhaustion Resilience
+
+`ai-guardkit` is designed to stay memory-bounded, crash-free, and responsive under L7 bot/scraper floods and single-source connection exhaustion, while being transparent about what belongs at the network/infrastructure layer:
+
+### Built into GuardKit (proxy & core layer)
+- **Bounded memory (OOM-safe):** hard upper limits with O(N) hysteresis eviction on `store.max_sessions` (`20,000`), `store.max_challenges` (`10,000`), `rate_limit.max_buckets` (`32,768`), trace/audit ring buffers, bounded body reads (`Limited`), and O(1)-memory streaming HTML injection (no full-page buffering).
+- **Per-IP & global connection isolation:** `proxy.max_connections_per_ip` (default `64`) prevents one source IP from exhausting the global `proxy.max_connections` (`4,096`) pool; RAII permits release immediately on disconnect.
+- **Slow-TLS, Slowloris & idle-socket reaping:** `5s` ClientHello peek timeout (`16 KiB` cap), `10s` TLS handshake timeout, `http1_header_read_timeout_ms` (`10s`), `idle_connection_timeout_s` (`60s` across HTTP/1.1 & HTTP/2), and HTTP/2 keep-alive ping/timeout.
+- **HTTP/2 flood & smuggling limits:** `http2_max_concurrent_streams` (`128`), `http2_max_pending_accept_reset_streams` (`20`, mitigating Rapid Reset / MadeYouReset), strict ingress `400` framing validation (`CL+TE`, conflicting `CL`, `HTTP/1.0+TE`, `Upgrade: h2c`), and hop-by-hop protection for end-to-end headers.
+- **Early shedding before upstream & crypto:** per-IP token-bucket `rate_limit` (`429 + Retry-After`) runs before Ed25519/WBA verification and upstream forwarding; semaphore-bounded tarpit (`tarpit.max_concurrent`).
+
+### Operator recommendations (when volumetric L3/L4 or large botnet floods matter)
+No single-host reverse proxy can absorb volumetric network-pipe floods (multi-Gbps SYN/UDP/ICMP) or TLS-handshake floods exceeding host CPU. For high-risk production deployments:
+1. **Provider L3/L4 scrubbing (keeps real JA4):** enable BGP / L3-L4 anti-DDoS scrubbing at your hosting provider or upstream transit without breaking TLS termination so GuardKit continues seeing genuine client JA4 fingerprints.
+2. **Horizontal scaling:** place multiple `guardkit` nodes behind an L4 TCP load balancer (Anycast / HAProxy TCP) and scope header trust with `proxy.trusted_proxy_cidrs` if terminating behind an L7 proxy.
+3. **Host & kernel hardening:** enable `net.ipv4.tcp_syncookies=1`, tune `net.core.somaxconn`, restrict ingress via `UFW`/`nftables` (`80`/`443` only), run `guardkit` as an unprivileged user with `--strict` (verified via `guardkit doctor`), and isolate upstream apps on loopback with `proxy.origin_token`.
+
+---
+
 ## Synthetic Lab Benchmarks (`lab/bench.py`)
 
 Measured locally against `target_app.py` + `guardkit` (`lab/guard.json`) using **programmatic synthetic client profiles** (smoke/regression metrics, not an empirical real-user false-positive rate study):

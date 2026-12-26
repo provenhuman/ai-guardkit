@@ -9,10 +9,12 @@ mod pipeline;
 mod routes;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -25,9 +27,10 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify, Semaphore};
+use tokio::time::{Instant, Sleep};
 
 use crate::upstream::UpstreamConnector;
 
@@ -237,6 +240,139 @@ pub async fn serve_listener(
     .await;
 }
 
+/// Per-IP concurrent connection tracker with RAII release (`IpConnPermit`).
+/// Bounded mathematically by the global `max_connections` semaphore (entries are removed at 0).
+#[derive(Clone)]
+struct IpConnTracker {
+    limit: usize,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+struct IpConnPermit {
+    ip: IpAddr,
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for IpConnPermit {
+    fn drop(&mut self) {
+        let mut g = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = g.get_mut(&self.ip) {
+            if *c <= 1 {
+                g.remove(&self.ip);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+}
+
+impl IpConnTracker {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            counts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn try_acquire(&self, ip: IpAddr) -> Option<IpConnPermit> {
+        if self.limit == 0 {
+            return Some(IpConnPermit {
+                ip,
+                counts: self.counts.clone(),
+            });
+        }
+        let mut g = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = g.get(&ip).copied().unwrap_or(0);
+        if cur >= self.limit {
+            return None;
+        }
+        g.insert(ip, cur + 1);
+        Some(IpConnPermit {
+            ip,
+            counts: self.counts.clone(),
+        })
+    }
+}
+
+/// Wraps an `AsyncRead + AsyncWrite` stream and cleanly terminates it with `TimedOut`
+/// if no bytes are read or written for `timeout` (reaps idle keep-alive / slow-hold sockets).
+struct IdleTimeoutStream<S> {
+    inner: S,
+    timeout: Duration,
+    sleep: Pin<Box<Sleep>>,
+}
+
+impl<S> IdleTimeoutStream<S> {
+    fn new(inner: S, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+
+    fn reset_timer(&mut self) {
+        self.sleep.as_mut().reset(Instant::now() + self.timeout);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeoutStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut me.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    me.reset_timer();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if me.sleep.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "idle connection timeout",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let me = self.get_mut();
+        match Pin::new(&mut me.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    me.reset_timer();
+                }
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 /// Serve plaintext HTTP requests on an already-bound listener with full options and graceful drain.
 pub async fn serve_listener_with_options(
     listener: TcpListener,
@@ -246,8 +382,10 @@ pub async fn serve_listener_with_options(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let handler = Handler::new(upstream, core.clone(), &opts)?;
-    let max_conns = core.config().proxy.max_connections.max(1);
+    let pcfg = core.config().proxy.clone();
+    let max_conns = pcfg.max_connections.max(1);
     let conn_sem = Arc::new(Semaphore::new(max_conns));
+    let ip_tracker = IpConnTracker::new(pcfg.max_connections_per_ip);
     let in_flight = Arc::new(AtomicUsize::new(0));
     let drain_notify = Arc::new(Notify::new());
 
@@ -274,6 +412,16 @@ pub async fn serve_listener_with_options(
             drop(sock);
             continue;
         };
+        let Some(ip_permit) = ip_tracker.try_acquire(peer.ip()) else {
+            eprintln!(
+                "per-IP connection limit ({}) reached for {}, rejecting",
+                pcfg.max_connections_per_ip,
+                peer.ip()
+            );
+            drop(permit);
+            drop(sock);
+            continue;
+        };
 
         let h = handler.clone();
         let inflight = in_flight.clone();
@@ -281,6 +429,7 @@ pub async fn serve_listener_with_options(
         inflight.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_permit = ip_permit;
             serve_io(sock, peer, None, h).await;
             if inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
                 notify.notify_waiters();
@@ -396,8 +545,10 @@ pub async fn serve_tls_listener_with_reload(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let handler = Handler::new(upstream, core.clone(), &opts)?;
-    let max_conns = core.config().proxy.max_connections.max(1);
+    let pcfg = core.config().proxy.clone();
+    let max_conns = pcfg.max_connections.max(1);
     let conn_sem = Arc::new(Semaphore::new(max_conns));
+    let ip_tracker = IpConnTracker::new(pcfg.max_connections_per_ip);
     let in_flight = Arc::new(AtomicUsize::new(0));
     let drain_notify = Arc::new(Notify::new());
 
@@ -424,6 +575,16 @@ pub async fn serve_tls_listener_with_reload(
             drop(sock);
             continue;
         };
+        let Some(ip_permit) = ip_tracker.try_acquire(peer.ip()) else {
+            eprintln!(
+                "per-IP connection limit ({}) reached for {}, rejecting",
+                pcfg.max_connections_per_ip,
+                peer.ip()
+            );
+            drop(permit);
+            drop(sock);
+            continue;
+        };
 
         let h = handler.clone();
         let acc = acceptor.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -432,6 +593,7 @@ pub async fn serve_tls_listener_with_reload(
         inflight.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_permit = ip_permit;
             match crate::tls::accept_with_ja4(sock, &acc, &h.core).await {
                 Ok((tls_stream, meta)) => {
                     serve_io(tls_stream, peer, meta, h).await;
@@ -484,28 +646,46 @@ where
         .header_read_timeout(Duration::from_millis(
             pcfg.http1_header_read_timeout_ms.max(500),
         ));
-    builder
-        .http2()
+    let mut h2_cfg = builder.http2();
+    h2_cfg
         .timer(TokioTimer::new())
         .max_concurrent_streams(pcfg.http2_max_concurrent_streams.max(1));
+    if pcfg.http2_max_pending_accept_reset_streams > 0 {
+        h2_cfg.max_pending_accept_reset_streams(pcfg.http2_max_pending_accept_reset_streams);
+    }
+    if pcfg.idle_connection_timeout_s > 0 {
+        let idle = pcfg.idle_connection_timeout_s.max(2);
+        h2_cfg
+            .keep_alive_interval(Some(Duration::from_secs((idle / 2).max(1))))
+            .keep_alive_timeout(Duration::from_secs(idle.clamp(2, 20)));
+    }
 
-    let conn_result = builder
-        .serve_connection_with_upgrades(
-            TokioIo::new(io),
-            service_fn(move |req: Request<Incoming>| {
-                let hh = h.clone();
-                let meta = tls_meta.clone();
-                async move {
-                    Ok::<_, std::convert::Infallible>(
-                        pipeline::handle(req, peer, meta.as_ref().as_ref(), &hh).await,
-                    )
-                }
-            }),
-        )
-        .await;
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let hh = h.clone();
+        let meta = tls_meta.clone();
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                pipeline::handle(req, peer, meta.as_ref().as_ref(), &hh).await,
+            )
+        }
+    });
+
+    let conn_result = if pcfg.idle_connection_timeout_s > 0 {
+        let wrapped = IdleTimeoutStream::new(io, Duration::from_secs(pcfg.idle_connection_timeout_s));
+        builder
+            .serve_connection_with_upgrades(TokioIo::new(wrapped), svc)
+            .await
+    } else {
+        builder
+            .serve_connection_with_upgrades(TokioIo::new(io), svc)
+            .await
+    };
 
     if let Err(e) = conn_result {
-        eprintln!("connection error ({peer}): {e}");
+        let msg = e.to_string();
+        if !msg.contains("idle connection timeout") {
+            eprintln!("connection error ({peer}): {msg}");
+        }
     }
 }
 
@@ -610,5 +790,31 @@ mod tests {
             map.get("accept").map(String::as_str),
             Some("text/html, application/xhtml+xml")
         );
+    }
+
+    #[test]
+    fn ip_conn_tracker_enforces_per_ip_cap_isolates_peers_and_cleans_up_on_drop() {
+        let tracker = IpConnTracker::new(2);
+        let ip1: IpAddr = "198.51.100.10".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.20".parse().unwrap();
+
+        let p1 = tracker.try_acquire(ip1);
+        let p2 = tracker.try_acquire(ip1);
+        assert!(p1.is_some());
+        assert!(p2.is_some());
+        // 3rd connection from ip1 rejected
+        assert!(tracker.try_acquire(ip1).is_none());
+        // ip2 is unaffected by ip1's exhaustion
+        let p3 = tracker.try_acquire(ip2);
+        assert!(p3.is_some());
+
+        drop(p1);
+        // Slot freed cleanly for ip1
+        let p4 = tracker.try_acquire(ip1);
+        assert!(p4.is_some());
+        drop(p2);
+        drop(p3);
+        drop(p4);
+        assert!(tracker.counts.lock().unwrap().is_empty());
     }
 }

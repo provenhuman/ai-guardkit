@@ -60,14 +60,21 @@ fn default_nav_window_ms() -> u64 {
 pub struct ProxyCfg {
     /// Maximum concurrent client TCP connections accepted by the proxy.
     pub max_connections: usize,
+    /// Maximum concurrent client TCP connections allowed from a single peer IP (`0` = unlimited, default: 64).
+    /// Prevents a single source IP from exhausting the global `max_connections` pool.
+    pub max_connections_per_ip: usize,
     /// Timeout establishing a TCP/TLS connection to the upstream (milliseconds).
     pub upstream_connect_timeout_ms: u64,
     /// Timeout waiting for upstream response headers (milliseconds).
     pub upstream_response_timeout_ms: u64,
     /// HTTP/1.1 header read timeout against Slowloris clients (milliseconds).
     pub http1_header_read_timeout_ms: u64,
+    /// Idle timeout for keep-alive HTTP/1.1 & HTTP/2 connections with no read/write activity (seconds; `0` = disabled, default: 60).
+    pub idle_connection_timeout_s: u64,
     /// Maximum concurrent HTTP/2 streams per client connection (mitigates rapid-reset / flood).
     pub http2_max_concurrent_streams: u32,
+    /// Maximum pending HTTP/2 reset streams queued before rejecting the connection (mitigates CVE-2023-44487 / CVE-2025-8671).
+    pub http2_max_pending_accept_reset_streams: usize,
     /// Graceful drain deadline on SIGTERM/Ctrl+C before exiting (seconds).
     pub drain_timeout_s: u64,
     /// Optional CIDR/IP allowlist of trusted reverse proxies allowed to set `X-Forwarded-For` / `X-Real-IP`
@@ -92,10 +99,13 @@ impl Default for ProxyCfg {
     fn default() -> Self {
         Self {
             max_connections: 4096,
+            max_connections_per_ip: 64,
             upstream_connect_timeout_ms: 5_000,
             upstream_response_timeout_ms: 30_000,
             http1_header_read_timeout_ms: 10_000,
+            idle_connection_timeout_s: 60,
             http2_max_concurrent_streams: 128,
+            http2_max_pending_accept_reset_streams: 20,
             drain_timeout_s: 15,
             trusted_proxy_cidrs: Vec::new(),
             origin_token: None,

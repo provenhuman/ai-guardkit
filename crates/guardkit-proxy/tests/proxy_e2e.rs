@@ -2437,3 +2437,34 @@ async fn proxy_cve_hardening_smuggling_headers_cookies_and_recon_probe() {
         .unwrap();
     assert_eq!(r_recon.status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn proxy_dos_resilience_per_ip_connection_cap_and_idle_reaper() {
+    use tokio::io::AsyncReadExt;
+
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.proxy.max_connections_per_ip = 2;
+    cfg.proxy.idle_connection_timeout_s = 1;
+    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+
+    // 1) Hold 2 idle TCP connections open -> 3rd connection from same loopback IP must be dropped immediately
+    let mut s1 = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let _s2 = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let mut s3 = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let n3 = tokio::time::timeout(std::time::Duration::from_millis(400), s3.read(&mut buf))
+        .await
+        .expect("3rd connection should be closed promptly by per-IP cap")
+        .unwrap_or(0);
+    assert_eq!(n3, 0, "3rd concurrent socket from same IP must get EOF");
+
+    // 2) Idle socket s1 (no bytes sent) must be automatically reaped by idle_connection_timeout_s (1s)
+    let n1 = tokio::time::timeout(std::time::Duration::from_secs(3), s1.read(&mut buf))
+        .await
+        .expect("idle connection should be reaped within idle_connection_timeout_s")
+        .unwrap_or(0);
+    assert_eq!(n1, 0, "idle socket must be closed by idle reaper");
+}
