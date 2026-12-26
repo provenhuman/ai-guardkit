@@ -128,6 +128,7 @@ pub(crate) fn strip_protected_upstream_cookies(headers: &mut HeaderMap) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_upstream_request(
     req: Request<Incoming>,
     upstream_base: &str,
@@ -136,6 +137,7 @@ pub(crate) fn build_upstream_request(
     tls_meta: Option<&ConnTlsMeta>,
     verdict: &guardkit_core::Verdict,
     proxy_cfg: &ProxyCfg,
+    trust_proxy_headers: bool,
 ) -> Result<Request<Incoming>, String> {
     let (mut parts, body) = req.into_parts();
     // Forward the exact canonical normalized path that GuardKit inspected/authorized
@@ -205,15 +207,36 @@ pub(crate) fn build_upstream_request(
         }
     }
 
-    // Append peer IP to X-Forwarded-For
+    // When GuardKit is the direct TLS/HTTP edge (`trust_proxy_headers=false`), strip client-supplied
+    // forwarding headers so upstream frameworks (e.g. Spring ForwardedHeaderFilter) cannot suffer
+    // X-Forwarded-Host cache poisoning, spoofed client IPs, or scheme confusion.
+    if !trust_proxy_headers {
+        parts.headers.remove("x-forwarded-for");
+        parts.headers.remove("x-forwarded-host");
+        parts.headers.remove("x-forwarded-proto");
+        parts.headers.remove("x-forwarded-port");
+        parts.headers.remove("x-real-ip");
+        parts.headers.remove("x-host");
+        parts.headers.remove("forwarded");
+        parts.headers.insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static(if tls_meta.is_some() { "https" } else { "http" }),
+        );
+    }
+
+    // Set or append peer IP in X-Forwarded-For
     let peer_ip = peer.ip().to_string();
-    let xff_val = match parts
-        .headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip}"),
-        _ => peer_ip,
+    let xff_val = if trust_proxy_headers {
+        match parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip}"),
+            _ => peer_ip,
+        }
+    } else {
+        peer_ip
     };
     if let Ok(v) = HeaderValue::from_str(&xff_val) {
         parts

@@ -210,6 +210,19 @@ pub(crate) async fn handle_mcp_request(
             up_parts.headers.insert(header::HOST, v);
         }
     }
+    if !h.trust_proxy_headers {
+        up_parts.headers.remove("x-forwarded-for");
+        up_parts.headers.remove("x-forwarded-host");
+        up_parts.headers.remove("x-forwarded-proto");
+        up_parts.headers.remove("x-forwarded-port");
+        up_parts.headers.remove("x-real-ip");
+        up_parts.headers.remove("x-host");
+        up_parts.headers.remove("forwarded");
+        up_parts.headers.insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static(if tls_meta.is_some() { "https" } else { "http" }),
+        );
+    }
     if let Ok(v) = HeaderValue::from_str(&peer.ip().to_string()) {
         up_parts
             .headers

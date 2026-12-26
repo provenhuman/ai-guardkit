@@ -28,8 +28,15 @@ public final class GuardHeaderParser {
             "nikto",
             "nuclei",
             "ffuf",
+            "feroxbuster",
             "gobuster",
-            "dirsearch"
+            "dirsearch",
+            "wpscan",
+            "wapiti",
+            "dirb",
+            "acunetix",
+            "zgrab",
+            "httpx"
     );
 
     private GuardHeaderParser() {

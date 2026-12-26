@@ -309,4 +309,44 @@ mod tests {
         assert!(!is_blocked_ssrf_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_blocked_ssrf_ip("8.8.8.8".parse().unwrap()));
     }
+
+    #[tokio::test]
+    async fn wba_fetch_refuses_302_redirect_to_internal_metadata() {
+        use hyper::service::service_fn;
+        use hyper::{Response, StatusCode};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let svc = service_fn(|_req: Request<hyper::body::Incoming>| async move {
+                    let resp = Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(header::LOCATION, "http://169.254.169.254/latest/meta-data/")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            }
+        });
+
+        let core = GuardCore::new(None);
+        let cache = WbaDirectoryCache::new();
+        let cfg = WebBotAuthCfg {
+            auto_fetch_directories: true,
+            allow_insecure_loopback_fetch: true,
+            ..Default::default()
+        };
+
+        let url = format!("\"http://{addr}/.well-known/http-message-signatures-directory\"");
+        let registered = maybe_fetch_directory(&cache, &core, &cfg, &url).await;
+        assert!(
+            !registered,
+            "JWKS fetcher must refuse 302 redirects and never follow them to metadata/internal IPs"
+        );
+    }
 }

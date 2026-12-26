@@ -2399,6 +2399,10 @@ async fn proxy_cve_hardening_smuggling_headers_cookies_and_recon_probe() {
                 .header("x-drop-hop", "should-be-stripped")
                 .header("x-middleware-subrequest", "middleware:middleware")
                 .header("x-guard-origin-token", "attacker-forged")
+                .header("x-forwarded-host", "evil.attacker.example")
+                .header("forwarded", "for=9.9.9.9;host=evil.attacker.example")
+                .header("x-forwarded-for", "9.9.9.9")
+                .header("x-real-ip", "9.9.9.9")
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -2422,6 +2426,11 @@ async fn proxy_cve_hardening_smuggling_headers_cookies_and_recon_probe() {
     assert_eq!(echoed["cookie"], "app=1");
     assert!(echoed.get("x-drop-hop").is_none());
     assert!(echoed.get("x-middleware-subrequest").is_none());
+    assert!(echoed.get("x-forwarded-host").is_none());
+    assert!(echoed.get("forwarded").is_none());
+    assert!(echoed.get("x-real-ip").is_none());
+    assert_eq!(echoed["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(echoed["x-forwarded-proto"], "http");
     assert_eq!(echoed["x-guard-origin-token"], "origin-shared-secret-99");
 
     // 3) Sensitive recon probe (`/.env` with fuzzer UA `ffuf/2.1`) immediately escalates to block/trap/challenge!

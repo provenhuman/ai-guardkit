@@ -132,6 +132,11 @@ const UA_PATTERNS: &[&str] = &[
     "gobuster",
     "zgrab",
     "httpx",
+    "wapiti",
+    "dirb",
+    "acunetix",
+    "nessus",
+    "masscan",
 ];
 
 /// High-confidence vulnerability scanner / fuzzer paths (ffuf, nuclei, wpscan, dirsearch, CT scanners).

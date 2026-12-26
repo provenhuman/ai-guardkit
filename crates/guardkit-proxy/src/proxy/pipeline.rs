@@ -654,6 +654,7 @@ pub(crate) async fn handle(
         tls_meta,
         &verdict,
         &cfg.proxy,
+        h.trust_proxy_headers,
     ) {
         Ok(r) => r,
         Err(e) => {
