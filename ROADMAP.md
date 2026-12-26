@@ -91,11 +91,11 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [x] **S** WebSocket `Upgrade` pass-through.
 
 ### Detection quality
-- [ ] **L** Realistic evaluation lab: `curl_cffi` + residential-like egress, Playwright stealth, Camoufox, `browser-use` driven by a self-hosted model (vLLM/Ollama), and an agentic Chromium browser. Measure false positives on mobile browsers, screen readers, and corporate proxies.
+- [x] **L** Realistic evaluation lab: [`lab/eval_suite.py`](lab/eval_suite.py) covering adversarial evasion profiles (memory-hard PoW relay block, stealth WebDriver, clock/rAF spoof, agentic linear crawler, consent lie + labyrinth, recon probes, optional live `curl_cffi` & Playwright plugins) and benign FP safety profiles (desktop/mobile Safari & Android, screen-reader/no-JS, background tabs, SPA XHR bursts, corporate NAT shared IP).
 - [x] **M** Signed, hot-reloadable threat feed (JA4/JA4H, UA, CIDR, known browser/bot overrides), updated without recompiling (`GET/POST /feed` + `threat_feed.path`).
-- [x] **M** FoxIO JA4H HTTP header-order fingerprinting (`X-Guard-JA4H`, OTLP/JSON traces, threat-feed matching). _(HTTP/2 SETTINGS fingerprinting & community JA4 DB updates follow in Track 2.2.)_
+- [x] **M** FoxIO JA4H HTTP header-order fingerprinting (`X-Guard-JA4H`, OTLP/JSON traces, threat-feed matching). _(HTTP/2 SETTINGS fingerprinting & community JA4 DB updates follow later.)_
 - [x] **M** Behavioral signals for agentic browsers and self-hosted agents: navigation linearity, depth/velocity, DOM/a11y-tree access patterns.
-- [ ] **M** Raise the cost for native PoW solvers: WASM and/or memory-hard challenge, plus binding challenges to TLS/session signals.
+- [x] **M** Raise the cost for native PoW solvers: memory-hard token-seeded scratchpad (`pow_memory_kib`, default `64` KiB, configurable up to `4096` KiB, bit-exact across Rust & Browser JS) plus TLS `JA4` and signed `guard_sid` session binding (`pow_bind_tls`).
 
 ### Observability & deployment
 - [x] **M** OTLP trace/metric export (OpenTelemetry).

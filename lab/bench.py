@@ -66,10 +66,50 @@ def percentile(values, p):
     return s[idx]
 
 
-def solve_pow(token: str, target: str) -> str:
+def _build_pow_pad(token: str, mem_kib: int):
+    if mem_kib <= 0:
+        return None
+    clamped = min(4096, max(16, int(mem_kib)))
+    words = 1
+    need = clamped * 256
+    while words < need:
+        words <<= 1
+    seed_hex = hashlib.sha256(token.encode()).hexdigest()
+    s0 = int(seed_hex[0:8], 16)
+    s1 = int(seed_hex[8:16], 16)
+    pad = [0] * words
+    x = (s0 ^ 0x9E3779B9) & 0xFFFFFFFF
+    y = (s1 ^ 0x85EBCA6B) & 0xFFFFFFFF
+    for k in range(words):
+        x = (x + 0x6D2B79F5) & 0xFFFFFFFF
+        t = x
+        t = ((t ^ (t >> 15)) * (t | 1)) & 0xFFFFFFFF
+        t = (t ^ ((t + (((t ^ (t >> 7)) * (t | 61)) & 0xFFFFFFFF)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        y = (((y * 0x27D4EB2D) & 0xFFFFFFFF) ^ (t ^ (t >> 14))) & 0xFFFFFFFF
+        pad[k] = y
+    return pad, words - 1, s0, s1
+
+
+def solve_pow(token: str, target: str, mem_kib: int = 0) -> str:
+    ctx = _build_pow_pad(token, mem_kib)
     for i in range(5_000_000):
         nonce = format(i, "x")
-        if hashlib.sha256(f"{token}{nonce}".encode()).hexdigest().startswith(target):
+        if ctx is None:
+            mix = ""
+        else:
+            pad, mask, s0, s1 = ctx
+            acc0 = (s0 ^ 0x811C9DC5) & 0xFFFFFFFF
+            acc1 = (s1 ^ 0x01000193) & 0xFFFFFFFF
+            for b in nonce.encode():
+                acc0 = ((acc0 ^ b) * 0x01000193) & 0xFFFFFFFF
+                acc1 = (((acc1 + b) & 0xFFFFFFFF) * 0x9E3779B1) & 0xFFFFFFFF
+            for _ in range(32):
+                v = pad[(acc0 ^ acc1) & mask]
+                rot = (((acc0 << 5) | (acc0 >> 27)) & 0xFFFFFFFF)
+                acc0 = (((rot + v) & 0xFFFFFFFF) ^ acc1) & 0xFFFFFFFF
+                acc1 = ((((acc1 * 0x27D4EB2D) & 0xFFFFFFFF) + (v ^ 0xA5A55A5A)) & 0xFFFFFFFF)
+            mix = f"{acc0:08x}{acc1:08x}"
+        if hashlib.sha256(f"{token}{nonce}{mix}".encode()).hexdigest().startswith(target):
             return nonce
     raise RuntimeError("failed to solve PoW")
 
@@ -146,11 +186,12 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
             if not pow_solved:
                 m_tok = re.search(r'const token = "([^"]+)"', text)
                 m_tgt = re.search(r'const target = "([^"]+)"', text)
+                m_mem = re.search(r'const memKib = (\d+)', text)
                 set_ck = hdrs_c.get("Set-Cookie") or hdrs_c.get("set-cookie") or ""
                 issued_ck = set_ck.split(";", 1)[0] if "guard_sid=" in set_ck else sid_cookie(f"curl{i}")
                 if m_tok and m_tgt:
                     t0 = time.perf_counter()
-                    nonce = solve_pow(m_tok.group(1), m_tgt.group(1))
+                    nonce = solve_pow(m_tok.group(1), m_tgt.group(1), int(m_mem.group(1)) if m_mem else 0)
                     pow_solve_ms = (time.perf_counter() - t0) * 1000.0
                     s_code, _, s_data, _ = http_req(
                         f"{target_url}/__ghp/solve",
@@ -180,11 +221,12 @@ def run_benchmark(target_url: str, admin_url: str, rounds: int, flood_count: int
         if "data-gk-challenge" in t_p:
             m_tok = re.search(r'const token = "([^"]+)"', t_p)
             m_tgt = re.search(r'const target = "([^"]+)"', t_p)
+            m_mem = re.search(r'const memKib = (\d+)', t_p)
             set_ck = hdrs_c.get("Set-Cookie") or hdrs_c.get("set-cookie") or ""
             issued_ck = set_ck.split(";", 1)[0] if "guard_sid=" in set_ck else sid_cookie("curl-tls")
             if m_tok and m_tgt:
                 t0 = time.perf_counter()
-                nonce = solve_pow(m_tok.group(1), m_tgt.group(1))
+                nonce = solve_pow(m_tok.group(1), m_tgt.group(1), int(m_mem.group(1)) if m_mem else 0)
                 pow_solve_ms = (time.perf_counter() - t0) * 1000.0
                 s_code, _, s_data, _ = http_req(
                     f"{target_url}/__ghp/solve",

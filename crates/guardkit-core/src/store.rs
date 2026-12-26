@@ -44,6 +44,12 @@ pub struct Challenge {
     pub path: String,
     pub sid: String,
     pub created_s: u64,
+    /// Optional TLS JA4 fingerprint bound to this challenge (blocks solver-farm relay).
+    #[serde(default)]
+    pub bind_ja4: Option<String>,
+    /// Memory-hard scratchpad size in KiB (`0` = classic SHA-256).
+    #[serde(default)]
+    pub memory_kib: u32,
 }
 
 /// Maps an issued probe token or labyrinth seed back to the originating session (Gap G6).

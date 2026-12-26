@@ -31,6 +31,12 @@ pub struct Config {
     pub canary_len: usize,
     pub tarpit: TarpitCfg,
     pub pow_difficulty: u32,
+    /// Memory-hard scratchpad size in KiB for PoW challenges (`0` = classic SHA-256, default `64` KiB, max `4096` KiB).
+    #[serde(default = "default_pow_memory_kib")]
+    pub pow_memory_kib: u32,
+    /// Bind issued PoW challenges to the client's TLS JA4 fingerprint and signed session cookie (default: `true`).
+    #[serde(default = "default_pow_bind_tls")]
+    pub pow_bind_tls: bool,
     pub store: StoreCfg,
     pub tls: ja4::TlsCfg,
     pub labyrinth: labyrinth::LabyrinthCfg,
@@ -53,6 +59,12 @@ fn default_nav_max_pages() -> usize {
 }
 fn default_nav_window_ms() -> u64 {
     10_000
+}
+fn default_pow_memory_kib() -> u32 {
+    64
+}
+fn default_pow_bind_tls() -> bool {
+    true
 }
 
 /// Network timeouts, connection caps, and HTTP/2 flood-control limits for `guardkit-proxy`.
@@ -341,6 +353,8 @@ impl Default for Config {
             canary_len: 8,
             tarpit: TarpitCfg::default(),
             pow_difficulty: 3,
+            pow_memory_kib: default_pow_memory_kib(),
+            pow_bind_tls: default_pow_bind_tls(),
             store: StoreCfg::default(),
             tls: ja4::TlsCfg::default(),
             labyrinth: labyrinth::LabyrinthCfg::default(),
@@ -383,6 +397,8 @@ impl Config {
             "anti-scraper" => serde_json::json!({
                 "mode": "enforce",
                 "pow_difficulty": 3,
+                "pow_memory_kib": 128,
+                "pow_bind_tls": true,
                 "store": { "session_secret": session_secret, "trust_session_header": false },
                 "traps": {
                     "density": 0.3,

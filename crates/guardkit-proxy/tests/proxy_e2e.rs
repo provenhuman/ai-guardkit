@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use guardkit_core::{sha256hex, Config, GuardCore};
+use guardkit_core::{Config, GuardCore};
 use guardkit_proxy::proxy;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -216,7 +216,7 @@ async fn proxy_pow_challenge_solve_and_pass_flow() {
         pow_difficulty: 2, // fast solve in test
         ..Default::default()
     };
-    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
     let client = http_client();
 
     // Curl GET gets PoW challenge HTML + guard_sid cookie
@@ -244,16 +244,32 @@ async fn proxy_pow_challenge_solve_and_pass_flow() {
     let end = html[start..].find('"').unwrap() + start;
     let token = &html[start..end];
 
-    // Solve PoW (difficulty 2 => "00")
-    let mut nonce = None;
-    for i in 0..=100_000u32 {
-        let n = format!("{i:x}");
-        if sha256hex(&format!("{token}{n}")).starts_with("00") {
-            nonce = Some(n);
-            break;
-        }
-    }
-    let nonce = nonce.expect("found nonce");
+    // Solve memory-hard PoW (difficulty 2, default 64 KiB scratchpad)
+    let mem_kib = {
+        let m_marker = "const memKib = ";
+        let s = html.find(m_marker).expect("memKib in challenge page") + m_marker.len();
+        let e = html[s..].find(';').unwrap() + s;
+        html[s..e].trim().parse::<u32>().unwrap()
+    };
+    assert_eq!(mem_kib, 64);
+    let nonce = guardkit_core::pow_solve(token, 2, mem_kib, 100_000).expect("found nonce");
+
+    // Cross-session relay attempt (different signed guard_sid) MUST be rejected with 403!
+    let other_cookie = format!("guard_sid={}", core.sign_session_id("other-bot"));
+    let relay_res = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/__ghp/solve"))
+                .header(header::COOKIE, &other_cookie)
+                .header("x-guard-challenge", token)
+                .header("x-guard-nonce", &nonce)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(relay_res.status(), StatusCode::FORBIDDEN);
 
     // Redeem at /__ghp/solve with cookie
     let solve_req = Request::builder()

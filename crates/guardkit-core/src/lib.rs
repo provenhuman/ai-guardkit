@@ -75,6 +75,100 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
         .collect()
 }
 
+/// Compute the memory-hard Proof-of-Work digest for `(token, nonce)` with scratchpad size `memory_kib`.
+///
+/// - When `memory_kib == 0`, computes classic `sha256(token + nonce)`.
+/// - When `memory_kib > 0`, expands a token-seeded `u32` scratchpad (`16..=4096` KiB, rounded up
+///   to a power-of-two word count) and executes 32 data-dependent random lookups per nonce before
+///   hashing `token + nonce + mix_hex` with SHA-256. Bit-exact with the browser JS & Python solvers.
+pub fn pow_digest(token: &str, nonce: &str, memory_kib: u32) -> String {
+    if memory_kib == 0 {
+        return sha256hex(&format!("{token}{nonce}"));
+    }
+    let clamped = memory_kib.clamp(16, 4096) as usize;
+    let words = (clamped * 256).next_power_of_two();
+    let mask = words - 1;
+    let seed_hex = sha256hex(token);
+    let s0 = u32::from_str_radix(&seed_hex[0..8], 16).unwrap_or(0);
+    let s1 = u32::from_str_radix(&seed_hex[8..16], 16).unwrap_or(0);
+
+    let mut pad = vec![0u32; words];
+    let mut x = s0 ^ 0x9e37_79b9;
+    let mut y = s1 ^ 0x85eb_ca6b;
+    for slot in &mut pad {
+        x = x.wrapping_add(0x6d2b_79f5);
+        let mut t = x;
+        t = (t ^ (t >> 15)).wrapping_mul(t | 1);
+        t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
+        y = y.wrapping_mul(0x27d4_eb2d) ^ (t ^ (t >> 14));
+        *slot = y;
+    }
+
+    let mut acc0: u32 = s0 ^ 0x811c_9dc5;
+    let mut acc1: u32 = s1 ^ 0x0100_0193;
+    for &b in nonce.as_bytes() {
+        acc0 = (acc0 ^ (b as u32)).wrapping_mul(0x0100_0193);
+        acc1 = (acc1.wrapping_add(b as u32)).wrapping_mul(0x9e37_79b1);
+    }
+    for _ in 0..32 {
+        let v = pad[((acc0 ^ acc1) as usize) & mask];
+        acc0 = acc0.rotate_left(5).wrapping_add(v) ^ acc1;
+        acc1 = acc1.wrapping_mul(0x27d4_eb2d).wrapping_add(v ^ 0xa5a5_5a5a);
+    }
+    sha256hex(&format!("{token}{nonce}{acc0:08x}{acc1:08x}"))
+}
+
+/// Fast solver helper for tests & CLI tools: reuses the token scratchpad once across nonces.
+pub fn pow_solve(token: &str, difficulty: u32, memory_kib: u32, max_iters: u32) -> Option<String> {
+    let target = "0".repeat(difficulty as usize);
+    if memory_kib == 0 {
+        for i in 0..=max_iters {
+            let n = format!("{i:x}");
+            if sha256hex(&format!("{token}{n}")).starts_with(&target) {
+                return Some(n);
+            }
+        }
+        return None;
+    }
+    let clamped = memory_kib.clamp(16, 4096) as usize;
+    let words = (clamped * 256).next_power_of_two();
+    let mask = words - 1;
+    let seed_hex = sha256hex(token);
+    let s0 = u32::from_str_radix(&seed_hex[0..8], 16).unwrap_or(0);
+    let s1 = u32::from_str_radix(&seed_hex[8..16], 16).unwrap_or(0);
+
+    let mut pad = vec![0u32; words];
+    let mut x = s0 ^ 0x9e37_79b9;
+    let mut y = s1 ^ 0x85eb_ca6b;
+    for slot in &mut pad {
+        x = x.wrapping_add(0x6d2b_79f5);
+        let mut t = x;
+        t = (t ^ (t >> 15)).wrapping_mul(t | 1);
+        t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
+        y = y.wrapping_mul(0x27d4_eb2d) ^ (t ^ (t >> 14));
+        *slot = y;
+    }
+
+    for i in 0..=max_iters {
+        let n = format!("{i:x}");
+        let mut acc0: u32 = s0 ^ 0x811c_9dc5;
+        let mut acc1: u32 = s1 ^ 0x0100_0193;
+        for &b in n.as_bytes() {
+            acc0 = (acc0 ^ (b as u32)).wrapping_mul(0x0100_0193);
+            acc1 = (acc1.wrapping_add(b as u32)).wrapping_mul(0x9e37_79b1);
+        }
+        for _ in 0..32 {
+            let v = pad[((acc0 ^ acc1) as usize) & mask];
+            acc0 = acc0.rotate_left(5).wrapping_add(v) ^ acc1;
+            acc1 = acc1.wrapping_mul(0x27d4_eb2d).wrapping_add(v ^ 0xa5a5_5a5a);
+        }
+        if sha256hex(&format!("{token}{n}{acc0:08x}{acc1:08x}")).starts_with(&target) {
+            return Some(n);
+        }
+    }
+    None
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1557,6 +1651,12 @@ impl GuardCore {
     }
 
     pub fn pow_issue(&self, sid: &str, path: &str) -> String {
+        self.pow_issue_bound(sid, path, None)
+    }
+
+    /// Issue a PoW challenge optionally bound to the client's TLS `JA4` fingerprint and
+    /// configured `pow_memory_kib` scratchpad size.
+    pub fn pow_issue_bound(&self, sid: &str, path: &str, ja4: Option<&str>) -> String {
         let cfg = self.config();
         let salt = random_hex(8);
         let tok = sha256hex(&format!("{sid}|{salt}"))[..16].to_string();
@@ -1570,6 +1670,12 @@ impl GuardCore {
                 path: path.to_string(),
                 sid: sid.to_string(),
                 created_s: now,
+                bind_ja4: if cfg.pow_bind_tls {
+                    ja4.map(str::to_string)
+                } else {
+                    None
+                },
+                memory_kib: cfg.pow_memory_kib,
             },
         );
         g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
@@ -1577,10 +1683,22 @@ impl GuardCore {
     }
 
     pub fn pow_verify(&self, tok: &str, nonce: &str) -> bool {
-        self.pow_verify_for(tok, nonce, None)
+        self.pow_verify_bound(tok, nonce, None, None)
     }
 
     pub fn pow_verify_for(&self, tok: &str, nonce: &str, caller_sid: Option<&str>) -> bool {
+        self.pow_verify_bound(tok, nonce, caller_sid, None)
+    }
+
+    /// Verify a PoW challenge enforcing single-use TTL, memory-hard scratchpad digest,
+    /// signed-session binding, and (when `pow_bind_tls` is enabled) TLS JA4 binding.
+    pub fn pow_verify_bound(
+        &self,
+        tok: &str,
+        nonce: &str,
+        caller_sid: Option<&str>,
+        caller_ja4: Option<&str>,
+    ) -> bool {
         if tok.is_empty() || nonce.is_empty() {
             return false;
         }
@@ -1604,7 +1722,26 @@ impl GuardCore {
             }
         };
 
-        let hex = sha256hex(&format!("{tok}{nonce}"));
+        // Enforce TLS JA4 binding against cross-client / solver-farm challenge relay
+        if cfg.pow_bind_tls {
+            if let Some(ref expected_ja4) = ch.bind_ja4 {
+                if caller_ja4 != Some(expected_ja4.as_str()) {
+                    self.lock().stats.pow_failed += 1;
+                    return false;
+                }
+            }
+        }
+        // Enforce session cookie binding when the challenge was issued to a signed `ck:` session
+        if ch.sid.starts_with("ck:") {
+            if let Some(cs) = caller_sid {
+                if cs != ch.sid {
+                    self.lock().stats.pow_failed += 1;
+                    return false;
+                }
+            }
+        }
+
+        let hex = pow_digest(tok, nonce, ch.memory_kib);
         let ok = hex.starts_with(&"0".repeat(ch.diff as usize));
         if ok {
             let until = now + POW_GRACE_SECONDS;
@@ -1617,7 +1754,7 @@ impl GuardCore {
                 st.passed_until = until;
             });
             if let Some(extra) = caller_sid {
-                if extra != ch.sid {
+                if extra != ch.sid && !ch.sid.starts_with("ck:") {
                     self.sessions.with_session_mut(extra, now, &cfg.store, |st| {
                         st.passed_until = until;
                     });
@@ -2241,17 +2378,36 @@ mod tests {
     fn pow_challenge_is_single_use_and_grants_grace() {
         let core = GuardCore::new(None);
         let tok = core.pow_issue("sid-once", "/");
-        let mut nonce = None;
-        for i in 0..=500_000u32 {
-            let n = format!("{i:x}");
-            if core.pow_verify(&tok, &n) {
-                nonce = Some(n);
-                break;
-            }
-        }
-        let n = nonce.expect("nonce found");
+        let n = pow_solve(&tok, core.config().pow_difficulty, core.config().pow_memory_kib, 500_000)
+            .expect("nonce found");
+        assert!(core.pow_verify(&tok, &n));
         assert!(!core.pow_verify(&tok, &n));
         assert_eq!(core.action_for(65, "sid-once"), "warn");
+    }
+
+    #[test]
+    fn pow_memory_hard_and_tls_session_binding_block_solver_relay() {
+        // Golden cross-language vector: bit-exact parity across Rust, Browser JS, and Python
+        assert_eq!(
+            pow_digest("test-token-2026", "2a", 64),
+            "25f1662bc668994540b5b3fc55f9014f54b95602b7e083770fe58c8beecea6ed"
+        );
+        let core = GuardCore::new(None);
+        let ja4_chrome = "t13d1516h2_8daaf6152771_b186095e22b6";
+        let ja4_curl = "t13d0807h1_111111111111_222222222222";
+        let tok = core.pow_issue_bound("ck:alice", "/article", Some(ja4_chrome));
+        let n = pow_solve(&tok, core.config().pow_difficulty, core.config().pow_memory_kib, 500_000)
+            .expect("nonce found");
+
+        // 1) Cross-TLS relay (different JA4) MUST fail
+        assert!(!core.pow_verify_bound(&tok, &n, Some("ck:alice"), Some(ja4_curl)));
+        // 2) Plaintext / missing JA4 relay MUST fail when bound to JA4
+        assert!(!core.pow_verify_bound(&tok, &n, Some("ck:alice"), None));
+        // 3) Cross-session relay (different signed session cookie) MUST fail
+        assert!(!core.pow_verify_bound(&tok, &n, Some("ck:bob"), Some(ja4_chrome)));
+        // 4) Matching session + matching JA4 MUST succeed (and consume single-use token)
+        assert!(core.pow_verify_bound(&tok, &n, Some("ck:alice"), Some(ja4_chrome)));
+        assert!(!core.pow_verify_bound(&tok, &n, Some("ck:alice"), Some(ja4_chrome)));
     }
 
     #[test]
@@ -2550,14 +2706,7 @@ mod tests {
 
         // 2) Active PoW grace downgrades challenge (score 60) -> warn and records pow_grace_downgrade
         let tok = core.pow_issue("ck:grace1", "/");
-        let mut solved_nonce = None;
-        for n in 0..500_000u64 {
-            let ns = format!("{n:x}");
-            if sha256hex(&format!("{tok}{ns}")).starts_with("000") {
-                solved_nonce = Some(ns);
-                break;
-            }
-        }
+        let solved_nonce = pow_solve(&tok, cfg.pow_difficulty, cfg.pow_memory_kib, 500_000);
         assert!(core.pow_verify(&tok, solved_nonce.as_deref().unwrap()));
 
         let empty_h = HashMap::new();

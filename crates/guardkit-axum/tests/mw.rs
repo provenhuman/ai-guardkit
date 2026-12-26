@@ -319,16 +319,9 @@ fn probe_hit_without_beacon_escalates_and_beacon_clears_it() {
 fn solve_verifies_pow_and_grants_grace() {
     let svc = mk(GuardCore::new(None));
     let tok = svc.core().pow_issue("ck:solver1", "/");
-    let mut found = None;
-    for i in 0..=500_000u32 {
-        let n = format!("{i:x}");
-        let hex = guardkit_core::sha256hex(&format!("{tok}{n}"));
-        if hex.starts_with("000") {
-            found = Some(n);
-            break;
-        }
-    }
-    let nonce = found.expect("nonce found");
+    let cfg = svc.core().config();
+    let nonce = guardkit_core::pow_solve(&tok, cfg.pow_difficulty, cfg.pow_memory_kib, 500_000)
+        .expect("nonce found");
     let c_solver = format!("guard_sid={}", svc.core().sign_session_id("solver1"));
     let resp = run(
         &svc,

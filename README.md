@@ -129,6 +129,8 @@ cargo build -p guardkit-proxy --release --no-default-features
 ```bash
 docker compose -f lab/docker-compose.yml up -d --build
 docker compose -f lab/docker-compose.yml --profile bench run --rm bench
+# Extended adversarial + false-positive evaluation suite (supports optional curl_cffi & playwright plugins)
+python3 lab/eval_suite.py --target http://127.0.0.1:8080 --admin http://127.0.0.1:9090
 ```
 
 ### 4. Embed in an Axum / Tower Application
@@ -192,7 +194,7 @@ Requests accumulate a bounded risk score (`0..=100`) from independent signals (a
 | `0–19` | `allow` | Stream directly to upstream |
 | `20–39` | `warn` | Stream to upstream (`X-Guard-Action: warn`) |
 | `40–59` | `tarpit` | Semaphore-bounded randomized delay (`min_ms..max_ms`), then stream |
-| `60–74` | `challenge` | Serve self-contained SHA-256 PoW page (WebCrypto + pure-JS fallback); solving grants a 30-day session grace downgrade to `warn` |
+| `60–74` | `challenge` | Serve self-contained memory-hard SHA-256 PoW page (`pow_memory_kib`, bound to TLS `JA4` + signed `guard_sid` via `pow_bind_tls`, WebCrypto + pure-JS fallback); solving grants a 30-day session grace downgrade to `warn` |
 | `75–89` | `trap` | Stream HTML through `StreamingTrapBody`, splicing `<meta name="generator-ref">`, signed zero-width watermark into visible prose, probe `<img>`, telemetry JS beacon, and hidden AI labyrinth link |
 | `90–100` | `block` | Return `403 Forbidden` |
 

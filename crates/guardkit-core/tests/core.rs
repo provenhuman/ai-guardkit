@@ -62,15 +62,10 @@ fn probe_evidence_respects_grace_and_triggers_after() {
 fn pow_issue_verify() {
     let core = GuardCore::new(None);
     let tok = core.pow_issue("sidpow", "/x");
-    // brute-force nonce: find one that yields leading zeros (difficulty 3)
-    let mut found = false;
-    for i in 0..=500_000u32 {
-        if core.pow_verify(&tok, &format!("{i:x}")) {
-            found = true;
-            break;
-        }
-    }
-    assert!(found);
+    let cfg = core.config();
+    let nonce = guardkit_core::pow_solve(&tok, cfg.pow_difficulty, cfg.pow_memory_kib, 500_000)
+        .expect("found nonce");
+    assert!(core.pow_verify(&tok, &nonce));
 }
 
 #[test]

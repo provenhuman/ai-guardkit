@@ -218,11 +218,66 @@ pub const JS_SHA256_HELPER: &str = r#"const enc = new TextEncoder();
       return Array.from(new Uint8Array(buf)).map(x => x.toString(16).padStart(2, "0")).join("");
     }
     return sha256Fallback(input);
+  }
+  async function buildPowPad(token, memKib) {
+    if (!memKib || memKib <= 0) return null;
+    const clamped = Math.min(4096, Math.max(16, memKib | 0));
+    let words = clamped * 256;
+    let p = 1;
+    while (p < words) p <<= 1;
+    words = p;
+    const seedHex = await hashHex(token);
+    const s0 = parseInt(seedHex.slice(0, 8), 16) >>> 0;
+    const s1 = parseInt(seedHex.slice(8, 16), 16) >>> 0;
+    const pad = new Uint32Array(words);
+    let x = (s0 ^ 0x9e3779b9) >>> 0;
+    let y = (s1 ^ 0x85ebca6b) >>> 0;
+    for (let k = 0; k < words; k++) {
+      x = (x + 0x6d2b79f5) >>> 0;
+      let t = x;
+      t = Math.imul(t ^ (t >>> 15), t | 1) >>> 0;
+      t = (t ^ ((t + Math.imul(t ^ (t >>> 7), t | 61)) >>> 0)) >>> 0;
+      y = (Math.imul(y, 0x27d4eb2d) ^ (t ^ (t >>> 14))) >>> 0;
+      pad[k] = y;
+    }
+    return { pad, mask: words - 1, s0, s1 };
+  }
+  function powMixHex(ctx, nonce) {
+    if (!ctx) return "";
+    let acc0 = (ctx.s0 ^ 0x811c9dc5) >>> 0;
+    let acc1 = (ctx.s1 ^ 0x01000193) >>> 0;
+    const nb = enc.encode(nonce);
+    for (let j = 0; j < nb.length; j++) {
+      acc0 = Math.imul(acc0 ^ nb[j], 0x01000193) >>> 0;
+      acc1 = Math.imul((acc1 + nb[j]) >>> 0, 0x9e3779b1) >>> 0;
+    }
+    const pad = ctx.pad;
+    const mask = ctx.mask;
+    for (let r = 0; r < 32; r++) {
+      const v = pad[((acc0 ^ acc1) >>> 0) & mask];
+      const rot = ((acc0 << 5) | (acc0 >>> 27)) >>> 0;
+      acc0 = (((rot + v) >>> 0) ^ acc1) >>> 0;
+      acc1 = (Math.imul(acc1, 0x27d4eb2d) + ((v ^ 0xa5a55a5a) >>> 0)) >>> 0;
+    }
+    return acc0.toString(16).padStart(8, "0") + acc1.toString(16).padStart(8, "0");
   }"#;
 
-/// Self-contained SHA-256 Proof-of-Work challenge HTML page.
+/// Self-contained SHA-256 Proof-of-Work challenge HTML page (classic `memory_kib = 0`).
 /// Uses WebCrypto when available and falls back to a tiny pure-JS SHA-256 on plain HTTP origins.
 pub fn challenge_html(prefix: &str, token: &str, difficulty: u32, redirect_path: &str) -> String {
+    challenge_html_with_mem(prefix, token, difficulty, 0, redirect_path)
+}
+
+/// Self-contained memory-hard SHA-256 Proof-of-Work challenge HTML page.
+/// When `memory_kib > 0`, clients allocate and randomly traverse a token-seeded `Uint32Array`
+/// scratchpad (`memory_kib` KiB) on every candidate nonce to raise native/GPU solver cost.
+pub fn challenge_html_with_mem(
+    prefix: &str,
+    token: &str,
+    difficulty: u32,
+    memory_kib: u32,
+    redirect_path: &str,
+) -> String {
     let pfx = prefix.trim_end_matches('/');
     let target = "0".repeat(difficulty as usize);
     let safe_path = if redirect_path.starts_with('/') && !redirect_path.starts_with("//") {
@@ -255,14 +310,16 @@ pub fn challenge_html(prefix: &str, token: &str, difficulty: u32, redirect_path:
 (async () => {{
   const token = {token_json};
   const target = {target_json};
+  const memKib = {memory_kib};
   const solveUrl = {solve_url_json};
   const nextPath = {path_json};
   const statusEl = document.getElementById("gk-status");
   {JS_SHA256_HELPER}
+  const powCtx = await buildPowPad(token, memKib);
 
   for (let i = 0; i < 5_000_000; i++) {{
     const nonce = i.toString(16);
-    const hex = await hashHex(token + nonce);
+    const hex = await hashHex(token + nonce + powMixHex(powCtx, nonce));
     if (hex.startsWith(target)) {{
       const res = await fetch(solveUrl, {{
         method: "POST",

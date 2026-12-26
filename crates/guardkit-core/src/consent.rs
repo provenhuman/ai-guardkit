@@ -465,6 +465,17 @@ pub fn render_interstitial_page(
     return_to: &str,
     pow: Option<(&str, u32)>,
 ) -> String {
+    render_interstitial_page_with_mem(cfg, prefix, lang, return_to, pow.map(|(t, d)| (t, d, 0)))
+}
+
+/// Render a standalone accessible consent interstitial with optional memory-hard PoW (`memory_kib`).
+pub fn render_interstitial_page_with_mem(
+    cfg: &ConsentCfg,
+    prefix: &str,
+    lang: &str,
+    return_to: &str,
+    pow: Option<(&str, u32, u32)>,
+) -> String {
     let pfx = prefix.trim_end_matches('/');
     let safe_ret = html_escape(&sanitize_return_to(return_to));
     let safe_terms = html_escape(&cfg.terms_url);
@@ -491,7 +502,7 @@ pub fn render_interstitial_page(
         )
     };
 
-    let (pow_fields, pow_script) = if let Some((tok, diff)) = pow {
+    let (pow_fields, pow_script) = if let Some((tok, diff, mem_kib)) = pow {
         let target = "0".repeat(diff as usize);
         let safe_tok = html_escape(tok);
         let helper = crate::traplib::JS_SHA256_HELPER;
@@ -500,7 +511,7 @@ pub fn render_interstitial_page(
                 r#"<input type="hidden" name="pow_token" value="{safe_tok}"><input type="hidden" name="pow_nonce" id="gk-pow-nonce" value=""><p id="gk-pow-st" style="font-size:13px;color:#94a3b8;margin:0 0 12px">{pow_status}</p>"#
             ),
             format!(
-                r#"<script>(async()=>{{const token="{safe_tok}";const target="{target}";{helper}for(let n=0;n<5000000;n++){{const ns=n.toString(16);if((await hashHex(token+ns)).startsWith(target)){{document.getElementById("gk-pow-nonce").value=ns;const st=document.getElementById("gk-pow-st");if(st)st.textContent="OK";break;}}if((n&1023)===0)await new Promise(r=>setTimeout(r,0));}}}})();</script>"#
+                r#"<script>(async()=>{{const token="{safe_tok}";const target="{target}";const memKib={mem_kib};{helper}const powCtx=await buildPowPad(token,memKib);for(let n=0;n<5000000;n++){{const ns=n.toString(16);if((await hashHex(token+ns+powMixHex(powCtx,ns))).startsWith(target)){{document.getElementById("gk-pow-nonce").value=ns;const st=document.getElementById("gk-pow-st");if(st)st.textContent="OK";break;}}if((n&1023)===0)await new Promise(r=>setTimeout(r,0));}}}})();</script>"#
             ),
         )
     } else {

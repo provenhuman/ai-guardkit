@@ -592,10 +592,12 @@ fn challenge_response(
     };
 
     let tok = core.pow_issue(&effective_sid, redirect_path);
-    let html = guardkit_core::traplib::challenge_html(
+    let cfg = core.config();
+    let html = guardkit_core::traplib::challenge_html_with_mem(
         prefix,
         &tok,
-        core.config().pow_difficulty,
+        cfg.pow_difficulty,
+        cfg.pow_memory_kib,
         redirect_path,
     );
 

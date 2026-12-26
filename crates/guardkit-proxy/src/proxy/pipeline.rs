@@ -539,9 +539,16 @@ pub(crate) async fn handle(
                         consent_lang,
                         target_return_to,
                         true,
+                        tls_meta.map(|m| m.ja4.as_str()),
                     ))
                 } else {
-                    Some(challenge_response(&h.core, &prefix, &sid, target_return_to))
+                    Some(challenge_response(
+                        &h.core,
+                        &prefix,
+                        &sid,
+                        target_return_to,
+                        tls_meta.map(|m| m.ja4.as_str()),
+                    ))
                 }
             }
             "tarpit" => {
@@ -554,6 +561,7 @@ pub(crate) async fn handle(
                         consent_lang,
                         target_return_to,
                         false,
+                        tls_meta.map(|m| m.ja4.as_str()),
                     ))
                 } else {
                     if let Ok(_permit) = h.tarpit_sem.try_acquire() {
@@ -573,6 +581,7 @@ pub(crate) async fn handle(
                         consent_lang,
                         target_return_to,
                         false,
+                        tls_meta.map(|m| m.ja4.as_str()),
                     ))
                 } else {
                     None

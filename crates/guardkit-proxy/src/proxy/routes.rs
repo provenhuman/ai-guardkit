@@ -264,7 +264,12 @@ pub(crate) async fn try_guard_route(
         // Optional combined PoW verification when consent interstitial was paired with a PoW challenge
         if let (Some(tok), Some(nonce)) = (form.get("pow_token"), form.get("pow_nonce")) {
             if !tok.is_empty() && !nonce.is_empty() {
-                let _ = core.pow_verify_for(tok, nonce, Some(&effective_sid));
+                let _ = core.pow_verify_bound(
+                    tok,
+                    nonce,
+                    Some(&effective_sid),
+                    tls_meta.map(|m| m.ja4.as_str()),
+                );
             }
         }
 
@@ -302,7 +307,12 @@ pub(crate) async fn try_guard_route(
             .cloned()
             .unwrap_or_default();
         let nonce = headers.get("x-guard-nonce").cloned().unwrap_or_default();
-        let ok = core.pow_verify_for(&tok, &nonce, Some(&sid));
+        let ok = core.pow_verify_bound(
+            &tok,
+            &nonce,
+            Some(&sid),
+            tls_meta.map(|m| m.ja4.as_str()),
+        );
         return Some(if ok {
             plain_response(StatusCode::OK, "ok")
         } else {
@@ -332,13 +342,16 @@ pub(crate) fn challenge_response(
     prefix: &str,
     sid: &str,
     redirect_path: &str,
+    ja4: Option<&str>,
 ) -> Response<ProxyBody> {
     let (effective_sid, set_cookie) = ensure_sid_cookie(core, sid);
-    let tok = core.pow_issue(&effective_sid, redirect_path);
-    let html = guardkit_core::traplib::challenge_html(
+    let tok = core.pow_issue_bound(&effective_sid, redirect_path, ja4);
+    let cfg = core.config();
+    let html = guardkit_core::traplib::challenge_html_with_mem(
         prefix,
         &tok,
-        core.config().pow_difficulty,
+        cfg.pow_difficulty,
+        cfg.pow_memory_kib,
         redirect_path,
     );
 
@@ -352,6 +365,7 @@ pub(crate) fn challenge_response(
     b.body(full_body(html)).unwrap()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn consent_interstitial_response(
     core: &GuardCore,
     consent_cfg: &guardkit_core::consent::ConsentCfg,
@@ -360,20 +374,23 @@ pub(crate) fn consent_interstitial_response(
     lang: &str,
     redirect_path: &str,
     with_pow: bool,
+    ja4: Option<&str>,
 ) -> Response<ProxyBody> {
     let (effective_sid, set_cookie) = ensure_sid_cookie(core, sid);
     let pow_tok = if with_pow {
-        Some(core.pow_issue(&effective_sid, redirect_path))
+        Some(core.pow_issue_bound(&effective_sid, redirect_path, ja4))
     } else {
         None
     };
-    let diff = core.config().pow_difficulty;
-    let html = guardkit_core::consent::render_interstitial_page(
+    let cfg = core.config();
+    let html = guardkit_core::consent::render_interstitial_page_with_mem(
         consent_cfg,
         prefix,
         lang,
         redirect_path,
-        pow_tok.as_deref().map(|t| (t, diff)),
+        pow_tok
+            .as_deref()
+            .map(|t| (t, cfg.pow_difficulty, cfg.pow_memory_kib)),
     );
 
     let mut b = Response::builder()
