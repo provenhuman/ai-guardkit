@@ -75,11 +75,29 @@ fn main() {
         });
         let suggested_admin_token = guardkit_core::random_hex(24);
         if let Some(path) = output {
-            if let Err(e) = std::fs::write(&path, format!("{json}\n")) {
+            let write_res = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut f = opts.open(&path)?;
+                f.write_all(format!("{json}\n").as_bytes())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                Ok(())
+            })();
+            if let Err(e) = write_res {
                 eprintln!("error: failed to write '{path}': {e}");
                 std::process::exit(1);
             }
-            eprintln!("wrote '{preset}' preset config with fresh secrets to {path}");
+            eprintln!("wrote '{preset}' preset config with fresh secrets (mode 0600) to {path}");
         } else {
             println!("{json}");
         }
