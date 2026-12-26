@@ -86,12 +86,29 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    let seg0 = segs[0];
+    let seg1 = segs[1];
+    // Deprecated IPv4-compatible IPv6 (::w.x.y.z)
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0 {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_blocked_ipv4(v4);
+    }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
         || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
+        || seg0 == 0x2002 // 2002::/16 6to4 (can embed private/loopback IPv4)
+        || (seg0 == 0x2001 && seg1 == 0x0000) // 2001:0000::/32 Teredo (RFC 4380)
+        || (seg0 == 0x2001 && seg1 == 0x0db8) // 2001:db8::/32 Documentation
+        || (seg0 == 0x0064 && seg1 == 0xff9b) // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
+        || (seg0 == 0x0100 && seg1 == 0x0000 && segs[2] == 0 && segs[3] == 0) // 100::/64 Discard-Only
 }
 
 /// Attempt to dynamically fetch and register a Web Bot Auth JWKS directory from `Signature-Agent`.
@@ -306,8 +323,16 @@ mod tests {
         assert!(is_blocked_ssrf_ip("::1".parse().unwrap()));
         assert!(is_blocked_ssrf_ip("fe80::1".parse().unwrap()));
         assert!(is_blocked_ssrf_ip("fc00::1".parse().unwrap()));
+        // IPv6 transition & embedded-IPv4 SSRF bypass ranges (NAT64, 6to4, Teredo, IPv4-mapped/compat)
+        assert!(is_blocked_ssrf_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ssrf_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ssrf_ip("64:ff9b::169.254.169.254".parse().unwrap()));
+        assert!(is_blocked_ssrf_ip("64:ff9b:1::10.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ssrf_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(is_blocked_ssrf_ip("2001:0000:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()));
         assert!(!is_blocked_ssrf_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_blocked_ssrf_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_blocked_ssrf_ip("2606:4700:4700::1111".parse().unwrap()));
     }
 
     #[tokio::test]

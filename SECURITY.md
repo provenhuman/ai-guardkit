@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| `0.1.x` (`main`) | Yes |
+| `0.2.x` (`main`) | Yes |
+| `0.1.x` | Security fixes only (upgrade to `0.2.x`) |
 
 ## Reporting a Vulnerability
 
@@ -18,6 +19,13 @@ Please include:
 - Any suggested mitigation or patch.
 
 We aim to acknowledge reports within 72 hours and publish a fix promptly.
+
+## Continuous Security Verification
+
+`ai-guardkit` maintains a two-tier security assurance model designed to catch ecosystem vulnerability classes without disclosing unpatched attack paths prematurely:
+
+- **Automated daily CI checks (`security-nightly.yml`):** runs `cargo-deny` against fresh RustSec/OSV advisory databases, executes the full Rust/Java/Python/Node security regression suite (HTTP smuggling, hop-by-hop header abuse, SSRF/DNS-rebinding, HTTP/2 Rapid Reset & DoS limits, MCP Tool Poisoning/rug-pull, x402 replay concurrency, and path normalization), and validates `guardkit doctor` across all deployment presets.
+- **Coordinated remediation:** newly emerging protocol/ecosystem advisories are triaged privately first; public commits, regression tests, and release notes are published only after mitigations are verified.
 
 ## Deployment & Operational Security Notes
 
