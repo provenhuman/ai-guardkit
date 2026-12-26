@@ -264,30 +264,18 @@ impl PaywallEngine {
             };
         }
         let replay_key = format!("{}|{}", receipt.payer, receipt.nonce);
-        if self.seen_nonces.contains_key(&replay_key) {
+        let now = now_s();
+        if self
+            .seen_nonces
+            .get(&replay_key)
+            .is_some_and(|&exp| exp > now)
+        {
             return PaywallOutcome::Required {
                 reason: "payment_replay",
             };
         }
 
-        if self.seen_nonces.len() >= MAX_REPLAY_RECEIPTS {
-            let now = now_s();
-            // Evict expired receipts first so active unexpired receipts remain replay-protected
-            self.seen_nonces.retain(|_, exp| *exp > now);
-            if self.seen_nonces.len() >= MAX_REPLAY_RECEIPTS {
-                // If still full, evict oldest-expiring entries (25% headroom)
-                let evict_n = (MAX_REPLAY_RECEIPTS / 4).max(1);
-                let mut by_exp: Vec<(String, u64)> = self
-                    .seen_nonces
-                    .iter()
-                    .map(|(k, &v)| (k.clone(), v))
-                    .collect();
-                by_exp.sort_by_key(|(_, exp)| *exp);
-                for (k, _) in by_exp.into_iter().take(evict_n) {
-                    self.seen_nonces.remove(&k);
-                }
-            }
-        }
+        self.evict_seen_nonces_if_full(now);
         self.seen_nonces.insert(replay_key, receipt.exp_s);
 
         let resp_json = serde_json::json!({
@@ -307,6 +295,52 @@ impl PaywallEngine {
             payer: receipt.payer,
             settled_via: "signed_receipt",
             payment_response_b64: base64_std_encode(resp_json.as_bytes()),
+        }
+    }
+
+    /// Atomically claim an external x402 `PAYMENT-SIGNATURE` before calling an async facilitator.
+    /// Prevents concurrent HTTP/2 streams from racing `/verify` + `/settle` or double-crediting
+    /// `POST /__ghp/topup` with the same payment signature. Returns `Some(claim_key)` on first
+    /// claim or `None` if the signature is already in-flight or settled.
+    pub fn claim_external_payment(&mut self, raw_sig: &str, ttl_s: u64) -> Option<String> {
+        let trimmed = raw_sig.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let now = now_s();
+        let key = format!("ext:{}", crate::sha256hex(trimmed));
+        if self.seen_nonces.get(&key).is_some_and(|&exp| exp > now) {
+            return None;
+        }
+        self.evict_seen_nonces_if_full(now);
+        self.seen_nonces
+            .insert(key.clone(), now.saturating_add(ttl_s.max(60)));
+        Some(key)
+    }
+
+    /// Release an in-flight external payment claim after a transient facilitator network error so
+    /// a legitimate caller can retry.
+    pub fn release_external_payment(&mut self, claim_key: &str) {
+        self.seen_nonces.remove(claim_key);
+    }
+
+    fn evict_seen_nonces_if_full(&mut self, now: u64) {
+        if self.seen_nonces.len() >= MAX_REPLAY_RECEIPTS {
+            // Evict expired receipts first so active unexpired receipts remain replay-protected
+            self.seen_nonces.retain(|_, exp| *exp > now);
+            if self.seen_nonces.len() >= MAX_REPLAY_RECEIPTS {
+                // If still full, evict oldest-expiring entries (25% headroom)
+                let evict_n = (MAX_REPLAY_RECEIPTS / 4).max(1);
+                let mut by_exp: Vec<(String, u64)> = self
+                    .seen_nonces
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect();
+                by_exp.sort_by_key(|(_, exp)| *exp);
+                for (k, _) in by_exp.into_iter().take(evict_n) {
+                    self.seen_nonces.remove(&k);
+                }
+            }
         }
     }
 }

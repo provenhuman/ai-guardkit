@@ -56,6 +56,21 @@ pub(crate) async fn evaluate_paywall(
     // 2) If external x402 facilitator is configured & payment header is present, settle externally first
     if cfg.paywall.facilitator_url.is_some() {
         if let Some(raw_sig) = guardkit_core::paywall::extract_payment_signature(headers) {
+            let claim = h.core.lock_paywall().claim_external_payment(raw_sig, 3600);
+            let Some(claim_key) = claim else {
+                h.core.record_paywall_challenged(
+                    norm_path,
+                    method,
+                    sid,
+                    verified_wba_operator,
+                    "payment_replay",
+                );
+                return PaywallDecision::Challenge(build_402_response(
+                    &cfg.paywall,
+                    norm_path,
+                    "payment_replay",
+                ));
+            };
             match crate::x402::verify_and_settle(
                 &h.buffered_client,
                 &cfg.paywall,
@@ -79,6 +94,12 @@ pub(crate) async fn evaluate_paywall(
                     };
                 }
                 Err(fac_err) => {
+                    if matches!(
+                        fac_err,
+                        "facilitator_verify_error" | "facilitator_settle_error"
+                    ) {
+                        h.core.lock_paywall().release_external_payment(&claim_key);
+                    }
                     // Fallback: allow self-hosted HMAC receipt if a local admin issued one
                     if let guardkit_core::paywall::PaywallOutcome::Paid {
                         payer,

@@ -1669,7 +1669,9 @@ async fn proxy_x402_facilitator_and_hybrid_topup_credits() {
                                     .unwrap_or_default();
                                 let v: serde_json::Value =
                                     serde_json::from_slice(&body_bytes).unwrap_or_default();
-                                let good_sig = v["paymentPayload"] == "valid-usdc-eip3009-payload";
+                                let good_sig = v["paymentPayload"]
+                                    .as_str()
+                                    .is_some_and(|s| s.starts_with("valid-usdc-eip3009-payload"));
                                 let resp_body = if !auth_ok {
                                     r#"{"isValid":false,"success":false}"#.to_string()
                                 } else if path == "/verify" {
@@ -1769,7 +1771,7 @@ async fn proxy_x402_facilitator_and_hybrid_topup_credits() {
             Request::builder()
                 .method("POST")
                 .uri(format!("http://{proxy_addr}/__ghp/topup"))
-                .header("payment-signature", "valid-usdc-eip3009-payload")
+                .header("payment-signature", "valid-usdc-eip3009-payload-topup")
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -2564,4 +2566,100 @@ async fn proxy_mcp_forwards_origin_token_context_headers_and_isolates_cookies() 
     assert_eq!(echoed["x-guard-action"], "allow");
     assert_eq!(echoed["x-guard-proto"], "http/1.1");
     assert!(echoed.get("x-middleware-subrequest").is_none());
+}
+
+#[tokio::test]
+async fn proxy_x402_blocks_concurrent_topup_payment_replay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let settle_calls = Arc::new(AtomicUsize::new(0));
+    let fac_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    let settle_calls_bg = settle_calls.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = fac_listener.accept().await else {
+                break;
+            };
+            let calls = settle_calls_bg.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let calls = calls.clone();
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let _ = req.into_body().collect().await;
+                        // Simulate realistic facilitator latency so concurrent requests race
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        let body = if path.ends_with("/verify") {
+                            r#"{"isValid":true,"payer":"0xrace-payer"}"#
+                        } else {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            r#"{"success":true,"payer":"0xrace-payer","transaction":"0xtx1"}"#
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.paywall.enabled = true;
+    cfg.paywall.facilitator_url = Some(format!("http://{fac_addr}"));
+    cfg.paywall.topup_pack_credits = 50;
+    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+
+    // Fire 8 concurrent POST /__ghp/topup requests reusing the exact same PAYMENT-SIGNATURE
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let client = http_client();
+        tasks.push(tokio::spawn(async move {
+            let resp = client
+                .request(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("http://{proxy_addr}/__ghp/topup"))
+                        .header("payment-signature", "sig-concurrent-race-token-001")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut replay_count = 0usize;
+    for t in tasks {
+        let (status, body) = t.await.unwrap();
+        if status == StatusCode::OK {
+            ok_count += 1;
+        } else if status == StatusCode::PAYMENT_REQUIRED && body.contains("payment_replay") {
+            replay_count += 1;
+        } else {
+            panic!("unexpected response: {status} {body}");
+        }
+    }
+
+    assert_eq!(ok_count, 1, "exactly one concurrent topup must succeed");
+    assert_eq!(replay_count, 7, "all 7 racing duplicates must fail with 402 payment_replay");
+    assert_eq!(
+        settle_calls.load(Ordering::SeqCst),
+        1,
+        "external facilitator /settle must only be invoked once"
+    );
 }

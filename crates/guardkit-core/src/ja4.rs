@@ -15,6 +15,7 @@ const EXT_SNI: u16 = 0x0000;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
 const EXT_ALPN: u16 = 0x0010;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
+const EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 
 /// Configuration for JA4 TLS fingerprint classification.
 #[derive(Clone, Debug, Deserialize)]
@@ -59,6 +60,8 @@ pub struct ClientHelloInfo {
     pub has_grease: bool,
     /// Whether the signature_algorithms extension was present and non-empty.
     pub has_sig_algs: bool,
+    /// Whether TLS Encrypted Client Hello (ECH, extension `0xfe0d`) was offered.
+    pub has_ech: bool,
 }
 
 /// Result of classifying a `ClientHelloInfo` against `TlsCfg`.
@@ -139,6 +142,7 @@ pub fn parse_client_hello(buf: &[u8]) -> Option<ClientHelloInfo> {
     let mut alpn_raw: Option<Vec<u8>> = None;
     let mut sig_algs: Vec<u16> = Vec::new();
     let mut max_supported_version: Option<u16> = None;
+    let mut has_ech = false;
 
     if cur.remaining() >= 2 {
         let exts_len = cur.read_u16()? as usize;
@@ -173,6 +177,9 @@ pub fn parse_client_hello(buf: &[u8]) -> Option<ClientHelloInfo> {
                     if let Some(v) = parse_supported_versions(ext_data, &mut has_grease) {
                         max_supported_version = Some(v);
                     }
+                }
+                EXT_ENCRYPTED_CLIENT_HELLO => {
+                    has_ech = true;
                 }
                 _ => {}
             }
@@ -240,6 +247,7 @@ pub fn parse_client_hello(buf: &[u8]) -> Option<ClientHelloInfo> {
         extension_count,
         has_grease,
         has_sig_algs,
+        has_ech,
     })
 }
 
@@ -684,5 +692,32 @@ mod tests {
         );
         let firefox_info = parse_client_hello(&firefox_raw).unwrap();
         assert!(classify_tls(&firefox_info, &TlsCfg::default()).is_browser);
+        assert!(!firefox_info.has_ech);
+    }
+
+    #[test]
+    fn parses_chrome_client_hello_with_tls_ech_gracefully() {
+        // Modern browser ClientHello offering TLS Encrypted Client Hello (extension 0xfe0d)
+        let chrome_ciphers = [
+            0x0a0a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
+            0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+        ];
+        let chrome_extra_with_ech = [
+            0x0005, 0x000a, 0x000b, 0x0017, 0x001b, 0x0023, 0x002d, 0x0033, 0xfe0d, 0xff01,
+        ];
+        let raw = build_client_hello(
+            &chrome_ciphers,
+            Some("cloudflare-ech.com"),
+            Some(&["h2", "http/1.1"]),
+            &[0x0403, 0x0804, 0x0401, 0x0503],
+            &[0x0304, 0x0303],
+            &chrome_extra_with_ech,
+        );
+        let info = parse_client_hello(&raw).expect("ClientHello with ECH 0xfe0d must parse");
+        assert!(info.has_ech, "EXT_ENCRYPTED_CLIENT_HELLO (0xfe0d) must be detected");
+        assert!(
+            classify_tls(&info, &TlsCfg::default()).is_browser,
+            "legitimate Chrome/Firefox ECH ClientHello must not false-positive as non-browser"
+        );
     }
 }

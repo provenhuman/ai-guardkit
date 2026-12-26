@@ -144,15 +144,29 @@ pub(crate) async fn try_guard_route(
 
         let settlement: Result<(String, Option<String>, String), &'static str> =
             if cfg.paywall.facilitator_url.is_some() {
-                crate::x402::verify_and_settle(
-                    &h.buffered_client,
-                    &cfg.paywall,
-                    &topup_path,
-                    &cfg.paywall.topup_price_usd,
-                    sig,
-                )
-                .await
-                .map(|s| (s.payer, s.transaction, s.payment_response_b64))
+                let claim = core.lock_paywall().claim_external_payment(sig, 3600);
+                if let Some(claim_key) = claim {
+                    let res = crate::x402::verify_and_settle(
+                        &h.buffered_client,
+                        &cfg.paywall,
+                        &topup_path,
+                        &cfg.paywall.topup_price_usd,
+                        sig,
+                    )
+                    .await
+                    .map(|s| (s.payer, s.transaction, s.payment_response_b64));
+                    if let Err(err) = &res {
+                        if matches!(
+                            *err,
+                            "facilitator_verify_error" | "facilitator_settle_error"
+                        ) {
+                            core.lock_paywall().release_external_payment(&claim_key);
+                        }
+                    }
+                    res
+                } else {
+                    Err("payment_replay")
+                }
             } else {
                 let mut topup_cfg = cfg.paywall.clone();
                 topup_cfg.price_usd = cfg.paywall.topup_price_usd.clone();

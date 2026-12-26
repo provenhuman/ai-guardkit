@@ -143,11 +143,15 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Normalize an HTTP request path before allowlist, MCP, mandate, or paywall matching:
-/// - decodes `%2e` / `%2f` / `%5c` traversal tricks
+/// - decodes single- and double-encoded traversal tricks (`%2e`, `%2f`, `%5c`, `%252e`, `%252f`)
+/// - strips NUL bytes (`\0` / `%00` / `%2500`)
 /// - collapses duplicate slashes (`//`) and backslashes (`\`)
-/// - resolves `.` and `..` segments safely
+/// - resolves `.` and `..` segments safely (idempotent)
 pub fn normalize_path(raw: &str) -> String {
-    let decoded = decode_traversal_pct(raw);
+    // Two decoding passes neutralize double-encoded traversal (%252e%252e%252f)
+    // while keeping decoding strictly bounded.
+    let pass1 = decode_traversal_pct(raw);
+    let decoded = decode_traversal_pct(&pass1);
     let mut segs: Vec<&str> = Vec::new();
     for seg in decoded.split(['/', '\\']) {
         match seg {
@@ -170,10 +174,21 @@ fn decode_traversal_pct(raw: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == 0 {
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
                 let decoded = (hi << 4) | lo;
-                if matches!(decoded, b'.' | b'/' | b'\\' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'~') {
+                if decoded == 0 {
+                    i += 3;
+                    continue;
+                }
+                if matches!(
+                    decoded,
+                    b'%' | b'.' | b'/' | b'\\' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'~'
+                ) {
                     out.push(decoded);
                     i += 3;
                     continue;
@@ -250,6 +265,22 @@ mod tests {
         assert_eq!(normalize_path("/healthz/..%2fadmin"), "/admin");
         assert_eq!(normalize_path("/a/b/../../.."), "/");
         assert_eq!(normalize_path("/статья/обзор/../финал"), "/статья/финал");
+        // Double-encoded traversal & null-byte injection
+        assert_eq!(normalize_path("/healthz/%252e%252e/admin"), "/admin");
+        assert_eq!(normalize_path("/%252e%252e%252f.env"), "/.env");
+        assert_eq!(normalize_path("/healthz%00/../admin"), "/admin");
+        assert_eq!(normalize_path("/%2500.env"), "/.env");
+        // Idempotency across fuzzed paths
+        for p in [
+            "/healthz/%252e%252e/admin",
+            "/a/..%5c..%5c.git/config",
+            "/....//....//etc/passwd",
+            "/mcp/%2e%2e%2f%00secret",
+        ] {
+            let n1 = normalize_path(p);
+            assert_eq!(n1, normalize_path(&n1), "normalize_path must be idempotent for {p}");
+            assert!(!n1.contains('\0'));
+        }
     }
 
     #[test]
