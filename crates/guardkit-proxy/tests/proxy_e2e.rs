@@ -2663,3 +2663,187 @@ async fn proxy_x402_blocks_concurrent_topup_payment_replay() {
         "external facilitator /settle must only be invoked once"
     );
 }
+
+#[tokio::test]
+async fn ja4h_forwarding_and_signed_hot_reloadable_threat_feed_work_e2e() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::threat_feed::{sign_feed, ThreatFeed};
+
+    let (pub_pk, pub_sk) = generate_keypair();
+
+    // Header-echoing mock upstream so we can inspect exact forwarded X-Guard-JA4H
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let mut map = serde_json::Map::new();
+                            for (k, v) in req.headers() {
+                                if let Ok(s) = v.to_str() {
+                                    map.insert(k.as_str().to_string(), serde_json::json!(s));
+                                }
+                            }
+                            let body = serde_json::json!({ "headers": map }).to_string();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.threat_feed.trusted_keys.push(pub_pk.clone());
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    tokio::spawn(proxy::serve_admin_listener(admin_listener, core.clone()));
+    let client = http_client();
+
+    // 1) Baseline browser-like request: passes through, upstream receives genuine X-Guard-JA4H (client-spoofed value stripped!)
+    let r1_spoof = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .header("sec-fetch-mode", "navigate")
+                .header("x-guard-ja4h", "spoofed_by_client")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1_spoof.status(), StatusCode::OK);
+    let body_spoof = String::from_utf8_lossy(&r1_spoof.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    let echoed_spoof: serde_json::Value = serde_json::from_str(&body_spoof).unwrap();
+    assert_ne!(
+        echoed_spoof["headers"]["x-guard-ja4h"].as_str().unwrap_or(""),
+        "spoofed_by_client",
+        "client-supplied x-guard-ja4h must be stripped on ingress"
+    );
+
+    // Clean baseline request to observe exact JA4H for this client profile
+    let r1 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let body1 = String::from_utf8_lossy(&r1.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    let echoed1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+    let observed_ja4h = echoed1["headers"]["x-guard-ja4h"]
+        .as_str()
+        .expect("upstream must receive computed X-Guard-JA4H")
+        .to_string();
+    assert!(
+        observed_ja4h.starts_with("ge11nn04enus_"),
+        "expected FoxIO JA4H prefix ge11nn04enus_..., got {observed_ja4h}"
+    );
+
+    // 2) GET /feed initially reports loaded=false
+    let r_get0 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/feed"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_get0.status(), StatusCode::OK);
+    let g0: serde_json::Value =
+        serde_json::from_slice(&r_get0.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(g0["loaded"], false);
+
+    // 3) POST /feed with tampered signature is rejected with 403
+    let now = guardkit_core::now_s();
+    let feed = ThreatFeed {
+        version: 1,
+        feed_id: "e2e-feed".into(),
+        issued_s: now,
+        expires_s: now + 3600,
+        blocked_ja4h: vec![observed_ja4h.clone()],
+        ..Default::default()
+    };
+    let mut bad_signed = sign_feed(feed.clone(), &pub_sk).unwrap();
+    bad_signed.feed.blocked_ua_substrings.push("tampered".into());
+    let r_bad = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/feed"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&bad_signed).unwrap(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), StatusCode::FORBIDDEN);
+
+    // 4) POST /feed with valid Ed25519 signature hot-reloads immediately
+    let good_signed = sign_feed(feed, &pub_sk).unwrap();
+    let r_good = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/feed"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&good_signed).unwrap(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_good.status(), StatusCode::OK);
+    let g1: serde_json::Value =
+        serde_json::from_slice(&r_good.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(g1["loaded"], true);
+    assert_eq!(g1["rules_loaded"], 1);
+
+    // 5) Same client fingerprint now matches threat_feed_hit (+70 -> challenge)!
+    let r2 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body2 = String::from_utf8_lossy(&r2.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(
+        body2.contains("Verifying") || body2.contains("guardkit"),
+        "expected PoW challenge after JA4H threat feed hot-reload, got: {body2}"
+    );
+    let traces = core.query_traces(5, None, Some(70), None);
+    assert!(!traces.is_empty());
+    assert_eq!(traces[0].ja4h.as_deref(), Some(observed_ja4h.as_str()));
+    assert!(traces[0].signals.iter().any(|s| s == "threat_feed_hit"));
+}

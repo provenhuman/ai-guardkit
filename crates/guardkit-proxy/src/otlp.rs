@@ -36,6 +36,9 @@ pub fn build_otlp_traces_json(service_name: &str, traces: &[TraceRecord]) -> Str
             if let Some(ref ja4) = t.ja4 {
                 attrs.push(kv_str("guardkit.ja4", ja4));
             }
+            if let Some(ref ja4h) = t.ja4h {
+                attrs.push(kv_str("guardkit.ja4h", ja4h));
+            }
             if !t.signals.is_empty() {
                 attrs.push(kv_str("guardkit.signals", &t.signals.join(",")));
             }
@@ -347,6 +350,7 @@ mod tests {
             sid: "ip:abc".into(),
             proto: "h2".into(),
             ja4: Some("t13d1516h2_abc_def".into()),
+            ja4h: Some("ge20nn03enus_112233445566_000000000000_000000000000".into()),
             score: 15,
             action: "allow".into(),
             signals: vec!["ja4_mismatch".into()],

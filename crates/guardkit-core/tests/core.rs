@@ -32,6 +32,7 @@ fn signals_sum_and_action() {
         session: None,
         ja3_browser: None,
         ja4: None,
+        ja4h: None,
         path: Some("/"),
     };
     let v = core.inspect(ctx);
@@ -88,6 +89,7 @@ fn uniform_jitter_low() {
         session: Some("sidj"),
         ja3_browser: None,
         ja4: None,
+        ja4h: None,
         path: Some("/"),
     };
     let v = core.inspect(ctx);

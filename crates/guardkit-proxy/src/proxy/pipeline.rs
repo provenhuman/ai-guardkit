@@ -54,6 +54,13 @@ pub(crate) async fn handle(
     let cfg = h.core.config();
     let shadow_mode = cfg.is_shadow();
     let prefix = cfg.honeypot_prefix();
+    let ja4h = guardkit_core::ja4h::compute_ja4h(
+        method.as_str(),
+        proto_label,
+        req.headers()
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))),
+    );
     let headers = headers_map(req.headers());
     let (trace_id, span_id, traceparent) =
         guardkit_core::obs::parse_or_new_traceparent(headers.get("traceparent").map(String::as_str));
@@ -74,6 +81,7 @@ pub(crate) async fn handle(
             sid: String::new(),
             proto: proto_label.to_string(),
             ja4: tls_meta.map(|m| m.ja4.clone()),
+            ja4h: Some(ja4h.clone()),
             score: 100,
             action: "block".to_string(),
             signals: vec![reason.to_string()],
@@ -178,6 +186,7 @@ pub(crate) async fn handle(
                 sid: String::new(),
                 proto: proto_label.to_string(),
                 ja4: tls_meta.map(|m| m.ja4.clone()),
+                ja4h: Some(ja4h.clone()),
                 score: 100,
                 action: "rate_limited".to_string(),
                 signals: vec!["rate_limited".to_string()],
@@ -208,6 +217,7 @@ pub(crate) async fn handle(
         session: None,
         ja3_browser: tls_meta.map(|m| m.is_browser),
         ja4: tls_meta.map(|m| m.ja4.as_str()),
+        ja4h: Some(&ja4h),
         path: Some(&norm_path),
     });
     let verified_mandate = match h
@@ -234,6 +244,7 @@ pub(crate) async fn handle(
                     sid: prelim_sid,
                     proto: proto_label.to_string(),
                     ja4: tls_meta.map(|m| m.ja4.clone()),
+                    ja4h: Some(ja4h.clone()),
                     score: 100,
                     action: "block".to_string(),
                     signals: vec![reason.to_string()],
@@ -317,6 +328,7 @@ pub(crate) async fn handle(
                         sid: prelim_sid,
                         proto: proto_label.to_string(),
                         ja4: tls_meta.map(|m| m.ja4.clone()),
+                        ja4h: Some(ja4h.clone()),
                         score: 100,
                         action: "block".to_string(),
                         signals: vec![reason.to_string()],
@@ -362,6 +374,7 @@ pub(crate) async fn handle(
             signals: Vec::new(),
             session_id: prelim_sid,
             ja4: tls_meta.map(|m| m.ja4.clone()),
+            ja4h: Some(ja4h.clone()),
             unknowns: Vec::new(),
             mandate_id: Some(agent_label.clone()),
         }
@@ -374,6 +387,7 @@ pub(crate) async fn handle(
             session: None,
             ja3_browser: tls_meta.map(|m| m.is_browser),
             ja4: tls_meta.map(|m| m.ja4.as_str()),
+            ja4h: Some(&ja4h),
             path: Some(&norm_path),
         };
         h.core.inspect(ctx)
@@ -581,6 +595,7 @@ pub(crate) async fn handle(
             sid,
             proto: proto_label.to_string(),
             ja4: verdict.ja4.clone(),
+            ja4h: verdict.ja4h.clone(),
             score: verdict.score,
             action: effective_action.to_string(),
             signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
@@ -623,6 +638,7 @@ pub(crate) async fn handle(
             sid,
             proto: proto_label.to_string(),
             ja4: verdict.ja4.clone(),
+            ja4h: verdict.ja4h.clone(),
             score: verdict.score,
             action: if mcp_blocked || status >= 400 {
                 "block".to_string()
@@ -723,6 +739,7 @@ pub(crate) async fn handle(
                     sid,
                     proto: proto_label.to_string(),
                     ja4: verdict.ja4.clone(),
+                    ja4h: verdict.ja4h.clone(),
                     score: verdict.score,
                     action: effective_action.to_string(),
                     signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
@@ -748,6 +765,7 @@ pub(crate) async fn handle(
                     sid,
                     proto: proto_label.to_string(),
                     ja4: verdict.ja4.clone(),
+                    ja4h: verdict.ja4h.clone(),
                     score: verdict.score,
                     action: effective_action.to_string(),
                     signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
@@ -817,6 +835,7 @@ pub(crate) async fn handle(
         sid: sid.clone(),
         proto: proto_label.to_string(),
         ja4: verdict.ja4.clone(),
+        ja4h: verdict.ja4h.clone(),
         score: verdict.score,
         action: effective_action.to_string(),
         signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),

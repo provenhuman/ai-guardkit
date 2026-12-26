@@ -34,6 +34,7 @@ pub(crate) async fn try_guard_route(
         session: None,
         ja3_browser: tls_meta.map(|m| m.is_browser),
         ja4: tls_meta.map(|m| m.ja4.as_str()),
+        ja4h: None,
         path: Some(full_path),
     };
     let sid = core.resolve_sid(&ctx);

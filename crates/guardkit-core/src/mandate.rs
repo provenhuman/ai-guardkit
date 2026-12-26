@@ -615,6 +615,7 @@ fn score_signals(signals: &[String], cfg: &Config) -> (u32, bool) {
             "clock_skew_js" => w.clock_skew_js,
             "consent_misrepresentation" => w.consent_misrepresentation,
             "nav_velocity_linear" => w.nav_velocity_linear,
+            "threat_feed_hit" => w.threat_feed_hit,
             _ => {
                 has_unknown = true;
                 0

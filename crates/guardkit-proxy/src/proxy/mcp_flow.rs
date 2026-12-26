@@ -132,6 +132,7 @@ pub(crate) async fn handle_mcp_request(
     up_parts.headers.remove(header::HOST);
     up_parts.headers.remove(header::CONTENT_LENGTH);
     up_parts.headers.remove("x-guard-ja4");
+    up_parts.headers.remove("x-guard-ja4h");
     up_parts.headers.remove("x-guard-tls-browser");
     up_parts.headers.remove("x-guard-score");
     up_parts.headers.remove("x-guard-action");
@@ -252,6 +253,13 @@ pub(crate) async fn handle_mcp_request(
             HeaderName::from_static("x-guard-tls-browser"),
             HeaderValue::from_static(if meta.is_browser { "true" } else { "false" }),
         );
+    }
+    if let Some(ref ja4h) = verdict.ja4h {
+        if let Ok(v) = HeaderValue::from_str(ja4h) {
+            up_parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-ja4h"), v);
+        }
     }
     if shadow_mode {
         up_parts.headers.insert(

@@ -37,7 +37,7 @@ pub fn ip_matches_any(ip_str: &str, rules: &[String]) -> bool {
     rules.iter().any(|rule| ip_matches_rule(ip, rule.trim()))
 }
 
-fn ip_matches_rule(ip: IpAddr, rule: &str) -> bool {
+pub(crate) fn ip_matches_rule(ip: IpAddr, rule: &str) -> bool {
     if rule.is_empty() {
         return false;
     }

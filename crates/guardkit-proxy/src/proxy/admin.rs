@@ -593,6 +593,47 @@ async fn handle_admin(
                 ))
                 .unwrap()
         }
+        ("GET", "/feed") => {
+            let summary = core.threat_feed_summary();
+            let json = serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
+        }
+        ("POST", "/feed") => {
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let signed: guardkit_core::threat_feed::SignedThreatFeed =
+                match serde_json::from_slice(&bytes) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return plain_response(
+                            StatusCode::BAD_REQUEST,
+                            format!("Invalid threat feed JSON: {e}"),
+                        )
+                    }
+                };
+            match core.load_threat_feed(signed) {
+                Ok(rules_loaded) => {
+                    let mut summary = core.threat_feed_summary();
+                    if let Some(obj) = summary.as_object_mut() {
+                        obj.insert("rules_loaded".into(), serde_json::json!(rules_loaded));
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(full_body(summary.to_string()))
+                        .unwrap()
+                }
+                Err(reason) => plain_response(StatusCode::FORBIDDEN, reason),
+            }
+        }
         ("GET", "/mcp/pins") => {
             let pins = core.lock_mcp().list_pins();
             let json = serde_json::to_string_pretty(&pins).unwrap_or_else(|_| "[]".into());

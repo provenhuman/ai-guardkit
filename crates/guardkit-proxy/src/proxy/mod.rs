@@ -649,7 +649,9 @@ where
     let mut h2_cfg = builder.http2();
     h2_cfg
         .timer(TokioTimer::new())
-        .max_concurrent_streams(pcfg.http2_max_concurrent_streams.max(1));
+        .max_concurrent_streams(pcfg.http2_max_concurrent_streams.max(1))
+        .max_header_list_size(32 * 1024)
+        .max_send_buf_size(256 * 1024);
     if pcfg.http2_max_pending_accept_reset_streams > 0 {
         h2_cfg.max_pending_accept_reset_streams(pcfg.http2_max_pending_accept_reset_streams);
     }

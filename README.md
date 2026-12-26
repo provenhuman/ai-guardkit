@@ -182,6 +182,7 @@ Requests accumulate a bounded risk score (`0..=100`) from independent signals (a
 | `cross_surface` | 50 | Probe, beacon, or labyrinth token issued to one session/IP is fetched from a different session/IP |
 | `consent_misrepresentation` | 55 | Session explicitly confirmed "I am human" consent (`POST /__ghp/consent`) and then triggered bot-only evidence |
 | `probe_hit_no_beacon` | 60 | Session fetched an injected `<img>` probe without executing the companion JS beacon |
+| `threat_feed_hit` | 70 | Request matched an Ed25519-signed threat feed rule (`JA4`, `JA4H`, UA substring, or IP/CIDR) |
 | `labyrinth_hit` | 70 | Session crawled a hidden `rel="nofollow"` AI labyrinth honeypot link |
 
 ### Default Thresholds
@@ -217,7 +218,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 ```
 
 **Upstream & response telemetry headers** (client-supplied `X-Guard-*` headers are stripped on ingress across both HTTP and MCP routes so clients cannot spoof them; paths are canonically normalized before routing and forwarding):
-- `X-Guard-Origin-Token` (when `proxy.origin_token` is set), `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Purpose`, `X-Guard-Mcp-Tool`, `X-Guard-Shadow`, `X-Guard-Unknowns`, `X-Forwarded-For`
+- `X-Guard-Origin-Token` (when `proxy.origin_token` is set), `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-JA4H`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Purpose`, `X-Guard-Mcp-Tool`, `X-Guard-Shadow`, `X-Guard-Unknowns`, `X-Forwarded-For`
 - `traceparent` (W3C Trace Context propagated/minted) and `X-Request-Id` on every request and response
 
 **Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network; protect with `--admin-token` or `GUARDKIT_ADMIN_TOKEN` via `Authorization: Bearer <token>` or `X-Admin-Token: <token>`):
@@ -228,6 +229,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 - `GET /traces` — recent structured request traces with filters (`?limit=50&action=block&min_score=60&trace_id=...`)
 - `POST /reload` — hot-reload `Config` JSON live from request body or `--config PATH` without restarting
 - `POST /reload-tls` — atomically hot-reload TLS certificate/key PEMs (cert-manager / Let's Encrypt) without dropping active connections
+- `GET /feed` / `POST /feed` — inspect or atomically hot-reload an Ed25519-signed Threat Feed (`JA4`, `JA4H`, UA substrings, IP/CIDR blocks) with signature, expiry, and anti-rollback enforcement
 - `POST /decode` — decode zero-width watermarks and look up `gk-ref-*` attribution records from leaked text
 - `GET /state` / `POST /sync` — export and merge `StateSnapshot` JSON (sessions, paywall credits, MCP tool pins, mandate usage) across peer `guardkit` instances
 - `POST /mandates` / `POST /mandates/revoke` — register or revoke Ed25519 owner-signed agent mandates
@@ -248,7 +250,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 - **Bounded memory (OOM-safe):** hard upper limits with O(N) hysteresis eviction on `store.max_sessions` (`20,000`), `store.max_challenges` (`10,000`), `rate_limit.max_buckets` (`32,768`), trace/audit ring buffers, bounded body reads (`Limited`), and O(1)-memory streaming HTML injection (no full-page buffering).
 - **Per-IP & global connection isolation:** `proxy.max_connections_per_ip` (default `64`) prevents one source IP from exhausting the global `proxy.max_connections` (`4,096`) pool; RAII permits release immediately on disconnect.
 - **Slow-TLS, Slowloris & idle-socket reaping:** `5s` ClientHello peek timeout (`16 KiB` cap), `10s` TLS handshake timeout, `http1_header_read_timeout_ms` (`10s`), `idle_connection_timeout_s` (`60s` across HTTP/1.1 & HTTP/2), and HTTP/2 keep-alive ping/timeout.
-- **HTTP/2 flood & smuggling limits:** `http2_max_concurrent_streams` (`128`), `http2_max_pending_accept_reset_streams` (`20`, mitigating Rapid Reset / MadeYouReset), strict ingress `400` framing validation (`CL+TE`, conflicting `CL`, `HTTP/1.0+TE`, `Upgrade: h2c`), and hop-by-hop protection for end-to-end headers.
+- **HTTP/2 flood & smuggling limits:** `http2_max_concurrent_streams` (`128`), `http2_max_pending_accept_reset_streams` (`20`, mitigating Rapid Reset / MadeYouReset), bounded HPACK header list (`32 KiB`) and send buffer (`256 KiB`), strict ingress `400` framing validation (`CL+TE`, conflicting `CL`, duplicate `Host`, `HTTP/1.0+TE`, `Upgrade: h2c`), and hop-by-hop protection for end-to-end headers.
 - **Early shedding before upstream & crypto:** per-IP token-bucket `rate_limit` (`429 + Retry-After`) runs before Ed25519/WBA verification and upstream forwarding; semaphore-bounded tarpit (`tarpit.max_concurrent`).
 
 ### Operator recommendations (when volumetric L3/L4 or large botnet floods matter)

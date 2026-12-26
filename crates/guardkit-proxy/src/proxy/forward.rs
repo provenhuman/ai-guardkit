@@ -39,6 +39,10 @@ pub(crate) fn validate_ingress_framing(
     version: Version,
     headers: &HeaderMap,
 ) -> Result<(), &'static str> {
+    if headers.get_all(header::HOST).iter().count() > 1 {
+        return Err("smuggling_multiple_host");
+    }
+
     let cl_vals: Vec<&HeaderValue> = headers.get_all(header::CONTENT_LENGTH).iter().collect();
     let te_vals: Vec<&HeaderValue> = headers.get_all(header::TRANSFER_ENCODING).iter().collect();
 
@@ -155,6 +159,7 @@ pub(crate) fn build_upstream_request(
 
     // Strip client-supplied guard telemetry & untrusted internal framework headers (e.g. CVE-2025-29927)
     parts.headers.remove("x-guard-ja4");
+    parts.headers.remove("x-guard-ja4h");
     parts.headers.remove("x-guard-tls-browser");
     parts.headers.remove("x-guard-score");
     parts.headers.remove("x-guard-action");
@@ -283,6 +288,13 @@ pub(crate) fn build_upstream_request(
             HeaderName::from_static("x-guard-tls-browser"),
             HeaderValue::from_static(if meta.is_browser { "true" } else { "false" }),
         );
+    }
+    if let Some(ref ja4h) = verdict.ja4h {
+        if let Ok(v) = HeaderValue::from_str(ja4h) {
+            parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-ja4h"), v);
+        }
     }
 
     parts.uri = target_uri;
@@ -456,6 +468,15 @@ mod tests {
         assert_eq!(
             validate_ingress_framing(Version::HTTP_11, &h2c),
             Err("smuggling_h2c_upgrade")
+        );
+
+        // Duplicate Host header -> reject (CVE-2026-71554 H2->H1 smuggling)
+        let mut dup_host = HeaderMap::new();
+        dup_host.append(header::HOST, HeaderValue::from_static("good.example"));
+        dup_host.append(header::HOST, HeaderValue::from_static("evil.example"));
+        assert_eq!(
+            validate_ingress_framing(Version::HTTP_2, &dup_host),
+            Err("smuggling_multiple_host")
         );
 
         // Clean HTTP/1.1 chunked -> ok

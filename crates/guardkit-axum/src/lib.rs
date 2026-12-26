@@ -202,6 +202,19 @@ where
         let uri = req.uri().clone();
         let norm_path = guardkit_core::obs::normalize_path(uri.path());
         let headers = headers_map(req.headers());
+        let proto_label = match req.version() {
+            axum::http::Version::HTTP_2 => "h2",
+            axum::http::Version::HTTP_3 => "h3",
+            axum::http::Version::HTTP_10 => "http/1.0",
+            _ => "http/1.1",
+        };
+        let ja4h = guardkit_core::ja4h::compute_ja4h(
+            method.as_str(),
+            proto_label,
+            req.headers()
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))),
+        );
         let ua = headers.get("user-agent").cloned().unwrap_or_default();
         let peer_ip = req
             .extensions()
@@ -254,6 +267,7 @@ where
                 session: None,
                 ja3_browser: None,
                 ja4: None,
+                ja4h: Some(&ja4h),
                 path: Some(&norm_path),
             });
             match core.check_mandate(&headers, method.as_str(), &norm_path, &prelim_sid) {
@@ -342,6 +356,7 @@ where
                 session: None,
                 ja3_browser: None,
                 ja4: None,
+                ja4h: Some(&ja4h),
                 path: Some(&norm_path),
             };
             let verdict = core.inspect(ctx);
@@ -466,6 +481,7 @@ async fn try_guard_route(
         session: None,
         ja3_browser: None,
         ja4: None,
+        ja4h: None,
         path: Some(full_path),
     };
     let sid = core.resolve_sid(&ctx);

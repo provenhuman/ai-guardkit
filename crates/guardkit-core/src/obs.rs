@@ -62,6 +62,8 @@ pub struct TraceRecord {
     pub sid: String,
     pub proto: String,
     pub ja4: Option<String>,
+    #[serde(default)]
+    pub ja4h: Option<String>,
     pub score: u32,
     pub action: String,
     pub signals: Vec<String>,
@@ -269,6 +271,7 @@ pub fn format_json_log(rec: &TraceRecord) -> String {
         "sid": rec.sid,
         "proto": rec.proto,
         "ja4": rec.ja4,
+        "ja4h": rec.ja4h,
         "score": rec.score,
         "action": rec.action,
         "signals": rec.signals,

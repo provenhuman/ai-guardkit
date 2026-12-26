@@ -6,6 +6,7 @@ pub mod allowlist;
 pub mod config;
 pub mod consent;
 pub mod ja4;
+pub mod ja4h;
 pub mod labyrinth;
 pub mod mandate;
 pub mod mcp;
@@ -15,6 +16,7 @@ pub mod ratelimit;
 pub mod stats;
 pub mod store;
 pub mod stream_inject;
+pub mod threat_feed;
 pub mod traplib;
 pub mod watermark;
 pub mod web_bot_auth;
@@ -106,6 +108,7 @@ pub struct Verdict {
     pub signals: Vec<Signal>,
     pub session_id: String,
     pub ja4: Option<String>,
+    pub ja4h: Option<String>,
     /// Observation channels unavailable for this request (honest uncertainty per Pixel methodology).
     pub unknowns: Vec<&'static str>,
     /// Verified Ed25519 mandate ID when request was authorized via an agent mandate.
@@ -261,6 +264,7 @@ pub struct Ctx<'a> {
     pub session: Option<&'a str>,
     pub ja3_browser: Option<bool>,
     pub ja4: Option<&'a str>,
+    pub ja4h: Option<&'a str>,
     pub path: Option<&'a str>,
 }
 
@@ -278,6 +282,7 @@ pub struct GuardCore {
     pub mcp: Arc<Mutex<mcp::McpInspector>>,
     pub traces: Arc<Mutex<obs::TraceBuffer>>,
     pub rate_limiter: Arc<ratelimit::RateLimiter>,
+    pub threat_feed: Arc<RwLock<threat_feed::ThreatFeedStore>>,
 }
 
 impl GuardCore {
@@ -290,6 +295,14 @@ impl GuardCore {
         ));
         let wba = web_bot_auth::WebBotRegistry::new(&c.web_bot_auth);
         let max_traces = c.obs.max_traces;
+        let mut tf_store = threat_feed::ThreatFeedStore::new();
+        if let Some(ref p) = c.threat_feed.path {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if let Ok(signed) = serde_json::from_str::<threat_feed::SignedThreatFeed>(&raw) {
+                    let _ = tf_store.load_signed(signed, &c.threat_feed);
+                }
+            }
+        }
         Self {
             cfg: Arc::new(RwLock::new(Arc::new(c))),
             store: Arc::new(Mutex::new(Store::default())),
@@ -301,6 +314,7 @@ impl GuardCore {
             mcp: Arc::new(Mutex::new(mcp::McpInspector::new())),
             traces: Arc::new(Mutex::new(obs::TraceBuffer::new(max_traces))),
             rate_limiter: Arc::new(ratelimit::RateLimiter::new()),
+            threat_feed: Arc::new(RwLock::new(tf_store)),
         }
     }
 
@@ -393,8 +407,41 @@ impl GuardCore {
             let mut w = self.lock_web_bot_auth();
             w.sync_static_keys(&new_cfg.web_bot_auth.trusted_keys);
         }
+        if let Some(ref p) = new_cfg.threat_feed.path {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if let Ok(signed) = serde_json::from_str::<threat_feed::SignedThreatFeed>(&raw) {
+                    let _ = self
+                        .threat_feed
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .load_signed(signed, &new_cfg.threat_feed);
+                }
+            }
+        }
         let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
         *guard = Arc::new(new_cfg);
+    }
+
+    /// Verify and atomically activate a signed Ed25519 threat feed at runtime (`POST /feed`).
+    pub fn load_threat_feed(
+        &self,
+        signed: threat_feed::SignedThreatFeed,
+    ) -> Result<usize, &'static str> {
+        let cfg = self.config();
+        let count = self
+            .threat_feed
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .load_signed(signed, &cfg.threat_feed)?;
+        Ok(count)
+    }
+
+    /// Summary metadata for the currently active threat feed (`GET /feed`).
+    pub fn threat_feed_summary(&self) -> serde_json::Value {
+        self.threat_feed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_summary()
     }
 
     /// Record a request trace in the in-memory ring buffer and optionally emit JSON log to stdout.
@@ -1002,14 +1049,27 @@ impl GuardCore {
         })
     }
 
-    /// Parse a raw TLS `ClientHello` record and classify it against `cfg.tls`.
+    /// Parse a raw TLS `ClientHello` record and classify it against `cfg.tls` + active threat feed.
     pub fn classify_client_hello(
         &self,
         buf: &[u8],
     ) -> Option<(ja4::ClientHelloInfo, ja4::TlsClassification)> {
         let cfg = self.config();
         let info = ja4::parse_client_hello(buf)?;
-        let cls = ja4::classify_tls(&info, &cfg.tls);
+        let mut cls = ja4::classify_tls(&info, &cfg.tls);
+        if let Some(feed_browser) = self
+            .threat_feed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .classify_ja4(&info.ja4)
+        {
+            cls.is_browser = feed_browser;
+            cls.reason = if feed_browser {
+                "threat_feed_browser_ja4"
+            } else {
+                "threat_feed_blocked_ja4"
+            };
+        }
         Some((info, cls))
     }
 
@@ -1591,6 +1651,7 @@ impl GuardCore {
                 signals: Vec::new(),
                 session_id: sid,
                 ja4: ctx.ja4.map(str::to_string),
+                ja4h: ctx.ja4h.map(str::to_string),
                 unknowns: Vec::new(),
                 mandate_id: None,
             };
@@ -1640,6 +1701,19 @@ impl GuardCore {
                     "ja3_mismatch"
                 },
                 weight: w.ja3_mismatch,
+            });
+        }
+        if w.threat_feed_hit > 0
+            && self
+                .threat_feed
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_request(ctx.ip, &ua, ctx.ja4, ctx.ja4h)
+                .is_some()
+        {
+            sig.push(Signal {
+                name: "threat_feed_hit",
+                weight: w.threat_feed_hit,
             });
         }
 
@@ -1876,6 +1950,7 @@ impl GuardCore {
             signals: sig,
             session_id: sid,
             ja4: ctx.ja4.map(str::to_string),
+            ja4h: ctx.ja4h.map(str::to_string),
             unknowns,
             mandate_id: None,
         }
@@ -2032,6 +2107,7 @@ mod tests {
                 session: Some("asset-user"),
                 ja3_browser: Some(true),
                 ja4: None,
+                ja4h: None,
                 path: Some(&p),
             });
             assert!(!v.signals.iter().any(|s| s.name == "nav_velocity_linear"));
@@ -2050,6 +2126,7 @@ mod tests {
                 session: Some("spa-human"),
                 ja3_browser: Some(true),
                 ja4: None,
+                ja4h: None,
                 path: Some(&p),
             });
             assert!(!v.signals.iter().any(|s| s.name == "nav_velocity_linear"));
@@ -2067,6 +2144,7 @@ mod tests {
                 session: Some("agentic-crawler"),
                 ja3_browser: Some(true),
                 ja4: None,
+                ja4h: None,
                 path: Some(&p),
             });
             if v.signals.iter().any(|s| s.name == "nav_velocity_linear") {
@@ -2114,6 +2192,7 @@ mod tests {
             session: Some("explicit"),
             ja3_browser: None,
             ja4: None,
+            ja4h: None,
             path: None,
         };
         assert_eq!(core.resolve_sid(&ctx), "explicit");
@@ -2125,6 +2204,7 @@ mod tests {
             session: None,
             ja3_browser: None,
             ja4: None,
+            ja4h: None,
             path: None,
         };
         assert_eq!(core.resolve_sid(&ctx2), "ck:abc123");
@@ -2140,6 +2220,7 @@ mod tests {
             session: None,
             ja3_browser: None,
             ja4: None,
+            ja4h: None,
             path: None,
         };
         assert!(core.resolve_sid(&ctx3).starts_with("ip:"));
@@ -2213,6 +2294,7 @@ mod tests {
             session: Some("sid-hl"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_000000000000_000000000000"),
+            ja4h: None,
             path: Some("/"),
         });
         assert_eq!(v1.score, 45);
@@ -2228,6 +2310,7 @@ mod tests {
             session: Some("sid-hl"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_000000000000_000000000000"),
+            ja4h: None,
             path: Some("/"),
         });
         assert_eq!(v2.score, 100);
@@ -2266,6 +2349,7 @@ mod tests {
             session: None,
             ja3_browser: None,
             ja4: None,
+            ja4h: None,
             path: Some("/healthz"),
         });
         assert_eq!(v1.action, "allow");
@@ -2279,6 +2363,7 @@ mod tests {
             session: None,
             ja3_browser: None,
             ja4: None,
+            ja4h: None,
             path: Some("/docs"),
         });
         assert_eq!(v2.action, "allow");
@@ -2291,6 +2376,7 @@ mod tests {
             session: None,
             ja3_browser: None,
             ja4: None,
+            ja4h: None,
             path: Some("/docs"),
         });
         assert_eq!(v3.action, "challenge");
@@ -2325,6 +2411,7 @@ mod tests {
             session: Some("ip:aaaa"),
             ja3_browser: Some(true),
             ja4: None,
+            ja4h: None,
             path: Some("/"),
         });
         let vb = core.inspect(Ctx {
@@ -2335,6 +2422,7 @@ mod tests {
             session: Some("ip:bbbb"),
             ja3_browser: Some(true),
             ja4: None,
+            ja4h: None,
             path: Some("/"),
         });
         assert!(va.signals.iter().any(|s| s.name == "cross_surface"));
@@ -2351,6 +2439,7 @@ mod tests {
             session: Some("ip:aaaa"),
             ja3_browser: Some(true),
             ja4: None,
+            ja4h: None,
             path: Some("/"),
         });
         let vc = core.inspect(Ctx {
@@ -2361,6 +2450,7 @@ mod tests {
             session: Some("ip:cccc"),
             ja3_browser: Some(true),
             ja4: None,
+            ja4h: None,
             path: Some("/"),
         });
         assert_eq!(va2.action, "block");
@@ -2427,6 +2517,7 @@ mod tests {
             session: Some("ck:clk1"),
             ja3_browser: None,
             ja4: None,
+            ja4h: None,
             path: Some("/"),
         });
         assert!(v.signals.iter().any(|s| s.name == "clock_skew_js"));
@@ -2451,6 +2542,7 @@ mod tests {
             session: Some("ck:recon1"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
             path: Some("/.env"),
         });
         assert_eq!(v_recon.score, 50);
@@ -2477,6 +2569,7 @@ mod tests {
             session: Some("ck:grace1"),
             ja3_browser: None,
             ja4: None,
+            ja4h: None,
             path: Some("/"),
         });
         assert_eq!(v_during.score, 60);
@@ -2494,6 +2587,7 @@ mod tests {
             session: Some("ck:grace1"),
             ja3_browser: None,
             ja4: None,
+            ja4h: None,
             path: Some("/"),
         });
         assert_eq!(v_after.score, 60);
@@ -2530,6 +2624,7 @@ mod tests {
             session: Some("ck:c_clk"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
             path: Some("/"),
         });
         assert_eq!(v_clk.score, 35);
@@ -2547,6 +2642,7 @@ mod tests {
             session: Some("ck:c_ord"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
             path: Some("/"),
         });
         assert!(!v_pre.signals.iter().any(|s| s.name == "consent_misrepresentation"));
@@ -2561,6 +2657,7 @@ mod tests {
             session: Some("ck:c_ord"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
             path: Some("/"),
         });
         assert!(v_post.signals.iter().any(|s| s.name == "consent_misrepresentation"));
@@ -2586,6 +2683,7 @@ mod tests {
             session: Some("ck:c_ambig"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
             path: Some("/"),
         });
         assert!(!v_ambig.signals.iter().any(|s| s.name == "consent_misrepresentation"));
@@ -2609,6 +2707,7 @@ mod tests {
             session: Some("ck:js1"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
             path: Some("/"),
         });
         assert!(v1.unknowns.contains(&"js_unobserved"));
@@ -2623,6 +2722,7 @@ mod tests {
             session: Some("ck:js1"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
             path: Some("/"),
         });
         assert!(v2.unknowns.contains(&"js_unobserved"));
@@ -2639,6 +2739,7 @@ mod tests {
             session: Some("ck:js1"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
             path: Some("/"),
         });
         assert!(v2b.unknowns.contains(&"js_unobserved"));
@@ -2660,6 +2761,7 @@ mod tests {
             session: Some("ck:js1"),
             ja3_browser: Some(true),
             ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
             path: Some("/"),
         });
         assert!(!v3.unknowns.contains(&"js_unobserved"));

@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::{
     allowlist, consent, ja4, labyrinth, mandate, mcp, obs, paywall, random_hex, ratelimit,
-    web_bot_auth,
+    threat_feed, web_bot_auth,
 };
 
 pub const DEFAULT_WATERMARK_SECRET: &str = "guardkit-default-wm-key";
@@ -43,6 +43,7 @@ pub struct Config {
     pub proxy: ProxyCfg,
     pub consent: consent::ConsentCfg,
     pub rate_limit: ratelimit::RateLimitCfg,
+    pub threat_feed: threat_feed::ThreatFeedCfg,
 }
 fn default_mode() -> String {
     "enforce".into()
@@ -164,6 +165,8 @@ pub struct SignalWeights {
     pub nav_velocity_linear: u32,
     #[serde(default = "d50")]
     pub recon_probe: u32,
+    #[serde(default = "d70")]
+    pub threat_feed_hit: u32,
 }
 fn d25() -> u32 { 25 }
 fn d15() -> u32 { 15 }
@@ -193,6 +196,7 @@ impl Default for SignalWeights {
             consent_misrepresentation: 55,
             nav_velocity_linear: 30,
             recon_probe: 50,
+            threat_feed_hit: 70,
         }
     }
 }
@@ -349,6 +353,7 @@ impl Default for Config {
             proxy: ProxyCfg::default(),
             consent: consent::ConsentCfg::default(),
             rate_limit: ratelimit::RateLimitCfg::default(),
+            threat_feed: threat_feed::ThreatFeedCfg::default(),
         }
     }
 }
