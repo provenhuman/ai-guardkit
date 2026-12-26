@@ -162,6 +162,7 @@ pub(crate) fn build_upstream_request(
     parts.headers.remove("x-guard-payment");
     parts.headers.remove("x-guard-shadow");
     parts.headers.remove("x-guard-purpose");
+    parts.headers.remove("x-guard-mcp-tool");
     parts.headers.remove("x-guard-origin-token");
     for hname in &proxy_cfg.strip_untrusted_headers {
         let trimmed = hname.trim();

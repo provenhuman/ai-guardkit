@@ -1,0 +1,24 @@
+server:
+  # Bind loopback when running as a Kubernetes sidecar or same-host process
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8080}
+
+guardkit:
+  enabled: true
+  # Must match proxy.origin_token in GuardKit's guard.json (fail-closed)
+  origin-token: ${GUARDKIT_ORIGIN_TOKEN}
+  require-origin-token: true
+  trust-proxy-headers: true
+  respect-shadow-mode: true
+  populate-mdc: true
+  block-actions:
+    - block
+  origin-bypass-paths:
+    - /actuator/health
+    - /actuator/health/liveness
+    - /actuator/health/readiness
+    - /healthz
+
+logging:
+  pattern:
+    console: "%d{ISO8601} %-5level [%X{guard.request_id}] [action=%X{guard.action} score=%X{guard.score} ja4=%X{guard.ja4} agent=%X{guard.agent}] %logger{36} - %msg%n"

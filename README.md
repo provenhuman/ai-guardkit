@@ -150,7 +150,13 @@ let svc = guard_middleware(core).wrap(inner_tower_service);
 curl -X POST http://127.0.0.1:9090/decode --data-binary @leaked.txt
 ```
 
-### 6. Production Deployment Templates (`deploy/`)
+### 6. Language Companion Adapters (`adapters/`)
+
+- **Java / Spring Boot 3:** [`adapters/java/`](adapters/java/) — zero-dependency `guardkit-java-core` + auto-configured `guardkit-spring-boot-starter` (`X-Guard-Origin-Token` constant-time verification, sanitized `GuardContext` injection, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, plus Docker Compose & Kubernetes sidecar templates under [`adapters/java/examples/spring-boot-sidecar/`](adapters/java/examples/spring-boot-sidecar/))
+- **Python (WSGI / Django / ASGI):** [`adapters/python/`](adapters/python/)
+- **Node.js (Express / Fastify):** [`adapters/node/`](adapters/node/)
+
+### 7. Production Deployment Templates (`deploy/`)
 
 Ready-to-use deployment assets are included under [`deploy/`](deploy/):
 - **Kubernetes Helm Chart:** [`deploy/helm/guardkit/`](deploy/helm/guardkit/) (non-root, read-only rootfs, `/healthz` + `/readyz` probes, Prometheus annotations, Secret-backed `GUARDKIT_ADMIN_TOKEN`)
@@ -209,8 +215,8 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
        guardkit --verify-audit FILE
 ```
 
-**Upstream & response telemetry headers** (client-supplied `X-Guard-*` headers are stripped on ingress so clients cannot spoof them; paths are canonically normalized before routing and forwarding):
-- `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Purpose`, `X-Guard-Shadow`, `X-Guard-Unknowns`, `X-Forwarded-For`
+**Upstream & response telemetry headers** (client-supplied `X-Guard-*` headers are stripped on ingress across both HTTP and MCP routes so clients cannot spoof them; paths are canonically normalized before routing and forwarding):
+- `X-Guard-Origin-Token` (when `proxy.origin_token` is set), `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Purpose`, `X-Guard-Mcp-Tool`, `X-Guard-Shadow`, `X-Guard-Unknowns`, `X-Forwarded-For`
 - `traceparent` (W3C Trace Context propagated/minted) and `X-Request-Id` on every request and response
 
 **Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network; protect with `--admin-token` or `GUARDKIT_ADMIN_TOKEN` via `Authorization: Bearer <token>` or `X-Admin-Token: <token>`):
@@ -283,7 +289,7 @@ Upcoming work (consent & AI usage notice layer, HTTPS upstream, MCP `2026-07-28`
 - [x] **AI Gateway Mandates & Audit:** Ed25519 owner-signed agent mandates with quotas/revocation, tamper-evident hash-chained `/audit`, and side-effect-free `/replay`
 - [x] **Two-Channel Clock/rAF Telemetry:** Client↔server elapsed & `requestAnimationFrame` reconciliation (`clock_skew_js`) + honest `Verdict.unknowns`
 - [x] **HTTP/2 ALPN:** Full HTTP/2 (`h2`) & HTTP/1.1 negotiation via `rustls` + `hyper` with `X-Guard-Proto` telemetry
-- [x] **G4:** Zero-dependency in-app adapters for Python (WSGI/Flask, Django, ASGI/FastAPI) and Node.js (Express, Fastify)
+- [x] **G4:** Thin in-app companion adapters for Java / Spring Boot 3 (`guardkit-java-core` + `guardkit-spring-boot-starter`), Python (WSGI/Flask, Django, ASGI/FastAPI), and Node.js (Express, Fastify)
 - [x] **IETF RFC 9421 Web Bot Auth:** Standard `Signature-Agent` / `Signature-Input` / `Signature` Ed25519 verification + RFC 7517/8037 JWKS directories & RFC 7638 thumbprints
 - [x] **HTTP 402 / x402 Paywall:** Pay-Per-Crawl `Crawler-Price` + x402 v2 `PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE` + prepaid operator credits
 - [x] **MCP Security Gateway (OWASP MCP Top 10):** Streamable HTTP JSON-RPC 2.0 `tools/call` allowlists/quotas + `tools/list` SHA-256 rug-pull pinning & Tool Poisoning / BiDi / Unicode-Tag heuristics

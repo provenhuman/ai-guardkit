@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>dev.provenhuman.guardkit</groupId>
+        <artifactId>guardkit-java-parent</artifactId>
+        <version>0.2.0</version>
+    </parent>
+
+    <artifactId>guardkit-java-core</artifactId>
+    <name>AI GuardKit Java Core (Zero-Dependency)</name>
+    <description>Zero-dependency Java 17 core library for verifying X-Guard-Origin-Token, parsing authoritative X-Guard-* proxy headers, and enforcing endpoint policies.</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

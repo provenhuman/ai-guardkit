@@ -1,0 +1,55 @@
+services:
+  # Spring Boot upstream — NEVER publish ports on 0.0.0.0; reachable only from guardkit.
+  app:
+    image: my-org/spring-boot-app:latest
+    restart: unless-stopped
+    environment:
+      SERVER_ADDRESS: "0.0.0.0"
+      SERVER_PORT: "8080"
+      GUARDKIT_ORIGIN_TOKEN: "${GUARDKIT_ORIGIN_TOKEN:?set strong random token}"
+    networks:
+      - internal
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  # AI GuardKit Rust TLS + JA4 + HTTP/2 perimeter proxy.
+  guardkit:
+    image: ghcr.io/provenhuman/ai-guardkit:latest
+    restart: unless-stopped
+    ports:
+      - "443:443"
+    environment:
+      GUARDKIT_ADMIN_TOKEN: "${GUARDKIT_ADMIN_TOKEN:?set admin bearer token}"
+      GUARDKIT_STRICT: "1"
+    command:
+      - "--listen"
+      - "0.0.0.0:443"
+      - "--upstream"
+      - "http://app:8080"
+      - "--config"
+      - "/etc/guardkit/guard.json"
+      - "--tls-cert"
+      - "/etc/guardkit/fullchain.pem"
+      - "--tls-key"
+      - "/etc/guardkit/privkey.pem"
+      - "--admin-listen"
+      - "127.0.0.1:9090"
+      - "--log-json"
+      - "--strict"
+    volumes:
+      - ./guard.json:/etc/guardkit/guard.json:ro
+      - ./certs/fullchain.pem:/etc/guardkit/fullchain.pem:ro
+      - ./certs/privkey.pem:/etc/guardkit/privkey.pem:ro
+    networks:
+      - internal
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  internal:
+    driver: bridge

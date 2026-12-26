@@ -1,0 +1,86 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spring-app-with-guardkit
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: spring-app
+  template:
+    metadata:
+      labels:
+        app: spring-app
+    spec:
+      containers:
+        # 1) Perimeter Rust proxy container (owns TLS + JA4 + DoS/bot/MCP/x402 enforcement)
+        - name: guardkit
+          image: ghcr.io/provenhuman/ai-guardkit:latest
+          args:
+            - "--listen=0.0.0.0:8443"
+            - "--upstream=http://127.0.0.1:8080"
+            - "--config=/etc/guardkit/guard.json"
+            - "--tls-cert=/etc/guardkit/tls/tls.crt"
+            - "--tls-key=/etc/guardkit/tls/tls.key"
+            - "--admin-listen=127.0.0.1:9090"
+            - "--log-json"
+            - "--strict"
+          ports:
+            - name: https
+              containerPort: 8443
+          env:
+            - name: GUARDKIT_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: guardkit-secrets
+                  key: admin-token
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: guardkit-config
+              mountPath: /etc/guardkit/guard.json
+              subPath: guard.json
+              readOnly: true
+            - name: guardkit-tls
+              mountPath: /etc/guardkit/tls
+              readOnly: true
+
+        # 2) Spring Boot application container (loopback-only + X-Guard-Origin-Token verified)
+        - name: spring-app
+          image: my-org/spring-boot-app:latest
+          env:
+            - name: SERVER_ADDRESS
+              value: "127.0.0.1"
+            - name: SERVER_PORT
+              value: "8080"
+            - name: GUARDKIT_ORIGIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: guardkit-secrets
+                  key: origin-token
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: guardkit-config
+          secret:
+            secretName: guardkit-config
+        - name: guardkit-tls
+          secret:
+            secretName: guardkit-tls

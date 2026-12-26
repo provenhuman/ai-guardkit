@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>dev.provenhuman.guardkit</groupId>
+        <artifactId>guardkit-java-parent</artifactId>
+        <version>0.2.0</version>
+    </parent>
+
+    <artifactId>guardkit-spring-boot-starter</artifactId>
+    <name>AI GuardKit Spring Boot 3 Starter</name>
+    <description>Spring Boot 3 / Jakarta Servlet auto-configured companion for AI GuardKit: origin token verification, GuardContext injection, SLF4J MDC, and @RequireHuman/@RequireVerifiedAgent/@RequirePaidX402 enforcement.</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>dev.provenhuman.guardkit</groupId>
+            <artifactId>guardkit-java-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-autoconfigure</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-webmvc</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

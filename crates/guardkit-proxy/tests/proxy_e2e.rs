@@ -2468,3 +2468,91 @@ async fn proxy_dos_resilience_per_ip_connection_cap_and_idle_reaper() {
         .unwrap_or(0);
     assert_eq!(n1, 0, "idle socket must be closed by idle reaper");
 }
+
+#[tokio::test]
+async fn proxy_mcp_forwards_origin_token_context_headers_and_isolates_cookies() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                    let hdrs: serde_json::Map<String, serde_json::Value> = req
+                        .headers()
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.to_str()
+                                .ok()
+                                .map(|s| (k.as_str().to_string(), serde_json::Value::String(s.to_string())))
+                        })
+                        .collect();
+                    let body = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "echo_headers": hdrs }
+                    })
+                    .to_string();
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::SET_COOKIE, "guard_consent=forged_by_mcp; Path=/")
+                        .header(header::SET_COOKIE, "mcp_app=ok; Path=/")
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.proxy.origin_token = Some("mcp-origin-secret-42".into());
+    cfg.mcp.enabled = true;
+    cfg.mcp.allowed_tools = vec!["search_docs".into()];
+    let (proxy_addr, _core) = spawn_proxy(up_addr, Some(cfg)).await;
+    let client = http_client();
+
+    let payload = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","arguments":{"q":"java"}}}"#;
+    let resp = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "cors")
+                .header("x-guard-origin-token", "spoofed-client-token")
+                .header("x-guard-mcp-tool", "spoofed_tool")
+                .header("x-middleware-subrequest", "forged")
+                .body(Full::new(Bytes::from(payload)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let set_cookies: Vec<String> = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    assert!(set_cookies.iter().any(|c| c.starts_with("mcp_app=ok")));
+    assert!(!set_cookies.iter().any(|c| c.to_ascii_lowercase().starts_with("guard_consent=")));
+
+    let body: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let echoed = &body["result"]["echo_headers"];
+    assert_eq!(echoed["x-guard-origin-token"], "mcp-origin-secret-42");
+    assert_eq!(echoed["x-guard-mcp-tool"], "search_docs");
+    assert_eq!(echoed["x-guard-action"], "allow");
+    assert_eq!(echoed["x-guard-proto"], "http/1.1");
+    assert!(echoed.get("x-middleware-subrequest").is_none());
+}

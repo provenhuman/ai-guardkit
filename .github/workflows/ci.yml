@@ -33,10 +33,11 @@ jobs:
       - name: Run Clippy with -D warnings
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run Python and Node.js thin adapter tests (G4)
+      - name: Run Python, Node.js, and Java companion adapter tests
         run: |
           python3 -m unittest discover -s adapters/python -p "test_*.py" -v
           node --test adapters/node/test.js
+          mvn -B -f adapters/java/pom.xml test
 
       - name: Build guardkit binary & run live lab benchmark
         run: |

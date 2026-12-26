@@ -11,7 +11,9 @@ use hyper::body::Incoming;
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode, Uri};
 
-use super::forward::{coalesce_cookie_headers, strip_hop_by_hop};
+use super::forward::{
+    coalesce_cookie_headers, strip_hop_by_hop, strip_protected_upstream_cookies,
+};
 use super::{collect_limited, full_body, plain_response, BodyReadError, ConnTlsMeta, Handler, ProxyBody};
 
 #[allow(clippy::too_many_arguments)]
@@ -119,6 +121,12 @@ pub(crate) async fn handle_mcp_request(
             )
         }
     };
+    let proto_label = match parts.version {
+        hyper::Version::HTTP_2 => "h2",
+        hyper::Version::HTTP_3 => "h3",
+        hyper::Version::HTTP_10 => "http/1.0",
+        _ => "http/1.1",
+    };
     let mut up_parts = parts;
     strip_hop_by_hop(&mut up_parts.headers);
     up_parts.headers.remove(header::HOST);
@@ -128,8 +136,59 @@ pub(crate) async fn handle_mcp_request(
     up_parts.headers.remove("x-guard-score");
     up_parts.headers.remove("x-guard-action");
     up_parts.headers.remove("x-guard-agent");
+    up_parts.headers.remove("x-guard-unknowns");
+    up_parts.headers.remove("x-guard-proto");
     up_parts.headers.remove("x-guard-payment");
     up_parts.headers.remove("x-guard-shadow");
+    up_parts.headers.remove("x-guard-purpose");
+    up_parts.headers.remove("x-guard-mcp-tool");
+    up_parts.headers.remove("x-guard-origin-token");
+    for hname in &cfg.proxy.strip_untrusted_headers {
+        let trimmed = hname.trim();
+        if !trimmed.is_empty() {
+            if let Ok(hn) = HeaderName::from_bytes(trimmed.as_bytes()) {
+                up_parts.headers.remove(hn);
+            }
+        }
+    }
+    if let Some(ref tok) = cfg.proxy.origin_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(trimmed) {
+                up_parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-origin-token"), v);
+            }
+        }
+    }
+    up_parts.headers.insert(
+        HeaderName::from_static("x-guard-proto"),
+        HeaderValue::from_static(proto_label),
+    );
+    if let Ok(v) = HeaderValue::from_str(&verdict.score.to_string()) {
+        up_parts
+            .headers
+            .insert(HeaderName::from_static("x-guard-score"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(verdict.action) {
+        up_parts
+            .headers
+            .insert(HeaderName::from_static("x-guard-action"), v);
+    }
+    if !verdict.unknowns.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&verdict.unknowns.join(",")) {
+            up_parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-unknowns"), v);
+        }
+    }
+    if let Some(ref tool) = tool_name {
+        if let Ok(v) = HeaderValue::from_str(tool) {
+            up_parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-mcp-tool"), v);
+        }
+    }
 
     // Prevent upstream gzip/brotli compression from blinding tools/list poisoning & pin inspection
     if rpc_method == "tools/list" {
@@ -176,6 +235,10 @@ pub(crate) async fn handle_mcp_request(
                 .headers
                 .insert(HeaderName::from_static("x-guard-ja4"), v);
         }
+        up_parts.headers.insert(
+            HeaderName::from_static("x-guard-tls-browser"),
+            HeaderValue::from_static(if meta.is_browser { "true" } else { "false" }),
+        );
     }
     if shadow_mode {
         up_parts.headers.insert(
@@ -206,6 +269,7 @@ pub(crate) async fn handle_mcp_request(
     };
     let (mut res_parts, res_body) = up_res.into_parts();
     strip_hop_by_hop(&mut res_parts.headers);
+    strip_protected_upstream_cookies(&mut res_parts.headers);
     if let Some(pay_resp) = payment_response {
         if let Ok(v) = HeaderValue::from_str(pay_resp) {
             res_parts
