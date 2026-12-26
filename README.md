@@ -8,14 +8,55 @@
 
 <p align="center">
   <a href="https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml"><img src="https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/provenhuman/ai-guardkit/releases"><img src="https://img.shields.io/github/v/release/provenhuman/ai-guardkit?color=38bdf8" alt="Release"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.88%2B-orange.svg" alt="Rust"></a>
-  <a href="https://provenhuman.fyi"><img src="https://img.shields.io/badge/live%20demo-provenhuman.fyi-22c55e.svg" alt="Live Demo"></a>
+  <a href="https://provenhuman.fyi/docs"><img src="https://img.shields.io/badge/docs-provenhuman.fyi-22c55e.svg" alt="Docs"></a>
 </p>
 
-**Self-hosted Rust AI & MCP Security Gateway, reverse proxy, and middleware for verified agent delegation, x402 monetization, and active defense against AI scrapers, headless crawlers, and autonomous browser agents.**
+**Self-hosted Rust AI & MCP Security Gateway, reverse proxy, and companion adapters for protecting websites, Ollama/vLLM endpoints, and MCP servers — with verified agent delegation, opt-out compliance, HTTP 402/x402 monetization, and active anti-scraper defense.**
 
-`ai-guardkit` packs **IETF RFC 9421 Web Bot Auth** (JWKS directory verification), **Ed25519 agent mandates with quotas and a hash-chained audit log**, **HTTP 402 / x402 v2 Pay-Per-Crawl monetization**, an **OWASP MCP Top 10 security inspector** (tool allowlists + SHA-256 rug-pull pinning), TLS **FoxIO JA4 + HTTP/2 ALPN** fingerprinting, adaptive multi-signal scoring with honest `unknowns`, SHA-256 Proof-of-Work, **O(1)-memory streaming HTML deception**, a **deterministic AI labyrinth**, **two-channel JS clock/rAF telemetry**, and **signed zero-width leak watermarking** into a single static binary — with zero external database dependencies and no cloud vendor lock-in.
+`ai-guardkit` packs Layer-0 **FoxIO JA4 + JA4H + HTTP/2 ALPN** fingerprinting, **memory-hard TLS/session-bound PoW**, **self-hosted LLM Gateway** (anti-LLMjacking, token quotas, prompt DLP & injection filter), **OWASP MCP Top 10 & OAuth 2.1 Resource Server**, **IETF RFC 9421 Web Bot Auth**, **AIPREF / TDMRep / RSL XML / Dual-Channel Consent**, **HTTP 402 / x402 v2 monetization**, **O(1)-memory streaming HTML deception**, a **deterministic AI labyrinth**, **Ed25519-signed Threat Feeds**, and **signed zero-width leak watermarking** into a single static binary — with zero external database dependencies and no cloud vendor lock-in.
+
+---
+
+## Table of Contents
+
+- [Documentation Map](#documentation-map)
+- [Why ai-guardkit?](#why-ai-guardkit)
+- [Architecture & Workspace](#architecture)
+- [Quick Start](#quick-start)
+  - [1. Install or Build](#1-build--test)
+  - [2. Run as a Reverse Proxy](#2-run-as-a-reverse-proxy)
+  - [3. Reproducible Benchmark & Evaluation Lab](#3-run-the-reproducible-benchmark-lab-docker-compose)
+  - [4. Embed in Rust (Axum / Tower)](#4-embed-in-an-axum--tower-application)
+  - [5. Watermark Attribution](#5-attribute-a-leaked-snippet-cli-or-http)
+  - [6. Language Companions (Java, Node.js, Python)](#6-language-companion-adapters-adapters)
+  - [7. Reverse Proxy & K8s Integrations](#7-production-deployment--proxy-integrations-deploy-docsintegrationsmd)
+- [Detection Signals & Action Matrix](#detection-signals--action-matrix)
+- [CLI Reference & Admin Endpoints](#cli-reference--admin-endpoints)
+- [DoS & Connection-Exhaustion Resilience](#dos--connection-exhaustion-resilience)
+- [Synthetic Lab Benchmarks](#synthetic-lab-benchmarks-labbenchpy)
+- [Roadmap](#roadmap)
+- [Responsible Use, Contributing & License](#responsible-use--security)
+
+---
+
+## Documentation Map
+
+Full multi-page documentation (EN & RU) is hosted live at **[provenhuman.fyi/docs](https://provenhuman.fyi/docs)** (running behind AI GuardKit itself):
+
+| Topic | Online Docs | Repository Guide / Templates |
+|---|---|---|
+| **Install & Production Deploy** (Binary, Docker, `systemd`, `doctor`) | [Install](https://provenhuman.fyi/docs/install) · [Deploy](https://provenhuman.fyi/docs/deploy) | [`deploy/systemd/`](deploy/systemd/guardkit.service) · [`deploy/helm/`](deploy/helm/guardkit/) |
+| **Reverse Proxies & Edge** (NGINX, Caddy, Traefik, Envoy, K8s) | [Proxy Integrations](https://provenhuman.fyi/docs/proxies) | [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) · [`deploy/`](deploy/) |
+| **Self-Hosted LLM Gateway** (Ollama / vLLM, DLP, token quotas) | [LLM Gateway](https://provenhuman.fyi/docs/llm-gateway) | `guardkit init --preset llm-gateway` |
+| **MCP Security Gateway & OAuth 2.1** (RFC 9728 / 8707, rug-pull pins) | [MCP Gateway](https://provenhuman.fyi/docs/mcp-gateway) | `guardkit init --preset mcp-gateway` |
+| **Consent, AIPREF, RSL XML, Web Bot Auth & x402** | [Consent & x402](https://provenhuman.fyi/docs/consent-x402) | `guardkit init --preset publisher` |
+| **Java / Spring Boot 3 Companion** | [Java Guide](https://provenhuman.fyi/docs/java) | [`adapters/java/README.md`](adapters/java/README.md) |
+| **Node.js (Express & Fastify) Companion** | [Node.js Guide](https://provenhuman.fyi/docs/node) | [`adapters/node/README.md`](adapters/node/README.md) |
+| **Python (FastAPI / Django / Flask) & Rust (Axum)** | [Python & Rust Guide](https://provenhuman.fyi/docs/python-rust) | [`adapters/python/README.md`](adapters/python/README.md) · [`crates/guardkit-axum`](crates/guardkit-axum) |
+| **Observability, OTLP, Redis Sync, Threat Feed & DoS** | [Operations Guide](https://provenhuman.fyi/docs/operations) | [`deploy/grafana/guardkit-dashboard.json`](deploy/grafana/guardkit-dashboard.json) |
 
 ---
 
@@ -71,8 +112,9 @@ Most anti-scraper tools cover only a single layer:
 | [`guardkit-core`](crates/guardkit-core) | Pure-Rust, I/O-free detection engine: FoxIO JA4 parser & classifier, allowlists (IP/CIDR/path/UA), scoring matrix, PoW, `HtmlStreamInjector`, signed zero-width watermark codec, deterministic AI labyrinth, cross-surface state & Prometheus/JSON metrics. |
 | [`guardkit-proxy`](crates/guardkit-proxy) | Standalone `guardkit` reverse proxy (`hyper 1.x`, `tokio`, `rustls` + `tokio-rustls`) with streaming HTML injection, admin/observability server, atomic `--state-file` persistence, and `--decode-watermark` CLI. |
 | [`guardkit-axum`](crates/guardkit-axum) | Tower/Axum middleware adapter for embedding `guardkit-core` directly inside Rust web services. |
-| [`adapters/python`](adapters/python/guardkit_adapter.py) | Zero-dependency Python adapters for WSGI/Flask (`GuardKitWSGI`), Django (`GuardKitDjangoMiddleware`), and ASGI/FastAPI (`GuardKitASGI`). |
-| [`adapters/node`](adapters/node/index.js) | Zero-dependency Node.js adapters for Express (`expressMiddleware`) and Fastify (`fastifyHook`). |
+| [`adapters/java`](adapters/java/README.md) | Zero-dependency `guardkit-java-core` + `guardkit-spring-boot-starter` (`X-Guard-Origin-Token`, `GuardContext`, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, sidecar manifests). |
+| [`adapters/node`](adapters/node/README.md) | Zero-dependency Node.js adapters for Express (`expressMiddleware`) and Fastify (`fastifyHook`). |
+| [`adapters/python`](adapters/python/README.md) | Zero-dependency Python adapters for WSGI/Flask (`GuardKitWSGI`), Django (`GuardKitDjangoMiddleware`), and ASGI/FastAPI (`GuardKitASGI`). |
 
 ---
 
@@ -154,9 +196,9 @@ curl -X POST http://127.0.0.1:9090/decode --data-binary @leaked.txt
 
 ### 6. Language Companion Adapters (`adapters/`)
 
-- **Java / Spring Boot 3:** [`adapters/java/`](adapters/java/) — zero-dependency `guardkit-java-core` + auto-configured `guardkit-spring-boot-starter` (`X-Guard-Origin-Token` constant-time verification, sanitized `GuardContext` injection, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, plus Docker Compose & Kubernetes sidecar templates under [`adapters/java/examples/spring-boot-sidecar/`](adapters/java/examples/spring-boot-sidecar/))
-- **Python (WSGI / Django / ASGI):** [`adapters/python/`](adapters/python/)
-- **Node.js (Express / Fastify):** [`adapters/node/`](adapters/node/)
+- **Java / Spring Boot 3:** [`adapters/java/README.md`](adapters/java/README.md) — zero-dependency `guardkit-java-core` + auto-configured `guardkit-spring-boot-starter` (`X-Guard-Origin-Token` constant-time verification, sanitized `GuardContext` injection, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, plus Docker Compose & Kubernetes sidecar templates under [`adapters/java/examples/spring-boot-sidecar/`](adapters/java/examples/spring-boot-sidecar/))
+- **Node.js (Express / Fastify):** [`adapters/node/README.md`](adapters/node/README.md) (`expressMiddleware`, `fastifyHook`, `parseGuardHeaders`, `X-Guard-Origin-Token` isolation)
+- **Python (FastAPI / Django / Flask):** [`adapters/python/README.md`](adapters/python/README.md) (`GuardKitASGI`, `GuardKitDjangoMiddleware`, `GuardKitWSGI`)
 
 ### 7. Production Deployment & Proxy Integrations (`deploy/`, [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md))
 
@@ -301,7 +343,10 @@ Upcoming work (consent & AI usage notice layer, HTTPS upstream, MCP `2026-07-28`
 - [x] **IETF RFC 9421 Web Bot Auth:** Standard `Signature-Agent` / `Signature-Input` / `Signature` Ed25519 verification + RFC 7517/8037 JWKS directories & RFC 7638 thumbprints
 - [x] **HTTP 402 / x402 Paywall:** Pay-Per-Crawl `Crawler-Price` + x402 v2 `PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE` + prepaid operator credits
 - [x] **MCP Security Gateway (OWASP MCP Top 10):** Streamable HTTP JSON-RPC 2.0 `tools/call` allowlists/quotas + `tools/list` SHA-256 rug-pull pinning & Tool Poisoning / BiDi / Unicode-Tag heuristics
-- [x] **Production Observability & Hardening:** Authenticated admin API (`--admin-token` / `GUARDKIT_ADMIN_TOKEN`), W3C `traceparent` + `X-Request-Id`, `GET /readyz`, `GET /traces`, `POST /reload`, `--log-json`, graceful `Ctrl+C` state flush, canonical path forwarding, bounded request body streaming, and multi-platform GitHub Release workflow
+- [x] **Production Observability & Hardening:** Authenticated admin API (`--admin-token` / `GUARDKIT_ADMIN_TOKEN`), W3C `traceparent` + `X-Request-Id`, `GET /readyz`, `GET /traces`, `POST /reload`, `POST /reload-tls`, `--log-json`, `guardkit doctor`, `--strict`, zero-dep OTLP/HTTP export (`--otlp-endpoint`), and zero-dep Redis/Valkey sync (`--redis-url`)
+- [x] **Publisher Opt-Out, Consent & Compliance:** AIPREF `Content-Usage`, W3C TDMRep, RSL (`/.well-known/rsl.xml`), robots.txt Content Signals, accessible no-JS Dual-Channel Consent, and verifiable `/compliance/report` + `/consent/evidence`
+- [x] **Self-Hosted LLM Gateway & MCP OAuth 2.1:** `llm-gateway` preset for Ollama/vLLM (API keys, model allowlists, token quotas, prompt DLP `block`/`redact`, injection filter, SSE streaming) + MCP OAuth 2.1 Resource Server (RFC 9728/8707 + strict anti-token-passthrough)
+- [x] **JA4H, Memory-Hard PoW & Signed Threat Feeds:** FoxIO `JA4H` header-order fingerprinting, TLS/session-bound memory-hard PoW (`pow_memory_kib` + `pow_bind_tls`), Ed25519-signed hot-reloadable Threat Feeds (`POST /feed`), and `lab/eval_suite.py` adversarial/benign evaluation harness
 
 ---
 
