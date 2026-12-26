@@ -177,8 +177,27 @@ pub fn is_recon_probe_path(path: &str) -> bool {
     })
 }
 
+fn deserialize_opt_u64_nonneg<'de, D>(de: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<i64>::deserialize(de)?;
+    Ok(opt.and_then(|v| if v >= 0 { Some(v as u64) } else { None }))
+}
+
+fn deserialize_opt_u32_nonneg<'de, D>(de: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<i64>::deserialize(de)?;
+    Ok(opt.and_then(|v| u32::try_from(v).ok()))
+}
+
 /// Behavioral telemetry sent by the JS beacon shim to detect headless / automated browsers
 /// and cross-check client elapsed/rAF timing against independent server clocks.
+///
+/// Missing fields, JSON `null`, and negative sentinels (e.g. `-1` when an API is unavailable)
+/// decode to `None` (unobserved), strictly distinct from an explicitly measured `Some(0)`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct BeaconTelemetry {
@@ -191,10 +210,10 @@ pub struct BeaconTelemetry {
     #[serde(alias = "zs")]
     pub zero_screen: bool,
     /// Client-measured elapsed milliseconds across rAF frames (`performance.now()`).
-    #[serde(alias = "el")]
+    #[serde(alias = "el", deserialize_with = "deserialize_opt_u64_nonneg")]
     pub client_elapsed_ms: Option<u64>,
     /// Number of `requestAnimationFrame` ticks observed during measurement.
-    #[serde(alias = "rf")]
+    #[serde(alias = "rf", deserialize_with = "deserialize_opt_u32_nonneg")]
     pub raf_frames: Option<u32>,
     /// True when `document.hidden === true` (exempts rAF throttling from false positives).
     #[serde(alias = "hd")]
@@ -2620,5 +2639,41 @@ mod tests {
             path: Some("/"),
         });
         assert!(!v3.unknowns.contains(&"js_unobserved"));
+    }
+
+    #[test]
+    fn beacon_telemetry_distinguishes_missing_negative_sentinel_and_zero() {
+        // 1) Missing or null fields -> None (unobserved)
+        let null_tel: BeaconTelemetry = serde_json::from_str(r#"{"el":null,"rf":null}"#).unwrap();
+        assert_eq!(null_tel.client_elapsed_ms, None);
+        assert_eq!(null_tel.raf_frames, None);
+        assert!(!null_tel.has_measurements());
+        assert!(!null_tel.has_clock_contradiction(Some(500)));
+
+        // 2) Negative sentinels (-1 for unavailable browser APIs) -> None, never coerced to 0
+        let neg_tel: BeaconTelemetry = serde_json::from_str(r#"{"el":-1,"rf":-1}"#).unwrap();
+        assert_eq!(neg_tel.client_elapsed_ms, None);
+        assert_eq!(neg_tel.raf_frames, None);
+        assert!(!neg_tel.has_measurements());
+        assert!(!neg_tel.has_clock_contradiction(Some(500)));
+
+        // 3) Partial API availability: negative sentinel on one field preserves other measurements
+        let partial_tel: BeaconTelemetry =
+            serde_json::from_str(r#"{"el":-1,"rf":0,"wd":true}"#).unwrap();
+        assert_eq!(partial_tel.client_elapsed_ms, None);
+        assert_eq!(partial_tel.raf_frames, Some(0));
+        assert!(partial_tel.webdriver);
+        assert!(partial_tel.has_measurements());
+        assert!(partial_tel.is_automated());
+        // With el=None (unavailable), rf=0 alone does not trigger clock_contradiction
+        assert!(!partial_tel.has_clock_contradiction(Some(500)));
+
+        // 4) Explicitly measured zero frames with >=200ms elapsed IS distinct from None
+        let zero_tel: BeaconTelemetry =
+            serde_json::from_str(r#"{"el":250,"rf":0,"hd":false}"#).unwrap();
+        assert_eq!(zero_tel.client_elapsed_ms, Some(250));
+        assert_eq!(zero_tel.raf_frames, Some(0));
+        assert!(zero_tel.has_measurements());
+        assert!(zero_tel.has_clock_contradiction(Some(250)));
     }
 }
