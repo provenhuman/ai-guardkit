@@ -220,7 +220,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 ```
 
 **Upstream & response telemetry headers** (client-supplied `X-Guard-*` headers are stripped on ingress across both HTTP and MCP routes so clients cannot spoof them; paths are canonically normalized before routing and forwarding):
-- `X-Guard-Origin-Token` (when `proxy.origin_token` is set), `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-JA4H`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Purpose`, `X-Guard-Mcp-Tool`, `X-Guard-Shadow`, `X-Guard-Unknowns`, `X-Forwarded-For`
+- `X-Guard-Origin-Token` (when `proxy.origin_token` is set), `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-JA4H`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Purpose`, `X-Guard-Mcp-Tool`, `X-Guard-OAuth-Sub`, `X-Guard-OAuth-Client`, `X-Guard-OAuth-Scopes`, `X-Guard-OAuth-Issuer`, `X-Guard-Shadow`, `X-Guard-Unknowns`, `X-Forwarded-For`
 - `traceparent` (W3C Trace Context propagated/minted) and `X-Request-Id` on every request and response
 
 **Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network; protect with `--admin-token` or `GUARDKIT_ADMIN_TOKEN` via `Authorization: Bearer <token>` or `X-Admin-Token: <token>`):

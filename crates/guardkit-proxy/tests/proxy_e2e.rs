@@ -2863,3 +2863,205 @@ async fn ja4h_forwarding_and_signed_hot_reloadable_threat_feed_work_e2e() {
     assert_eq!(traces[0].ja4h.as_deref(), Some(observed_ja4h.as_str()));
     assert!(traces[0].signals.iter().any(|s| s == "threat_feed_hit"));
 }
+
+#[tokio::test]
+async fn mcp_oauth21_resource_server_enforces_audience_scopes_and_forbids_passthrough() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::mcp_oauth::mint_ed25519_jwt;
+
+    let (pk, sk) = generate_keypair();
+
+    // Header-echoing mock MCP upstream to verify Authorization stripping & X-Guard-OAuth-* forwarding
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let mut hdrs = serde_json::Map::new();
+                            for (k, v) in req.headers() {
+                                if let Ok(s) = v.to_str() {
+                                    hdrs.insert(k.as_str().to_string(), serde_json::json!(s));
+                                }
+                            }
+                            let _ = req.into_body().collect().await;
+                            let body = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": { "seen_headers": hdrs }
+                            })
+                            .to_string();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.allowlist.paths.push("/mcp".into());
+    cfg.mcp.enabled = true;
+    cfg.mcp.require_verified_agent = true;
+    cfg.mcp.oauth.enabled = true;
+    cfg.mcp.oauth.resource_uri = "https://mcp.example.com/mcp".into();
+    cfg.mcp.oauth.authorization_servers = vec!["https://auth.example.com".into()];
+    cfg.mcp.oauth.required_scopes = vec!["mcp:tools".into()];
+    cfg.mcp
+        .oauth
+        .tool_scopes
+        .insert("write_db".into(), vec!["mcp:write".into()]);
+    cfg.mcp.oauth.ed25519_keys.insert("idp-1".into(), pk);
+    cfg.mcp.oauth.forbid_token_passthrough = true;
+
+    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    // 1) RFC 9728 Protected Resource Metadata discovery
+    let r_meta = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/.well-known/oauth-protected-resource"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_meta.status(), StatusCode::OK);
+    let meta: serde_json::Value =
+        serde_json::from_slice(&r_meta.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(meta["resource"], "https://mcp.example.com/mcp");
+    assert_eq!(meta["authorization_servers"][0], "https://auth.example.com");
+
+    let call_read = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_docs","arguments":{}}}"#;
+    let call_write = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_db","arguments":{}}}"#;
+
+    // 2) Missing Bearer token -> 401 with WWW-Authenticate resource_metadata
+    let r_unauth = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(call_read)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+    let www = r_unauth
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(www.contains("https://mcp.example.com/.well-known/oauth-protected-resource"));
+
+    // 3) Wrong audience token -> 401 audience_mismatch
+    let now = guardkit_core::now_s();
+    let wrong_aud_jwt = mint_ed25519_jwt(
+        Some("idp-1"),
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "sub": "alice",
+            "aud": "https://other-server.example.com/mcp",
+            "scope": "mcp:tools",
+            "exp": now + 600,
+        }),
+        &sk,
+    )
+    .unwrap();
+    let r_aud = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::AUTHORIZATION, format!("Bearer {wrong_aud_jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(call_read)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_aud.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r_aud.headers().get("x-guard-reason").unwrap(),
+        "audience_mismatch"
+    );
+
+    // 4) Valid EdDSA JWT with `mcp:tools` (without `mcp:write`):
+    //    - `write_db` -> 403 insufficient_scope
+    //    - `read_docs` -> 200 OK, Authorization STRIPPED, X-Guard-OAuth-* forwarded!
+    let valid_jwt = mint_ed25519_jwt(
+        Some("idp-1"),
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "sub": "alice-42",
+            "client_id": "mcp-cli",
+            "aud": "https://mcp.example.com/mcp",
+            "scope": "mcp:tools",
+            "exp": now + 600,
+        }),
+        &sk,
+    )
+    .unwrap();
+
+    let r_write = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(call_write)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_write.status(), StatusCode::FORBIDDEN);
+    assert!(r_write
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("insufficient_scope"));
+
+    let r_read = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::AUTHORIZATION, format!("Bearer {valid_jwt}"))
+                .header("x-guard-oauth-sub", "spoofed-admin")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(call_read)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_read.status(), StatusCode::OK);
+    let echoed: serde_json::Value =
+        serde_json::from_slice(&r_read.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let seen = &echoed["result"]["seen_headers"];
+    assert!(
+        seen.get("authorization").is_none(),
+        "anti-token-passthrough MUST strip Authorization before upstream MCP server"
+    );
+    assert_eq!(seen["x-guard-oauth-sub"], "alice-42");
+    assert_eq!(seen["x-guard-oauth-client"], "mcp-cli");
+    assert_eq!(seen["x-guard-oauth-scopes"], "mcp:tools");
+    assert_eq!(seen["x-guard-agent"], "oauth:alice-42");
+}

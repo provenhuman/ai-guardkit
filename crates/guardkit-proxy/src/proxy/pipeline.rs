@@ -116,6 +116,24 @@ pub(crate) async fn handle(
         );
     }
 
+    // --- 1.05) MCP OAuth 2.1 Protected Resource Metadata (RFC 9728) ---
+    if method == hyper::Method::GET
+        && cfg.mcp.enabled
+        && cfg.mcp.oauth.enabled
+        && (norm_path == "/.well-known/oauth-protected-resource"
+            || norm_path.starts_with("/.well-known/oauth-protected-resource/"))
+    {
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "public, max-age=300")
+            .body(full_body(
+                guardkit_core::mcp_oauth::render_protected_resource_metadata(&cfg.mcp.oauth),
+            ))
+            .unwrap();
+        return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
+    }
+
     // --- 1.1) W3C TDMRep (`/.well-known/tdmrep.json`) & Content Signals (`/robots.txt`) ---
     if method == hyper::Method::GET && cfg.consent.is_enabled() {
         if norm_path == "/.well-known/tdmrep.json" && cfg.consent.tdm_reservation {
@@ -616,7 +634,63 @@ pub(crate) async fn handle(
         return attach_response_headers(early, &trace_id, &traceparent, &cfg.consent);
     }
 
-    // --- 2.5) MCP Security Gateway inspection (OWASP MCP Top 10) ---
+    // --- 2.5) MCP Security Gateway inspection (OWASP MCP Top 10 + OAuth 2.1 Resource Server) ---
+    let mut mcp_get_oauth_principal: Option<guardkit_core::mcp_oauth::OAuthPrincipal> = None;
+    if cfg.mcp.oauth.enabled
+        && method != hyper::Method::POST
+        && guardkit_core::mcp::McpInspector::matches_path(&cfg.mcp, &norm_path)
+    {
+        let auth_hdr = headers.get("authorization").map(String::as_str);
+        match guardkit_core::mcp_oauth::verify_bearer_token(&cfg.mcp.oauth, auth_hdr) {
+            guardkit_core::mcp_oauth::McpOAuthOutcome::Disabled => {}
+            guardkit_core::mcp_oauth::McpOAuthOutcome::Verified(p) => {
+                mcp_get_oauth_principal = Some(p);
+            }
+            guardkit_core::mcp_oauth::McpOAuthOutcome::Unauthorized {
+                error,
+                description,
+                www_authenticate,
+            } => {
+                if !shadow_mode {
+                    let body = serde_json::json!({
+                        "error": error,
+                        "error_description": description,
+                    })
+                    .to_string();
+                    let resp = Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .header(header::WWW_AUTHENTICATE, www_authenticate)
+                        .header("x-guard-reason", description)
+                        .body(full_body(body))
+                        .unwrap();
+                    return attach_trace_headers(resp, &trace_id, &traceparent);
+                }
+            }
+            guardkit_core::mcp_oauth::McpOAuthOutcome::InsufficientScope {
+                required,
+                www_authenticate,
+            } => {
+                if !shadow_mode {
+                    let body = serde_json::json!({
+                        "error": "insufficient_scope",
+                        "scope": required,
+                    })
+                    .to_string();
+                    let resp = Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .header(header::WWW_AUTHENTICATE, www_authenticate)
+                        .header("x-guard-reason", "insufficient_scope")
+                        .body(full_body(body))
+                        .unwrap();
+                    return attach_trace_headers(resp, &trace_id, &traceparent);
+                }
+            }
+        }
+    }
     if method == hyper::Method::POST
         && guardkit_core::mcp::McpInspector::matches_path(&cfg.mcp, &norm_path)
     {
@@ -691,6 +765,30 @@ pub(crate) async fn handle(
             );
         }
     };
+    if let Some(ref principal) = mcp_get_oauth_principal {
+        if cfg.mcp.oauth.forbid_token_passthrough {
+            upstream_req.headers_mut().remove(header::AUTHORIZATION);
+        }
+        if !principal.sub.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&principal.sub) {
+                upstream_req
+                    .headers_mut()
+                    .insert(HeaderName::from_static("x-guard-oauth-sub"), v);
+            }
+        }
+        if !principal.scopes.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&principal.scopes.join(" ")) {
+                upstream_req
+                    .headers_mut()
+                    .insert(HeaderName::from_static("x-guard-oauth-scopes"), v);
+            }
+        }
+        if let Ok(v) = HeaderValue::from_str(&principal.agent_label()) {
+            upstream_req
+                .headers_mut()
+                .insert(HeaderName::from_static("x-guard-agent"), v);
+        }
+    }
     if is_ws {
         upstream_req
             .headers_mut()

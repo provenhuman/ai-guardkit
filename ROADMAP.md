@@ -86,7 +86,7 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [ ] **M** Versioned protocol adapters (MCP versions, Web Bot Auth draft revisions) plus conformance tests against official test vectors.
 - [x] **M** Fetch and cache Web Bot Auth JWKS directories from `Signature-Agent` automatically, with SSRF protection. Support Signature Agent Card _(draft)_.
 - [x] **M** Real x402 facilitator adapter (`/verify`, `/settle`) for on-chain settlement. Switch self-hosted receipts to standard HMAC-SHA256.
-- [ ] **M** MCP OAuth 2.1 resource-server mode: validate token audience and forbid token passthrough.
+- [x] **M** MCP OAuth 2.1 resource-server mode: RFC 9728 `/.well-known/oauth-protected-resource`, EdDSA/HS256 JWT validation with strict RFC 8707 `aud`/`iss`/`exp`/scope & per-tool scope enforcement, and default-on anti-token-passthrough (`Authorization` stripped before upstream).
 - [x] **M** Differentiated AI usage policy: `train`, `ai-input`, `search`, and `user-triggered` instead of a single score axis. Verify vendor bots (GPTBot / OAI-SearchBot / ChatGPT-User, ClaudeBot / Claude-SearchBot / Claude-User, Google-Extended) by published IP ranges, reverse DNS, or Web Bot Auth.
 - [x] **S** WebSocket `Upgrade` pass-through.
 

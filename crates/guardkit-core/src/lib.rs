@@ -10,6 +10,7 @@ pub mod ja4h;
 pub mod labyrinth;
 pub mod mandate;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod obs;
 pub mod paywall;
 pub mod ratelimit;

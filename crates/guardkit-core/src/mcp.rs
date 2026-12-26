@@ -75,6 +75,8 @@ pub struct McpCfg {
     pub enforce_header_consistency: bool,
     /// Maximum JSON-RPC request/response body size inspected (default: 256 KiB).
     pub max_body_bytes: usize,
+    /// Optional MCP OAuth 2.1 Resource Server enforcement (RFC 9728 / RFC 8707 + anti-token-passthrough).
+    pub oauth: crate::mcp_oauth::McpOAuthCfg,
 }
 
 impl Default for McpCfg {
@@ -92,6 +94,7 @@ impl Default for McpCfg {
             max_calls_per_ip: 100,
             enforce_header_consistency: true,
             max_body_bytes: 256 * 1024,
+            oauth: crate::mcp_oauth::McpOAuthCfg::default(),
         }
     }
 }

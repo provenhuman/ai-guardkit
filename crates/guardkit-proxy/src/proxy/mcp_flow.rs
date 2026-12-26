@@ -57,13 +57,84 @@ pub(crate) async fn handle_mcp_request(
         .and_then(|v| v.to_str().ok());
     let mcp_name_hdr = parts.headers.get("mcp-name").and_then(|v| v.to_str().ok());
 
+    // MCP OAuth 2.1 Resource Server verification (RFC 9728 / RFC 8707 audience & scope enforcement)
+    let mut oauth_principal: Option<guardkit_core::mcp_oauth::OAuthPrincipal> = None;
     let mut shadowed_block = false;
+    if cfg.mcp.oauth.enabled {
+        let auth_hdr = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        match guardkit_core::mcp_oauth::verify_bearer_token(&cfg.mcp.oauth, auth_hdr) {
+            guardkit_core::mcp_oauth::McpOAuthOutcome::Disabled => {}
+            guardkit_core::mcp_oauth::McpOAuthOutcome::Verified(p) => {
+                oauth_principal = Some(p);
+            }
+            guardkit_core::mcp_oauth::McpOAuthOutcome::Unauthorized {
+                error,
+                description,
+                www_authenticate,
+            } => {
+                shadowed_block = true;
+                if !shadow_mode {
+                    let body = serde_json::json!({
+                        "error": error,
+                        "error_description": description,
+                    })
+                    .to_string();
+                    return (
+                        Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .header(header::WWW_AUTHENTICATE, www_authenticate)
+                            .header("x-guard-reason", description)
+                            .body(full_body(body))
+                            .unwrap(),
+                        None,
+                        true,
+                    );
+                }
+            }
+            guardkit_core::mcp_oauth::McpOAuthOutcome::InsufficientScope {
+                required,
+                www_authenticate,
+            } => {
+                shadowed_block = true;
+                if !shadow_mode {
+                    let body = serde_json::json!({
+                        "error": "insufficient_scope",
+                        "scope": required,
+                    })
+                    .to_string();
+                    return (
+                        Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .header(header::WWW_AUTHENTICATE, www_authenticate)
+                            .header("x-guard-reason", "insufficient_scope")
+                            .body(full_body(body))
+                            .unwrap(),
+                        None,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    let effective_agent_owned: Option<String> = verified_agent
+        .map(str::to_string)
+        .or_else(|| oauth_principal.as_ref().map(|p| p.agent_label()));
+    let effective_agent = effective_agent_owned.as_deref();
+
     let (rpc_method, rpc_id, tool_name) = match h.core.inspect_mcp_request_ex(
         &path,
         &req_bytes,
         &verdict.session_id,
         Some(client_ip_str),
-        verified_agent,
+        effective_agent,
         mcp_method_hdr,
         mcp_name_hdr,
     ) {
@@ -106,6 +177,35 @@ pub(crate) async fn handle_mcp_request(
         }
     };
 
+    // Per-tool OAuth 2.1 scope check (`mcp.oauth.tool_scopes`)
+    if let (Some(ref principal), Some(ref tool)) = (&oauth_principal, &tool_name) {
+        if let Err((required, www_authenticate)) =
+            guardkit_core::mcp_oauth::check_tool_scopes(&cfg.mcp.oauth, principal, tool)
+        {
+            shadowed_block = true;
+            if !shadow_mode {
+                let body = serde_json::json!({
+                    "error": "insufficient_scope",
+                    "scope": required,
+                    "tool": tool,
+                })
+                .to_string();
+                return (
+                    Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .header(header::WWW_AUTHENTICATE, www_authenticate)
+                        .header("x-guard-reason", "insufficient_tool_scope")
+                        .body(full_body(body))
+                        .unwrap(),
+                    tool_name,
+                    true,
+                );
+            }
+        }
+    }
+
     // Rebuild upstream request with buffered JSON-RPC payload and normalized path
     let target_str = match parts.uri.query() {
         Some(q) => format!("{}{path}?{q}", h.upstream),
@@ -144,6 +244,15 @@ pub(crate) async fn handle_mcp_request(
     up_parts.headers.remove("x-guard-purpose");
     up_parts.headers.remove("x-guard-mcp-tool");
     up_parts.headers.remove("x-guard-origin-token");
+    up_parts.headers.remove("x-guard-oauth-sub");
+    up_parts.headers.remove("x-guard-oauth-client");
+    up_parts.headers.remove("x-guard-oauth-scopes");
+    up_parts.headers.remove("x-guard-oauth-issuer");
+    // Anti-token-passthrough (MCP Authorization Spec): strip client's OAuth Authorization token
+    // before forwarding to upstream MCP server so it cannot be replayed against downstream APIs.
+    if cfg.mcp.oauth.enabled && cfg.mcp.oauth.forbid_token_passthrough {
+        up_parts.headers.remove(header::AUTHORIZATION);
+    }
     for hname in &cfg.proxy.strip_untrusted_headers {
         let trimmed = hname.trim();
         if !trimmed.is_empty() {
@@ -229,11 +338,41 @@ pub(crate) async fn handle_mcp_request(
             .headers
             .insert(HeaderName::from_static("x-forwarded-for"), v);
     }
-    if let Some(agent) = verified_agent {
+    if let Some(agent) = effective_agent {
         if let Ok(v) = HeaderValue::from_str(agent) {
             up_parts
                 .headers
                 .insert(HeaderName::from_static("x-guard-agent"), v);
+        }
+    }
+    if let Some(ref principal) = oauth_principal {
+        if !principal.sub.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&principal.sub) {
+                up_parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-oauth-sub"), v);
+            }
+        }
+        if let Some(ref cid) = principal.client_id {
+            if let Ok(v) = HeaderValue::from_str(cid) {
+                up_parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-oauth-client"), v);
+            }
+        }
+        if !principal.scopes.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&principal.scopes.join(" ")) {
+                up_parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-oauth-scopes"), v);
+            }
+        }
+        if let Some(ref iss) = principal.issuer {
+            if let Ok(v) = HeaderValue::from_str(iss) {
+                up_parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-oauth-issuer"), v);
+            }
         }
     }
     if let Some(payer) = paid_payer {
