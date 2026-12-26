@@ -70,6 +70,23 @@ pub struct ProxyCfg {
     pub http2_max_concurrent_streams: u32,
     /// Graceful drain deadline on SIGTERM/Ctrl+C before exiting (seconds).
     pub drain_timeout_s: u64,
+    /// Optional CIDR/IP allowlist of trusted reverse proxies allowed to set `X-Forwarded-For` / `X-Real-IP`
+    /// when `--trust-proxy` is enabled. When non-empty, proxy headers from any other peer IP are ignored.
+    pub trusted_proxy_cidrs: Vec<String>,
+    /// Optional shared secret attached as `X-Guard-Origin-Token` on upstream requests so origins can
+    /// reject direct traffic that bypassed GuardKit.
+    pub origin_token: Option<String>,
+    /// Untrusted internal framework headers stripped from inbound client requests before forwarding
+    /// upstream (defends upstreams against e.g. Next.js CVE-2025-29927 `x-middleware-subrequest`).
+    #[serde(default = "default_strip_untrusted_headers")]
+    pub strip_untrusted_headers: Vec<String>,
+}
+fn default_strip_untrusted_headers() -> Vec<String> {
+    vec![
+        "x-middleware-subrequest".into(),
+        "x-original-url".into(),
+        "x-rewrite-url".into(),
+    ]
 }
 impl Default for ProxyCfg {
     fn default() -> Self {
@@ -80,6 +97,9 @@ impl Default for ProxyCfg {
             http1_header_read_timeout_ms: 10_000,
             http2_max_concurrent_streams: 128,
             drain_timeout_s: 15,
+            trusted_proxy_cidrs: Vec::new(),
+            origin_token: None,
+            strip_untrusted_headers: default_strip_untrusted_headers(),
         }
     }
 }
@@ -132,6 +152,8 @@ pub struct SignalWeights {
     pub consent_misrepresentation: u32,
     #[serde(default = "d30")]
     pub nav_velocity_linear: u32,
+    #[serde(default = "d50")]
+    pub recon_probe: u32,
 }
 fn d25() -> u32 { 25 }
 fn d15() -> u32 { 15 }
@@ -160,6 +182,7 @@ impl Default for SignalWeights {
             clock_skew_js: 35,
             consent_misrepresentation: 55,
             nav_velocity_linear: 30,
+            recon_probe: 50,
         }
     }
 }

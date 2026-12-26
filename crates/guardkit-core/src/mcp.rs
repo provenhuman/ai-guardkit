@@ -64,6 +64,9 @@ pub struct McpCfg {
     pub pin_tool_definitions: bool,
     /// Scan `tools/list` descriptions for hidden prompt-injection / invisible Unicode smuggling.
     pub scan_tool_poisoning: bool,
+    /// Scan `tools/call` string arguments for path traversal (`../`, null bytes) and shell command injection
+    /// / exec-flag smuggling (`CVE-2025-6514`, `CVE-2025-53109`, `CVE-2026-83816`).
+    pub scan_tool_arguments: bool,
     /// Maximum `tools/call` invocations per session (0 = unlimited).
     pub max_calls_per_session: u64,
     /// Maximum `tools/call` invocations per client IP or verified agent (0 = unlimited; cannot be reset by cookie rotation).
@@ -84,6 +87,7 @@ impl Default for McpCfg {
             require_verified_agent: false,
             pin_tool_definitions: true,
             scan_tool_poisoning: true,
+            scan_tool_arguments: true,
             max_calls_per_session: 100,
             max_calls_per_ip: 100,
             enforce_header_consistency: true,
@@ -296,6 +300,18 @@ impl McpInspector {
                             rpc_id,
                             tool_name,
                             reason: "invisible_unicode_in_tool_args",
+                            quota_exceeded: false,
+                        };
+                    }
+                }
+            }
+            if cfg.scan_tool_arguments {
+                if let Some(args) = parsed.get("params").and_then(|p| p.get("arguments")) {
+                    if let Some(reason) = scan_tool_arg_value(args, 0) {
+                        return McpRequestOutcome::Block {
+                            rpc_id,
+                            tool_name,
+                            reason,
                             quota_exceeded: false,
                         };
                     }
@@ -552,6 +568,81 @@ fn has_invisible_smuggling(s: &str) -> bool {
     })
 }
 
+/// Recursively scan MCP `tools/call` arguments for path traversal (`CVE-2025-53109`)
+/// and shell command-injection / exec-flag smuggling (`CVE-2025-6514`, `CVE-2026-83816`).
+fn scan_tool_arg_value(val: &Value, depth: usize) -> Option<&'static str> {
+    if depth > 16 {
+        return Some("mcp_arg_depth_exceeded");
+    }
+    match val {
+        Value::String(s) => scan_tool_arg_str(s),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(r) = scan_tool_arg_value(item, depth + 1) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        Value::Object(map) => {
+            for (_, v) in map {
+                if let Some(r) = scan_tool_arg_value(v, depth + 1) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn scan_tool_arg_str(s: &str) -> Option<&'static str> {
+    if s.contains('\0') {
+        return Some("mcp_arg_path_traversal");
+    }
+    let low = s.to_ascii_lowercase();
+    if low.contains("../")
+        || low.contains("..\\")
+        || low.ends_with("/..")
+        || low.ends_with("\\..")
+        || low == ".."
+        || low.contains("%2e%2e")
+        || low.contains("..%2f")
+        || low.contains("..%5c")
+    {
+        return Some("mcp_arg_path_traversal");
+    }
+    const SHELL_PATTERNS: &[&str] = &[
+        "$(",
+        "`",
+        "&&",
+        "||",
+        "; sh",
+        ";sh ",
+        "| sh",
+        "|sh ",
+        "; bash",
+        "| bash",
+        "; curl ",
+        "| curl ",
+        "; wget ",
+        "; powershell",
+        "; cmd ",
+        " --exec ",
+        " --exec=",
+        " -exec ",
+        " --pre=",
+    ];
+    if low.starts_with("--exec")
+        || low.starts_with("-exec ")
+        || low.starts_with("--pre=")
+        || SHELL_PATTERNS.iter().any(|p| low.contains(p))
+    {
+        return Some("mcp_arg_command_injection");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,5 +812,23 @@ mod tests {
                 reason: "tool_description_prompt_injection",
             }
         );
+
+        // 6) MCP tools/call argument scanner blocks path traversal (CVE-2025-53109) & command injection (CVE-2025-6514 / CVE-2026-83816)
+        let mut ins2 = McpInspector::new();
+        let trav_req = br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search_docs","arguments":{"path":"../../etc/passwd"}}}"#;
+        assert!(matches!(
+            ins2.inspect_request(&cfg, trav_req, "s1", None),
+            McpRequestOutcome::Block { reason: "mcp_arg_path_traversal", .. }
+        ));
+        let cmd_req = br#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"search_docs","arguments":{"q":"test $(cat /etc/shadow)"}}}"#;
+        assert!(matches!(
+            ins2.inspect_request(&cfg, cmd_req, "s1", None),
+            McpRequestOutcome::Block { reason: "mcp_arg_command_injection", .. }
+        ));
+        let exec_flag_req = br#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search_docs","arguments":{"flags":["--exec","sh -c id"]}}}"#;
+        assert!(matches!(
+            ins2.inspect_request(&cfg, exec_flag_req, "s1", None),
+            McpRequestOutcome::Block { reason: "mcp_arg_command_injection", .. }
+        ));
     }
 }

@@ -532,8 +532,13 @@ pub(crate) fn client_ip(
     headers: &HashMap<String, String>,
     peer: SocketAddr,
     trust_proxy: bool,
+    trusted_proxy_cidrs: &[String],
 ) -> String {
-    if trust_proxy {
+    let peer_str = peer.ip().to_string();
+    let trusted_peer = trust_proxy
+        && (trusted_proxy_cidrs.is_empty()
+            || guardkit_core::allowlist::ip_matches_any(&peer_str, trusted_proxy_cidrs));
+    if trusted_peer {
         if let Some(v) = headers.get("x-real-ip") {
             let s = v.trim();
             if !s.is_empty() {
@@ -546,7 +551,7 @@ pub(crate) fn client_ip(
             }
         }
     }
-    peer.ip().to_string()
+    peer_str
 }
 
 pub(crate) fn attach_response_headers(

@@ -10,7 +10,10 @@ use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 
-use super::forward::{build_upstream_request, is_injectable_html, is_websocket_upgrade, strip_hop_by_hop};
+use super::forward::{
+    build_upstream_request, is_injectable_html, is_websocket_upgrade, strip_hop_by_hop,
+    strip_protected_upstream_cookies, validate_ingress_framing,
+};
 use super::mcp_flow::handle_mcp_request;
 use super::paywall_flow::{evaluate_paywall, PaywallDecision};
 use super::routes::{challenge_response, consent_interstitial_response, try_guard_route};
@@ -48,14 +51,46 @@ pub(crate) async fn handle(
         hyper::Version::HTTP_10 => "http/1.0",
         _ => "http/1.1",
     };
+    let cfg = h.core.config();
+    let shadow_mode = cfg.is_shadow();
+    let prefix = cfg.honeypot_prefix();
     let headers = headers_map(req.headers());
     let (trace_id, span_id, traceparent) =
         guardkit_core::obs::parse_or_new_traceparent(headers.get("traceparent").map(String::as_str));
     let ua = headers.get("user-agent").cloned().unwrap_or_default();
-    let ip = client_ip(&headers, peer, h.trust_proxy_headers);
-    let cfg = h.core.config();
-    let shadow_mode = cfg.is_shadow();
-    let prefix = cfg.honeypot_prefix();
+    let ip = client_ip(&headers, peer, h.trust_proxy_headers, &cfg.proxy.trusted_proxy_cidrs);
+
+    // --- 0) Strict ingress framing anti-smuggling validation (CVE-2026-2835 / CVE-2026-2833 / h2c) ---
+    if let Err(reason) = validate_ingress_framing(req.version(), req.headers()) {
+        h.core.record_trace(guardkit_core::obs::TraceRecord {
+            trace_id: trace_id.clone(),
+            span_id,
+            ts_ms: started_ms,
+            duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+            method: method.to_string(),
+            path: norm_path,
+            status: 400,
+            client_ip: ip,
+            sid: String::new(),
+            proto: proto_label.to_string(),
+            ja4: tls_meta.map(|m| m.ja4.clone()),
+            score: 100,
+            action: "block".to_string(),
+            signals: vec![reason.to_string()],
+            agent: None,
+            payment: None,
+            mcp_tool: None,
+            unknowns: Vec::new(),
+        });
+        let resp = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("x-guard-reason", reason)
+            .body(full_body("Bad Request"))
+            .unwrap();
+        return attach_trace_headers(resp, &trace_id, &traceparent);
+    }
 
     // --- 1) guard routes (matched on normalized path) ---
     if let Some(subpath) = norm_path.strip_prefix(&prefix) {
@@ -618,6 +653,7 @@ pub(crate) async fn handle(
         &peer,
         tls_meta,
         &verdict,
+        &cfg.proxy,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -756,9 +792,10 @@ pub(crate) async fn handle(
         );
     }
 
-    // Strip hop-by-hop headers from upstream response
+    // Strip hop-by-hop headers & prevent compromised upstream from overwriting guard_sid/guard_consent cookies
     let (mut parts, body) = upstream_res.into_parts();
     strip_hop_by_hop(&mut parts.headers);
+    strip_protected_upstream_cookies(&mut parts.headers);
     if let Some(ref pay_resp) = payment_response_header {
         if let Ok(v) = HeaderValue::from_str(pay_resp) {
             parts

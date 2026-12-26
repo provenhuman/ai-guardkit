@@ -2318,3 +2318,122 @@ async fn proxy_review_regressions_spoofed_ua_block_shadow_mode_and_x402_purpose(
     assert_ne!(r_sh_mcp.status(), StatusCode::FORBIDDEN);
     assert_eq!(sh_core.stats_snapshot().mcp_calls_blocked, 1);
 }
+
+#[tokio::test]
+async fn proxy_cve_hardening_smuggling_headers_cookies_and_recon_probe() {
+    // Custom upstream that echoes headers & attempts to overwrite guard_sid/guard_consent cookies
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let hdrs: std::collections::BTreeMap<String, String> = req
+                        .headers()
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.to_str()
+                                .ok()
+                                .map(|s| (k.as_str().to_string(), s.to_string()))
+                        })
+                        .collect();
+                    let body = serde_json::to_string(&hdrs).unwrap();
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::SET_COOKIE, "app_sess=ok123; Path=/")
+                        .header(header::SET_COOKIE, "guard_sid=forged_by_upstream; Path=/")
+                        .header(header::SET_COOKIE, "guard_consent=forged_by_upstream; Path=/")
+                        .body(Full::new(Bytes::from(body)))
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(resp)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.proxy.origin_token = Some("origin-shared-secret-99".into());
+    let (proxy_addr, _core) = spawn_proxy(up_addr, Some(cfg)).await;
+    let client = http_client();
+
+    // 1) h2c upgrade smuggling (CVE-2026-2833 / h2csmuggler) -> 400 Bad Request
+    let r_h2c = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::CONNECTION, "Upgrade, HTTP2-Settings")
+                .header(header::UPGRADE, "h2c")
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_h2c.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        r_h2c.headers().get("x-guard-reason").unwrap().to_str().unwrap(),
+        "smuggling_h2c_upgrade"
+    );
+
+    // 2) CVE-2026-26365 (Connection: authorization, cookie) + CVE-2025-29927 (x-middleware-subrequest)
+    //    + X-Guard-Origin-Token injection + upstream Set-Cookie isolation
+    let r_ok = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/api"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::CONNECTION, "authorization, cookie, x-drop-hop")
+                .header(header::AUTHORIZATION, "Bearer client-token")
+                .header(header::COOKIE, "app=1")
+                .header("x-drop-hop", "should-be-stripped")
+                .header("x-middleware-subrequest", "middleware:middleware")
+                .header("x-guard-origin-token", "attacker-forged")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    // Upstream must NOT overwrite guard_sid / guard_consent, while app_sess passes through
+    let set_cookies: Vec<String> = r_ok
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    assert!(set_cookies.iter().any(|c| c.starts_with("app_sess=ok123")));
+    assert!(!set_cookies.iter().any(|c| c.to_ascii_lowercase().starts_with("guard_sid=")));
+    assert!(!set_cookies.iter().any(|c| c.to_ascii_lowercase().starts_with("guard_consent=")));
+
+    let echoed: serde_json::Value =
+        serde_json::from_slice(&r_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(echoed["authorization"], "Bearer client-token");
+    assert_eq!(echoed["cookie"], "app=1");
+    assert!(echoed.get("x-drop-hop").is_none());
+    assert!(echoed.get("x-middleware-subrequest").is_none());
+    assert_eq!(echoed["x-guard-origin-token"], "origin-shared-secret-99");
+
+    // 3) Sensitive recon probe (`/.env` with fuzzer UA `ffuf/2.1`) immediately escalates to block/trap/challenge!
+    let r_recon = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/.env"))
+                .header(header::USER_AGENT, "Fuzz Faster U Fool v2.1.0 ffuf")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_recon.status(), StatusCode::FORBIDDEN);
+}

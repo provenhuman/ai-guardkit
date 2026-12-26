@@ -1,13 +1,132 @@
-//! Upstream HTTP request normalization, hop-by-hop header stripping, WebSocket & HTML checks.
+//! Upstream HTTP request normalization, anti-smuggling validation, hop-by-hop header stripping,
+//! protected upstream cookie isolation, WebSocket & HTML checks.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
+use guardkit_core::config::ProxyCfg;
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
-use hyper::{Request, Uri};
+use hyper::{Request, Uri, Version};
 
 use super::ConnTlsMeta;
+
+/// End-to-end headers that a client MUST NEVER be allowed to strip by naming them inside
+/// `Connection: ...` (mitigates Hop-by-Hop Header Abuse / CVE-2026-26365).
+const PROTECTED_END_TO_END: &[&str] = &[
+    "content-length",
+    "host",
+    "cookie",
+    "authorization",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-real-ip",
+    "origin",
+    "referer",
+    "user-agent",
+    "content-type",
+    "accept",
+    "accept-language",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "sec-fetch-dest",
+];
+
+/// Validate inbound HTTP framing before security evaluation or upstream downgrade
+/// (mitigates CL.TE / TE.CL / H2C / HTTP/1.0 smuggling — CVE-2026-2835, CVE-2026-2833).
+pub(crate) fn validate_ingress_framing(
+    version: Version,
+    headers: &HeaderMap,
+) -> Result<(), &'static str> {
+    let cl_vals: Vec<&HeaderValue> = headers.get_all(header::CONTENT_LENGTH).iter().collect();
+    let te_vals: Vec<&HeaderValue> = headers.get_all(header::TRANSFER_ENCODING).iter().collect();
+
+    if !cl_vals.is_empty() && !te_vals.is_empty() {
+        return Err("smuggling_cl_and_te");
+    }
+
+    if !cl_vals.is_empty() {
+        let mut canonical: Option<u64> = None;
+        for v in &cl_vals {
+            let Ok(s) = v.to_str() else {
+                return Err("smuggling_invalid_cl");
+            };
+            // Reject comma-separated conflicting Content-Length values as well
+            for part in s.split(',') {
+                let p = part.trim();
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("smuggling_invalid_cl");
+                }
+                let Ok(n) = p.parse::<u64>() else {
+                    return Err("smuggling_invalid_cl");
+                };
+                match canonical {
+                    None => canonical = Some(n),
+                    Some(prev) if prev != n => return Err("smuggling_conflicting_cl"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if !te_vals.is_empty() {
+        if version == Version::HTTP_10 || version == Version::HTTP_2 || version == Version::HTTP_3 {
+            return Err("smuggling_disallowed_te");
+        }
+        if te_vals.len() > 1 {
+            return Err("smuggling_multiple_te");
+        }
+        let Ok(s) = te_vals[0].to_str() else {
+            return Err("smuggling_invalid_te");
+        };
+        if !s.trim().eq_ignore_ascii_case("chunked") {
+            return Err("smuggling_invalid_te");
+        }
+    }
+
+    for up in headers.get_all(header::UPGRADE) {
+        if let Ok(s) = up.to_str() {
+            if s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("h2c"))
+            {
+                return Err("smuggling_h2c_upgrade");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Remove any upstream `Set-Cookie` headers attempting to overwrite GuardKit's own signed cookies
+/// (`guard_sid` or `guard_consent`) so a compromised upstream app cannot forge or reset proxy state.
+pub(crate) fn strip_protected_upstream_cookies(headers: &mut HeaderMap) {
+    let mut kept: Vec<HeaderValue> = Vec::new();
+    let mut removed_any = false;
+    for val in headers.get_all(header::SET_COOKIE) {
+        let is_protected = val
+            .to_str()
+            .ok()
+            .and_then(|s| s.split(';').next())
+            .and_then(|kv| kv.split('=').next())
+            .map(|name| {
+                let n = name.trim();
+                n.eq_ignore_ascii_case("guard_sid") || n.eq_ignore_ascii_case("guard_consent")
+            })
+            .unwrap_or(false);
+        if is_protected {
+            removed_any = true;
+        } else {
+            kept.push(val.clone());
+        }
+    }
+    if removed_any {
+        headers.remove(header::SET_COOKIE);
+        for v in kept {
+            headers.append(header::SET_COOKIE, v);
+        }
+    }
+}
 
 pub(crate) fn build_upstream_request(
     req: Request<Incoming>,
@@ -16,6 +135,7 @@ pub(crate) fn build_upstream_request(
     peer: &SocketAddr,
     tls_meta: Option<&ConnTlsMeta>,
     verdict: &guardkit_core::Verdict,
+    proxy_cfg: &ProxyCfg,
 ) -> Result<Request<Incoming>, String> {
     let (mut parts, body) = req.into_parts();
     // Forward the exact canonical normalized path that GuardKit inspected/authorized
@@ -31,7 +151,7 @@ pub(crate) fn build_upstream_request(
     strip_hop_by_hop(&mut parts.headers);
     parts.headers.remove(header::HOST);
 
-    // Strip client-supplied guard telemetry headers before setting authoritative ones
+    // Strip client-supplied guard telemetry & untrusted internal framework headers (e.g. CVE-2025-29927)
     parts.headers.remove("x-guard-ja4");
     parts.headers.remove("x-guard-tls-browser");
     parts.headers.remove("x-guard-score");
@@ -42,6 +162,25 @@ pub(crate) fn build_upstream_request(
     parts.headers.remove("x-guard-payment");
     parts.headers.remove("x-guard-shadow");
     parts.headers.remove("x-guard-purpose");
+    parts.headers.remove("x-guard-origin-token");
+    for hname in &proxy_cfg.strip_untrusted_headers {
+        let trimmed = hname.trim();
+        if !trimmed.is_empty() {
+            if let Ok(hn) = HeaderName::from_bytes(trimmed.as_bytes()) {
+                parts.headers.remove(hn);
+            }
+        }
+    }
+    if let Some(ref tok) = proxy_cfg.origin_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(trimmed) {
+                parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-origin-token"), v);
+            }
+        }
+    }
 
     let proto_label = match parts.version {
         hyper::Version::HTTP_2 => "h2",
@@ -175,6 +314,9 @@ pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
         headers.remove(*name);
     }
     for name in extra {
+        if PROTECTED_END_TO_END.contains(&name.as_str()) {
+            continue;
+        }
         if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
             headers.remove(hn);
         }
@@ -230,5 +372,84 @@ mod tests {
             .filter_map(|v| v.to_str().ok())
             .collect();
         assert_eq!(vals, vec!["a=1; b=2; c=3"]);
+    }
+
+    #[test]
+    fn hop_by_hop_cannot_strip_protected_end_to_end_headers() {
+        // CVE-2026-26365 regression: client lists Cookie/Authorization/Content-Length/XFF in Connection
+        let mut hm = HeaderMap::new();
+        hm.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, cookie, authorization, content-length, x-forwarded-for, x-custom-hop"),
+        );
+        hm.insert(header::COOKIE, HeaderValue::from_static("guard_sid=abc"));
+        hm.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+        hm.insert(header::CONTENT_LENGTH, HeaderValue::from_static("42"));
+        hm.insert(HeaderName::from_static("x-forwarded-for"), HeaderValue::from_static("1.2.3.4"));
+        hm.insert(HeaderName::from_static("x-custom-hop"), HeaderValue::from_static("drop-me"));
+
+        strip_hop_by_hop(&mut hm);
+
+        assert!(hm.contains_key(header::COOKIE));
+        assert!(hm.contains_key(header::AUTHORIZATION));
+        assert!(hm.contains_key(header::CONTENT_LENGTH));
+        assert!(hm.contains_key("x-forwarded-for"));
+        assert!(!hm.contains_key("x-custom-hop"));
+        assert!(!hm.contains_key(header::CONNECTION));
+    }
+
+    #[test]
+    fn ingress_framing_rejects_smuggling_patterns() {
+        // CL + TE -> reject
+        let mut cl_te = HeaderMap::new();
+        cl_te.insert(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        cl_te.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert_eq!(
+            validate_ingress_framing(Version::HTTP_11, &cl_te),
+            Err("smuggling_cl_and_te")
+        );
+
+        // Conflicting CL -> reject
+        let mut bad_cl = HeaderMap::new();
+        bad_cl.append(header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        bad_cl.append(header::CONTENT_LENGTH, HeaderValue::from_static("20"));
+        assert_eq!(
+            validate_ingress_framing(Version::HTTP_11, &bad_cl),
+            Err("smuggling_conflicting_cl")
+        );
+
+        // HTTP/1.0 + TE -> reject (CVE-2026-2835)
+        let mut h10_te = HeaderMap::new();
+        h10_te.insert(header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert_eq!(
+            validate_ingress_framing(Version::HTTP_10, &h10_te),
+            Err("smuggling_disallowed_te")
+        );
+
+        // Upgrade: h2c -> reject (h2csmuggler / CVE-2026-2833)
+        let mut h2c = HeaderMap::new();
+        h2c.insert(header::UPGRADE, HeaderValue::from_static("h2c"));
+        assert_eq!(
+            validate_ingress_framing(Version::HTTP_11, &h2c),
+            Err("smuggling_h2c_upgrade")
+        );
+
+        // Clean HTTP/1.1 chunked -> ok
+        assert_eq!(validate_ingress_framing(Version::HTTP_11, &h10_te), Ok(()));
+    }
+
+    #[test]
+    fn upstream_cannot_overwrite_guardkit_cookies() {
+        let mut hm = HeaderMap::new();
+        hm.append(header::SET_COOKIE, HeaderValue::from_static("session=app_ok; Path=/"));
+        hm.append(header::SET_COOKIE, HeaderValue::from_static("guard_sid=forged; Path=/"));
+        hm.append(header::SET_COOKIE, HeaderValue::from_static("GUARD_CONSENT=forged; Path=/"));
+        strip_protected_upstream_cookies(&mut hm);
+        let vals: Vec<&str> = hm
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(vals, vec!["session=app_ok; Path=/"]);
     }
 }

@@ -7,8 +7,10 @@ fn usage_text() -> &'static str {
     "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]\n\
      \x20               [--tls-cert PEM --tls-key PEM] [--upstream-ca PEM]\n\
      \x20               [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH]\n\
-     \x20               [--log-json] [--shadow] [--trust-proxy] [--strict-secrets]\n\
+     \x20               [--log-json] [--shadow] [--trust-proxy] [--strict-secrets] [--strict]\n\
      \x20      guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]\n\
+     \x20      guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]\n\
+     \x20                      [--tls-cert PEM --tls-key PEM] [--trust-proxy]\n\
      \x20      guardkit --decode-watermark TEXT [--config PATH]\n\
      \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
      \x20      guardkit --keygen\n\
@@ -28,6 +30,7 @@ fn usage_text() -> &'static str {
      \x20 --shadow                    Observe-only mode: score, log, and trace without blocking/challenging/trapping\n\
      \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
      \x20 --strict-secrets            Refuse to start on non-loopback interfaces with default crypto secrets (or env GUARDKIT_STRICT_SECRETS=1)\n\
+     \x20 --strict                    Fail-closed production preflight (implies --strict-secrets + blocks root, world-readable keys/config, public unauth admin; or env GUARDKIT_STRICT=1)\n\
      \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
      \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries\n\
      \x20 --keygen                    Generate a fresh Ed25519 keypair (JSON) for agent mandates\n\
@@ -84,6 +87,72 @@ fn main() {
         return;
     }
 
+    // Subcommand: `guardkit doctor [--config PATH] ...`
+    if args.get(1).map(String::as_str) == Some("doctor") {
+        let mut d_listen = "0.0.0.0:443".to_string();
+        let mut d_upstream = "http://127.0.0.1:3000".to_string();
+        let mut d_config: Option<String> = None;
+        let mut d_tls_cert: Option<String> = None;
+        let mut d_tls_key: Option<String> = None;
+        let mut d_admin: Option<String> = None;
+        let mut d_admin_token: Option<String> = std::env::var("GUARDKIT_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let mut d_trust_proxy = false;
+        let mut it = args.into_iter().skip(2);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--listen" => d_listen = it.next().unwrap_or_else(|| std::process::exit(2)),
+                "--upstream" => d_upstream = it.next().unwrap_or_else(|| std::process::exit(2)),
+                "--config" => d_config = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--tls-cert" => d_tls_cert = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--tls-key" => d_tls_key = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--admin-listen" => d_admin = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--admin-token" => d_admin_token = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--trust-proxy" => d_trust_proxy = true,
+                "-h" | "--help" => {
+                    println!("Usage: guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR] [--admin-token TOK] [--tls-cert PEM --tls-key PEM] [--trust-proxy]");
+                    return;
+                }
+                other => {
+                    eprintln!("error: unknown doctor argument: {other}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let cfg = d_config
+            .as_deref()
+            .map(|p| {
+                let txt = std::fs::read_to_string(p).unwrap_or_else(|e| {
+                    eprintln!("error: failed to read config '{p}': {e}");
+                    std::process::exit(2);
+                });
+                guardkit_core::Config::try_from_json(&txt).unwrap_or_else(|e| {
+                    eprintln!("error: invalid JSON in config '{p}': {e}");
+                    std::process::exit(2);
+                })
+            })
+            .unwrap_or_default();
+        let checks = guardkit_proxy::doctor::run_checks(
+            &cfg,
+            &guardkit_proxy::doctor::DoctorInput {
+                listen: &d_listen,
+                upstream: &d_upstream,
+                config_path: d_config.as_deref(),
+                tls_cert: d_tls_cert.as_deref(),
+                tls_key: d_tls_key.as_deref(),
+                admin_listen: d_admin.as_deref(),
+                admin_token_set: d_admin_token.is_some(),
+                trust_proxy: d_trust_proxy,
+            },
+        );
+        guardkit_proxy::doctor::print_report(&checks);
+        if guardkit_proxy::doctor::has_failures(&checks) {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let mut listen = "0.0.0.0:8080".to_string();
     let mut upstream = "http://127.0.0.1:3000".to_string();
     let mut upstream_ca: Option<String> = None;
@@ -99,6 +168,9 @@ fn main() {
     let mut shadow = false;
     let mut trust_proxy = false;
     let mut strict_secrets = std::env::var("GUARDKIT_STRICT_SECRETS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut strict_env = std::env::var("GUARDKIT_STRICT")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let mut decode_text: Option<String> = None;
@@ -167,6 +239,10 @@ fn main() {
             "--shadow" => shadow = true,
             "--trust-proxy" => trust_proxy = true,
             "--strict-secrets" => strict_secrets = true,
+            "--strict" => {
+                strict_env = true;
+                strict_secrets = true;
+            }
             "--decode-watermark" => {
                 decode_text = Some(it.next().unwrap_or_else(|| {
                     eprintln!("error: --decode-watermark requires a value");
@@ -306,19 +382,39 @@ fn main() {
         std::process::exit(2);
     });
 
-    if !addr.ip().is_loopback() {
-        let default_secrets = core.config().default_secret_warnings();
-        if !default_secrets.is_empty() {
-            let joined = default_secrets.join(", ");
-            if strict_secrets {
-                eprintln!(
-                    "error: refusing to bind public address {addr} with built-in default secrets: {joined} (override them in --config)"
-                );
-                std::process::exit(2);
-            } else {
-                eprintln!(
-                    "SECURITY WARNING: binding non-loopback address {addr} with default secrets: {joined} (override in --config or pass --strict-secrets to enforce)"
-                );
+    if !addr.ip().is_loopback() || strict_env {
+        let checks = guardkit_proxy::doctor::run_checks(
+            &core.config(),
+            &guardkit_proxy::doctor::DoctorInput {
+                listen: &listen,
+                upstream: &upstream,
+                config_path: config.as_deref(),
+                tls_cert: tls_cert.as_deref(),
+                tls_key: tls_key.as_deref(),
+                admin_listen: admin_listen.as_deref(),
+                admin_token_set: admin_token.is_some(),
+                trust_proxy,
+            },
+        );
+        if strict_env && guardkit_proxy::doctor::has_failures(&checks) {
+            guardkit_proxy::doctor::print_report(&checks);
+            eprintln!("error: --strict preflight failed; resolve [FAIL] findings above before starting");
+            std::process::exit(2);
+        }
+        if !addr.ip().is_loopback() {
+            let default_secrets = core.config().default_secret_warnings();
+            if !default_secrets.is_empty() {
+                let joined = default_secrets.join(", ");
+                if strict_secrets {
+                    eprintln!(
+                        "error: refusing to bind public address {addr} with built-in default secrets: {joined} (override them in --config)"
+                    );
+                    std::process::exit(2);
+                } else {
+                    eprintln!(
+                        "SECURITY WARNING: binding non-loopback address {addr} with default secrets: {joined} (override in --config or pass --strict-secrets to enforce)"
+                    );
+                }
             }
         }
     }

@@ -1,3 +1,4 @@
+pub mod doctor;
 pub mod proxy;
 pub mod upstream;
 pub mod wba_fetch;

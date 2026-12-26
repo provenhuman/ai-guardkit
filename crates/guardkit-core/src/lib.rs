@@ -122,7 +122,55 @@ const UA_PATTERNS: &[&str] = &[
     "bot",
     "httpie",
     "wget/",
+    "nuclei",
+    "ffuf",
+    "feroxbuster",
+    "dirsearch",
+    "sqlmap",
+    "nikto",
+    "wpscan",
+    "gobuster",
+    "zgrab",
+    "httpx",
 ];
+
+/// High-confidence vulnerability scanner / fuzzer paths (ffuf, nuclei, wpscan, dirsearch, CT scanners).
+const RECON_PROBE_PREFIXES: &[&str] = &[
+    "/.env",
+    "/.git/",
+    "/.git",
+    "/.svn/",
+    "/.hg/",
+    "/.aws/",
+    "/.ssh/",
+    "/wp-login.php",
+    "/wp-admin",
+    "/wp-includes/",
+    "/xmlrpc.php",
+    "/phpinfo.php",
+    "/phpmyadmin",
+    "/etc/passwd",
+    "/actuator/env",
+    "/actuator/heapdump",
+    "/server-status",
+    "/cgi-bin/",
+    "/wlwmanifest.xml",
+];
+
+/// Returns true when a normalized path targets a classic credential/CMS/config recon probe.
+pub fn is_recon_probe_path(path: &str) -> bool {
+    let norm = obs::normalize_path(path).to_ascii_lowercase();
+    RECON_PROBE_PREFIXES.iter().any(|p| {
+        if p.ends_with('/') {
+            norm.starts_with(p)
+        } else {
+            norm == *p
+                || norm.starts_with(&format!("{p}."))
+                || norm.starts_with(&format!("{p}/"))
+                || norm.ends_with(p)
+        }
+    })
+}
 
 /// Behavioral telemetry sent by the JS beacon shim to detect headless / automated browsers
 /// and cross-check client elapsed/rAF timing against independent server clocks.
@@ -1451,6 +1499,12 @@ impl GuardCore {
             sig.push(Signal {
                 name: "ua_suspicious",
                 weight: w.ua_suspicious,
+            });
+        }
+        if w.recon_probe > 0 && ctx.path.is_some_and(is_recon_probe_path) {
+            sig.push(Signal {
+                name: "recon_probe",
+                weight: w.recon_probe,
             });
         }
         if !ctx
