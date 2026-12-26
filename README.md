@@ -199,8 +199,10 @@ Requests matching `allowlist` (`ips` / IPv4 & IPv6 CIDRs, `paths` / prefix globs
 Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
                 [--tls-cert PEM --tls-key PEM] [--upstream-ca PEM]
                 [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH]
-                [--log-json] [--shadow] [--trust-proxy] [--strict-secrets]
+                [--log-json] [--shadow] [--trust-proxy] [--strict-secrets] [--strict]
        guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]
+       guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]
+                       [--tls-cert PEM --tls-key PEM] [--trust-proxy]
        guardkit --decode-watermark TEXT [--config PATH]
        guardkit --decode-watermark-file PATH [--config PATH]
        guardkit --keygen
@@ -231,14 +233,14 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 
 ---
 
-## Benchmark Results (`lab/bench.py`)
+## Synthetic Lab Benchmarks (`lab/bench.py`)
 
-Measured locally against `target_app.py` + `guardkit` (`lab/guard.json`):
+Measured locally against `target_app.py` + `guardkit` (`lab/guard.json`) using **programmatic synthetic client profiles** (smoke/regression metrics, not an empirical real-user false-positive rate study):
 
-| Profile | Reqs | Result | p50 | p95 | Notes |
+| Synthetic Profile | Reqs | Lab Result | p50 | p95 | Notes |
 |---|---:|---|---:|---:|---|
-| `human_browser` | 5 | **FP 0% (0/5)** | 27.1 ms | 104.6 ms | Normal Chrome headers |
-| `allowlisted_path` | 5 | **Pass 5/5 (FP 0%)** | 14.2 ms | 26.1 ms | `/healthz` with `curl` UA |
+| `human_browser` | 5 | **Pass 5/5 (0/5 flagged)** | 27.1 ms | 104.6 ms | Programmatic Chrome-like headers (synthetic profile, not real-user FPR) |
+| `allowlisted_path` | 5 | **Pass 5/5 (0/5 flagged)** | 14.2 ms | 26.1 ms | `/healthz` with `curl` UA |
 | `plain_curl` | 5 | **Det 100% (5/5)** | 1.7 ms | 1.8 ms | PoW solve 13.1 ms + redeem verified |
 | `pow_unanswered_flood` | 40 | **Issued 40/40** | 11.4 ms | 21.1 ms | Server issuance cost (0 solved) |
 | `headless_webdriver` | 5 | **Det 100% (5/5)** | 229.7 ms | 306.0 ms | JS beacon `wd=true` → tarpit |

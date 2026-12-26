@@ -27,6 +27,9 @@ pub struct Session {
     pub cross_surface_hits: u32,    // probe/beacon/labyrinth token used from a different session/IP (G6)
     pub consent_granted_s: u64,     // unix seconds when visitor explicitly confirmed human consent
     pub recent_paths: Vec<(u64, String)>, // (ts_ms, content path) for agentic navigation velocity detection
+    pub js_beacon_seen: bool,       // true when any /__ghp/beacon request arrived for this session
+    pub js_telemetry_seen: bool,    // true only when structured JS BeaconTelemetry measurements were received
+    pub last_bot_evidence_s: u64,   // unix seconds of latest hard bot-only evidence (labyrinth/webdriver/cross-surface)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

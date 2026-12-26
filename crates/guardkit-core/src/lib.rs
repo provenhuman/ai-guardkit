@@ -1084,6 +1084,7 @@ impl GuardCore {
             record_hit_bounded(st, tok, ts_ms);
             if is_cross {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
             }
         }
         if is_cross {
@@ -1091,6 +1092,7 @@ impl GuardCore {
                 let st = Self::touch3(&mut s, &orig);
                 record_hit_bounded(st, tok, ts_ms);
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
             }
         }
         s.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
@@ -1132,6 +1134,10 @@ impl GuardCore {
 
         {
             let st = Self::touch3(&mut g, sid);
+            st.js_beacon_seen = true;
+            if telemetry.is_some() {
+                st.js_telemetry_seen = true;
+            }
             for t in tokens {
                 if !t.is_empty() && !st.beacons.iter().any(|b| b == t) {
                     push_bounded(&mut st.beacons, t.clone(), MAX_TOKENS_PER_SESSION);
@@ -1139,17 +1145,23 @@ impl GuardCore {
             }
             if automated {
                 st.automated_js = true;
+                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
             }
             if clock_contradiction {
                 st.clock_skew_js = true;
             }
             if !cross_origins.is_empty() {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
             }
         }
 
         for (orig, tok) in cross_origins {
             let st = Self::touch3(&mut g, &orig);
+            st.js_beacon_seen = true;
+            if telemetry.is_some() {
+                st.js_telemetry_seen = true;
+            }
             if !st.beacons.iter().any(|b| b == &tok) {
                 push_bounded(&mut st.beacons, tok, MAX_TOKENS_PER_SESSION);
             }
@@ -1160,6 +1172,7 @@ impl GuardCore {
                 st.clock_skew_js = true;
             }
             st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+            st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
         }
 
         g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
@@ -1177,6 +1190,7 @@ impl GuardCore {
         let hits = {
             let st = Self::touch3(&mut g, sid);
             st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
+            st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
             if is_cross {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
             }
@@ -1187,6 +1201,7 @@ impl GuardCore {
                 let st = Self::touch3(&mut g, &orig);
                 st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
             }
         }
         g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
@@ -1238,6 +1253,9 @@ impl GuardCore {
                         cur.cross_surface_hits = cur.cross_surface_hits.max(inc.cross_surface_hits);
                         cur.automated_js |= inc.automated_js;
                         cur.clock_skew_js |= inc.clock_skew_js;
+                        cur.js_beacon_seen |= inc.js_beacon_seen;
+                        cur.js_telemetry_seen |= inc.js_telemetry_seen;
+                        cur.last_bot_evidence_s = cur.last_bot_evidence_s.max(inc.last_bot_evidence_s);
                         if cur.last_ja4.is_none() {
                             cur.last_ja4 = inc.last_ja4;
                         }
@@ -1549,7 +1567,8 @@ impl GuardCore {
             automated_js,
             clock_skew_js,
             cross_surface_tripped,
-            had_consent,
+            consent_granted_s,
+            last_bot_evidence_s,
             nav_velocity_tripped,
             ts_len,
             js_observed,
@@ -1559,7 +1578,8 @@ impl GuardCore {
             let mut auto_js = false;
             let mut clk_skew = false;
             let mut cross_tripped = false;
-            let mut consented = false;
+            let mut consented_s = 0u64;
+            let mut bot_ev_s = 0u64;
             let mut prev_ts_len = 0usize;
             let mut has_js_obs = false;
             if let Some(st) = g.sessions.get(&sid) {
@@ -1567,9 +1587,12 @@ impl GuardCore {
                 auto_js = st.automated_js;
                 clk_skew = st.clock_skew_js;
                 cross_tripped = st.cross_surface_hits > 0;
-                consented = st.consent_granted_s > 0;
+                consented_s = st.consent_granted_s;
+                bot_ev_s = st.last_bot_evidence_s;
                 prev_ts_len = st.ts.len();
-                has_js_obs = !st.beacons.is_empty() || !st.hits.is_empty();
+                // Only structured JS telemetry counts as JS observation; image probe fetches or
+                // empty beacons without measurements must leave `js_unobserved` visible.
+                has_js_obs = st.js_telemetry_seen;
                 if st.ts.len() >= 6 {
                     let recent = &st.ts[st.ts.len().saturating_sub(10)..];
                     let deltas: Vec<i64> = recent
@@ -1614,7 +1637,8 @@ impl GuardCore {
                 auto_js,
                 clk_skew,
                 cross_tripped,
-                consented,
+                consented_s,
+                bot_ev_s,
                 nav_tripped,
                 prev_ts_len,
                 has_js_obs,
@@ -1660,34 +1684,36 @@ impl GuardCore {
             });
         }
 
-        // Session explicitly confirmed "I am human" consent, then triggered bot-only evidence!
-        let cookie_consented = !had_consent
-            && consent::extract_consent_cookie(ctx.headers)
-                .and_then(|ck| {
-                    consent::verify_consent_cookie(
-                        ck,
-                        &cfg.consent.terms_hash(),
-                        cfg.consent.cookie_ttl_days,
-                        &sid,
-                        &cfg.store.session_secret,
-                    )
-                })
-                .is_some();
-        if (had_consent || cookie_consented)
-            && (probe_tripped
-                || labyrinth_tripped
-                || automated_js
-                || clock_skew_js
-                || cross_surface_tripped)
-        {
-            sig.push(Signal {
-                name: "consent_misrepresentation",
-                weight: w.consent_misrepresentation,
-            });
-            self.lock().stats.consent_misrepresented += 1;
+        // Session explicitly confirmed "I am human" consent, then triggered hard bot-only evidence
+        // AFTER consent was granted. Soft timing anomalies (`clock_skew_js`) are intentionally
+        // excluded so a single noisy rAF/clock frame never double-counts into an immediate block.
+        let effective_consent_s = if consent_granted_s > 0 {
+            Some(consent_granted_s)
+        } else {
+            consent::extract_consent_cookie(ctx.headers).and_then(|ck| {
+                consent::verify_consent_cookie(
+                    ck,
+                    &cfg.consent.terms_hash(),
+                    cfg.consent.cookie_ttl_days,
+                    &sid,
+                    &cfg.store.session_secret,
+                )
+            })
+        };
+        if let Some(c_ts) = effective_consent_s {
+            let probe_after_consent = probe_tripped && self.probe_evidence_since(&sid, c_ts);
+            let hard_bot_after_consent = (labyrinth_tripped || automated_js || cross_surface_tripped)
+                && last_bot_evidence_s >= c_ts;
+            if probe_after_consent || hard_bot_after_consent {
+                sig.push(Signal {
+                    name: "consent_misrepresentation",
+                    weight: w.consent_misrepresentation,
+                });
+                self.lock().stats.consent_misrepresented += 1;
+            }
         }
 
-        // Honest uncertainty tracking (Pixel methodology): explicitly note unobserved channels
+        // Honest uncertainty tracking: explicitly note unobserved channels
         let mut unknowns = Vec::new();
         if ctx.ja4.is_none() {
             unknowns.push("tls_unterminated");
@@ -1700,7 +1726,7 @@ impl GuardCore {
         }
 
         let score = sig.iter().map(|s| s.weight).sum::<u32>().min(100);
-        let action = self.action_for(score, &sid);
+        let (action, action_reason) = self.action_for_with_reason(score, &sid);
 
         let sig_names: Vec<String> = sig.iter().map(|s| s.name.to_string()).collect();
         {
@@ -1726,7 +1752,7 @@ impl GuardCore {
                 action,
                 sig_names,
                 None,
-                None,
+                action_reason.map(str::to_string),
             );
         }
 
@@ -1741,34 +1767,58 @@ impl GuardCore {
         }
     }
 
+    /// True if an un-beaconed probe hit occurred at or after `since_s` (unix seconds) and past grace.
+    fn probe_evidence_since(&self, sid: &str, since_s: u64) -> bool {
+        let cfg = self.config();
+        let now = now_ms();
+        let grace = cfg.evidence_grace_ms;
+        let g = self.lock();
+        let Some(st) = g.sessions.get(sid) else {
+            return false;
+        };
+        for (tok, ts_ms) in &st.hits {
+            if !st.beacons.iter().any(|b| b == tok)
+                && now.saturating_sub(*ts_ms) >= grace
+                && (*ts_ms / 1000) >= since_s
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn action_for(&self, score: u32, sid: &str) -> &'static str {
+        self.action_for_with_reason(score, sid).0
+    }
+
+    fn action_for_with_reason(&self, score: u32, sid: &str) -> (&'static str, Option<&'static str>) {
         let cfg = self.config();
         let th = &cfg.thresholds;
         let s = score.min(100);
         if s >= th.block {
-            return "block";
+            return ("block", None);
         }
         if s >= th.trap {
-            return "trap";
+            return ("trap", None);
         }
         if cfg.paywall.enabled && cfg.paywall.trigger_score.is_some_and(|t| s >= t) {
-            return "paywall";
+            return ("paywall", None);
         }
         if s >= th.challenge {
             if let Some(st) = self.lock().sessions.get(sid) {
                 if st.passed_until > now_s() {
-                    return "warn";
+                    return ("warn", Some("pow_grace_downgrade"));
                 }
             }
-            return "challenge";
+            return ("challenge", None);
         }
         if s >= th.tarpit {
-            return "tarpit";
+            return ("tarpit", None);
         }
         if s >= th.warn {
-            return "warn";
+            return ("warn", None);
         }
-        "allow"
+        ("allow", None)
     }
 }
 
@@ -2247,5 +2297,200 @@ mod tests {
         });
         assert!(v.signals.iter().any(|s| s.name == "clock_skew_js"));
         assert!(v.unknowns.contains(&"tls_unterminated"));
+    }
+
+    #[test]
+    fn replay_preserves_recon_probe_and_pow_grace_before_and_after_expiry() {
+        let mut cfg = Config::default();
+        cfg.mandates.audit_inspect_min_score = 1;
+        let core = GuardCore::new(Some(cfg.clone()));
+
+        // 1) Recon probe path (`/.env` -> 50 = tarpit) must replay identically under same config
+        let mut bh = HashMap::new();
+        bh.insert("accept-language".into(), "en-US".into());
+        bh.insert("sec-fetch-mode".into(), "navigate".into());
+        let v_recon = core.inspect(Ctx {
+            headers: &bh,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "10.1.2.3",
+            session: Some("ck:recon1"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            path: Some("/.env"),
+        });
+        assert_eq!(v_recon.score, 50);
+        assert_eq!(v_recon.action, "tarpit");
+
+        // 2) Active PoW grace downgrades challenge (score 60) -> warn and records pow_grace_downgrade
+        let tok = core.pow_issue("ck:grace1", "/");
+        let mut solved_nonce = None;
+        for n in 0..500_000u64 {
+            let ns = format!("{n:x}");
+            if sha256hex(&format!("{tok}{ns}")).starts_with("000") {
+                solved_nonce = Some(ns);
+                break;
+            }
+        }
+        assert!(core.pow_verify(&tok, solved_nonce.as_deref().unwrap()));
+
+        let empty_h = HashMap::new();
+        let v_during = core.inspect(Ctx {
+            headers: &empty_h,
+            method: "GET",
+            ua: "curl/8.4.0",
+            ip: "10.1.2.4",
+            session: Some("ck:grace1"),
+            ja3_browser: None,
+            ja4: None,
+            path: Some("/"),
+        });
+        assert_eq!(v_during.score, 60);
+        assert_eq!(v_during.action, "warn");
+
+        // 3) After grace expires, identical score produces challenge
+        {
+            let mut g = core.lock();
+            g.sessions.get_mut("ck:grace1").unwrap().passed_until = 1;
+        }
+        let v_after = core.inspect(Ctx {
+            headers: &empty_h,
+            method: "GET",
+            ua: "curl/8.4.0",
+            ip: "10.1.2.4",
+            session: Some("ck:grace1"),
+            ja3_browser: None,
+            ja4: None,
+            path: Some("/"),
+        });
+        assert_eq!(v_after.score, 60);
+        assert_eq!(v_after.action, "challenge");
+
+        // Replay under identical config must show 0 changes and 0 unreproducible rows
+        let diff = core.replay_policy(&cfg);
+        assert_eq!(diff.total_inspected, 3);
+        assert_eq!(diff.changed, 0);
+        assert_eq!(diff.unreproducible, 0);
+    }
+
+    #[test]
+    fn consent_misrepresentation_excludes_soft_clock_skew_and_respects_event_order() {
+        let core = GuardCore::new(None);
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+
+        // 1) Consented session with ONLY clock_skew_js (35) must NOT fire consent_misrepresentation (55 -> 90 block)
+        core.record_consent("ck:c_clk", "10.2.0.1", None, "Mozilla/5.0 Chrome/131.0", "en");
+        let skew_tel = BeaconTelemetry {
+            client_elapsed_ms: Some(400),
+            raf_frames: Some(0),
+            tab_hidden: false,
+            ..Default::default()
+        };
+        core.mark_beacon_with_telemetry("ck:c_clk", &["p1".into()], Some(&skew_tel));
+        let v_clk = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "10.2.0.1",
+            session: Some("ck:c_clk"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            path: Some("/"),
+        });
+        assert_eq!(v_clk.score, 35);
+        assert_eq!(v_clk.action, "warn");
+        assert!(!v_clk.signals.iter().any(|s| s.name == "consent_misrepresentation"));
+
+        // 2) Pre-consent bot evidence followed by later consent does NOT fire consent_misrepresentation
+        core.note_labyrinth_hit("ck:c_ord", "seed1");
+        {
+            let mut g = core.lock();
+            g.sessions.get_mut("ck:c_ord").unwrap().last_bot_evidence_s = 1000;
+            g.sessions.get_mut("ck:c_ord").unwrap().consent_granted_s = 2000;
+        }
+        let v_pre = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "10.2.0.2",
+            session: Some("ck:c_ord"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            path: Some("/"),
+        });
+        assert!(!v_pre.signals.iter().any(|s| s.name == "consent_misrepresentation"));
+
+        // 3) Hard bot evidence AFTER consent DOES fire consent_misrepresentation
+        core.note_labyrinth_hit("ck:c_ord", "seed2");
+        let v_post = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "10.2.0.2",
+            session: Some("ck:c_ord"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            path: Some("/"),
+        });
+        assert!(v_post.signals.iter().any(|s| s.name == "consent_misrepresentation"));
+        assert_eq!(v_post.action, "block");
+    }
+
+    #[test]
+    fn js_unobserved_separates_image_probe_empty_beacon_and_measured_telemetry() {
+        let core = GuardCore::new(None);
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+
+        // 1) Image probe hit alone (no JS beacon) -> js_unobserved MUST remain set
+        core.note_probe_hit("ck:js1", "tok1");
+        let v1 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "10.3.0.1",
+            session: Some("ck:js1"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            path: Some("/"),
+        });
+        assert!(v1.unknowns.contains(&"js_unobserved"));
+
+        // 2) Beacon token without telemetry payload -> js_unobserved STILL set
+        core.mark_beacon_with_telemetry("ck:js1", &["tok1".into()], None);
+        let v2 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "10.3.0.1",
+            session: Some("ck:js1"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            path: Some("/"),
+        });
+        assert!(v2.unknowns.contains(&"js_unobserved"));
+
+        // 3) Beacon with structured telemetry measurements -> js_unobserved clears
+        let ok_tel = BeaconTelemetry {
+            client_elapsed_ms: Some(120),
+            raf_frames: Some(7),
+            tab_hidden: false,
+            ..Default::default()
+        };
+        core.mark_beacon_with_telemetry("ck:js1", &["tok1".into()], Some(&ok_tel));
+        let v3 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "10.3.0.1",
+            session: Some("ck:js1"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            path: Some("/"),
+        });
+        assert!(!v3.unknowns.contains(&"js_unobserved"));
     }
 }

@@ -140,6 +140,8 @@ pub struct ReplayDiff {
     pub changed: usize,
     pub escalations: usize,
     pub downgrades: usize,
+    #[serde(default)]
+    pub unreproducible: usize,
     pub old_actions: HashMap<String, usize>,
     pub new_actions: HashMap<String, usize>,
 }
@@ -518,13 +520,15 @@ pub fn verify_audit_chain(rows: &[AuditRow], gate_pk_hex: &str) -> Result<usize,
     Ok(rows.len())
 }
 
-/// What-if policy replay (inspired by Pixel's `compare()`): re-evaluate recorded `"inspect"`
-/// audit rows against a candidate `Config` without side effects.
+/// What-if policy replay: re-evaluate recorded `"inspect"` audit rows against a candidate
+/// `Config` without side effects, honoring recorded PoW-grace downgrades and flagging rows
+/// with unknown/unreproducible signals.
 pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
     let mut total_inspected = 0usize;
     let mut changed = 0usize;
     let mut escalations = 0usize;
     let mut downgrades = 0usize;
+    let mut unreproducible = 0usize;
     let mut old_actions: HashMap<String, usize> = HashMap::new();
     let mut new_actions: HashMap<String, usize> = HashMap::new();
 
@@ -535,8 +539,12 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
         total_inspected += 1;
         *old_actions.entry(row.action.clone()).or_insert(0) += 1;
 
-        let new_score = score_signals(&row.signals, candidate);
-        let new_act = action_for_candidate(new_score, candidate);
+        let (new_score, has_unknown) = score_signals(&row.signals, candidate);
+        if has_unknown {
+            unreproducible += 1;
+        }
+        let pow_grace = row.reason.as_deref() == Some("pow_grace_downgrade");
+        let new_act = action_for_candidate(new_score, candidate, pow_grace);
         *new_actions.entry(new_act.to_string()).or_insert(0) += 1;
 
         if new_act != row.action {
@@ -556,20 +564,23 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
         changed,
         escalations,
         downgrades,
+        unreproducible,
         old_actions,
         new_actions,
     }
 }
 
-fn score_signals(signals: &[String], cfg: &Config) -> u32 {
+fn score_signals(signals: &[String], cfg: &Config) -> (u32, bool) {
     let w = &cfg.signals;
-    let sum: u32 = signals
-        .iter()
-        .map(|s| match s.as_str() {
+    let mut sum = 0u32;
+    let mut has_unknown = false;
+    for s in signals {
+        let weight = match s.as_str() {
             "ua_suspicious" => w.ua_suspicious,
             "missing_accept_language" => w.missing_accept_language,
             "no_sec_fetch" => w.no_sec_fetch,
             "ja3_mismatch" | "ja4_mismatch" => w.ja3_mismatch,
+            "recon_probe" => w.recon_probe,
             "uniform_jitter" => w.uniform_jitter,
             "probe_hit_no_beacon" => w.probe_hit_no_beacon,
             "labyrinth_hit" => w.labyrinth_hit,
@@ -578,13 +589,17 @@ fn score_signals(signals: &[String], cfg: &Config) -> u32 {
             "clock_skew_js" => w.clock_skew_js,
             "consent_misrepresentation" => w.consent_misrepresentation,
             "nav_velocity_linear" => w.nav_velocity_linear,
-            _ => 0,
-        })
-        .sum();
-    sum.min(100)
+            _ => {
+                has_unknown = true;
+                0
+            }
+        };
+        sum = sum.saturating_add(weight);
+    }
+    (sum.min(100), has_unknown)
 }
 
-fn action_for_candidate(score: u32, cfg: &Config) -> &'static str {
+fn action_for_candidate(score: u32, cfg: &Config, pow_grace_active: bool) -> &'static str {
     let th = &cfg.thresholds;
     let s = score.min(100);
     if s >= th.block {
@@ -594,7 +609,11 @@ fn action_for_candidate(score: u32, cfg: &Config) -> &'static str {
     } else if cfg.paywall.enabled && cfg.paywall.trigger_score.is_some_and(|t| s >= t) {
         "paywall"
     } else if s >= th.challenge {
-        "challenge"
+        if pow_grace_active {
+            "warn"
+        } else {
+            "challenge"
+        }
     } else if s >= th.tarpit {
         "tarpit"
     } else if s >= th.warn {
