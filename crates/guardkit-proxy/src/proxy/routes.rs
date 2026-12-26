@@ -323,7 +323,7 @@ pub(crate) async fn try_guard_route(
     None
 }
 
-fn ensure_sid_cookie(core: &GuardCore, sid: &str) -> (String, Option<String>) {
+pub(crate) fn ensure_sid_cookie(core: &GuardCore, sid: &str) -> (String, Option<String>) {
     if sid.starts_with("ck:") {
         (sid.to_string(), None)
     } else {

@@ -3283,3 +3283,197 @@ async fn rsl_license_xml_and_compliance_evidence_report_work_e2e() {
     assert_eq!(rep["audit_integrity"]["chain_verified"], true);
     assert!(rep["violations_count"].as_u64().unwrap() >= 1);
 }
+
+#[tokio::test]
+async fn proxy_unverified_shared_nat_browsers_do_not_share_history_in_shadow_or_enforce() {
+    // Dedicated upstream that echoes authoritative X-Guard-* headers back in the response body
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = match up_listener.accept().await {
+                Ok(x) => x,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let h = req.headers();
+                            let score = h
+                                .get("x-guard-score")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let action = h
+                                .get("x-guard-action")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let unknowns = h
+                                .get("x-guard-unknowns")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let out = format!(
+                                "x-guard-score={score}|x-guard-action={action}|x-guard-unknowns={unknowns}"
+                            );
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "text/plain")
+                                    .body(Full::new(Bytes::from(out)))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    // Test both `shadow` (passive, no cookies minted) and `enforce` modes
+    for shadow_mode in [true, false] {
+        let cfg = Config {
+            mode: if shadow_mode {
+                "shadow".to_string()
+            } else {
+                "enforce".to_string()
+            },
+            nav_velocity_max_pages: 4,
+            nav_velocity_window_ms: 60_000,
+            ..Default::default()
+        };
+        let (proxy_addr, core) = spawn_proxy(up, Some(cfg)).await;
+
+        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+
+        // 1) Two distinct clean browsers behind the same NAT IP (127.0.0.1) WITHOUT guard_sid cookies.
+        //    Together they visit 6 unique pages (> nav_velocity_max_pages=4) + send unverified
+        //    labyrinth/beacon probes without cookies. Neither browser may inherit timing, nav
+        //    velocity, JS telemetry, or individual mitigations from the shared IP.
+        for i in 0..3 {
+            let r_a = client
+                .request(
+                    Request::builder()
+                        .uri(format!("http://{proxy_addr}/nat-a-{i}"))
+                        .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                        .header("sec-fetch-mode", "navigate")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_a.status(), StatusCode::OK);
+        }
+
+        // Even if an unverified client on the same IP hits a labyrinth link or sends a webdriver
+        // beacon without a signed cookie, it must NOT taint other cookie-less browsers on the IP.
+        let _ = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{proxy_addr}/__ghp/labyrinth/unverified-seed"))
+                    .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = client
+            .request(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://{proxy_addr}/__ghp/beacon/unverified-tok"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(br#"{"wd":true,"zs":true}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        for i in 0..3 {
+            let r_b = client
+                .request(
+                    Request::builder()
+                        .uri(format!("http://{proxy_addr}/nat-b-{i}"))
+                        .header(header::USER_AGENT, "Mozilla/5.0 Firefox/135.0")
+                        .header(header::ACCEPT_LANGUAGE, "ru-RU,ru;q=0.9")
+                        .header("sec-fetch-mode", "navigate")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_b.status(), StatusCode::OK);
+            let body = String::from_utf8(
+                r_b.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            )
+            .unwrap();
+            assert!(
+                body.contains("x-guard-score=0"),
+                "shadow={shadow_mode}: clean browser B without cookie inherited score on shared IP: {body}"
+            );
+            assert!(
+                body.contains("x-guard-action=allow"),
+                "shadow={shadow_mode}: clean browser B without cookie was not allowed: {body}"
+            );
+            assert!(
+                body.contains("session_unverified"),
+                "shadow={shadow_mode}: missing session_unverified unknown for cookie-less request: {body}"
+            );
+        }
+
+        // 2) Positive control: ONE profile WITH a valid signed `guard_sid` cookie DOES accumulate
+        //    its own individual history (`nav_velocity_linear` + `labyrinth_hit`), while a second
+        //    clean browser (with or without cookie) on the same IP remains score=0 / allow.
+        let ck_tracked = format!("guard_sid={}", core.sign_session_id("tracked-browser-1"));
+        let mut last_tracked_body = String::new();
+        for i in 0..5 {
+            let r = client
+                .request(
+                    Request::builder()
+                        .uri(format!("http://{proxy_addr}/tracked-page-{i}"))
+                        .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::COOKIE, &ck_tracked)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            last_tracked_body = String::from_utf8(
+                r.into_body().collect().await.unwrap().to_bytes().to_vec(),
+            )
+            .unwrap();
+        }
+        assert!(
+            last_tracked_body.contains("x-guard-score=30"),
+            "shadow={shadow_mode}: positive control with valid guard_sid should accumulate nav_velocity_linear (30): {last_tracked_body}"
+        );
+        assert!(
+            !last_tracked_body.contains("session_unverified"),
+            "shadow={shadow_mode}: positive control with valid guard_sid must not emit session_unverified: {last_tracked_body}"
+        );
+
+        // Verify a clean browser without cookie on the same IP is still completely unaffected
+        let r_clean = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{proxy_addr}/after-tracked"))
+                    .header(header::USER_AGENT, "Mozilla/5.0 Safari/605.1.15")
+                    .header(header::ACCEPT_LANGUAGE, "en-GB")
+                    .header("sec-fetch-mode", "navigate")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let clean_body = String::from_utf8(
+            r_clean.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(clean_body.contains("x-guard-score=0"));
+        assert!(clean_body.contains("x-guard-action=allow"));
+    }
+}

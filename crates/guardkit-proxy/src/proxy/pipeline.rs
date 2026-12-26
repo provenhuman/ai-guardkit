@@ -17,7 +17,9 @@ use super::forward::{
 use super::llm_flow::handle_llm_request;
 use super::mcp_flow::handle_mcp_request;
 use super::paywall_flow::{evaluate_paywall, PaywallDecision};
-use super::routes::{challenge_response, consent_interstitial_response, try_guard_route};
+use super::routes::{
+    challenge_response, consent_interstitial_response, ensure_sid_cookie, try_guard_route,
+};
 use super::{
     attach_response_headers, attach_trace_headers, client_ip, collect_limited, full_body,
     headers_map, plain_response, ConnTlsMeta, Handler, ProxyBody, StreamingTrapBody,
@@ -1027,12 +1029,18 @@ pub(crate) async fn handle(
     };
 
     if !shadow_mode && effective_action == "trap" && is_injectable_html(&parts.headers) {
+        let (trap_sid, set_trap_cookie) = ensure_sid_cookie(&h.core, &sid);
+        if let Some(ck) = set_trap_cookie {
+            if let Ok(hv) = HeaderValue::from_str(&ck) {
+                parts.headers.append(header::SET_COOKIE, hv);
+            }
+        }
         let count = cfg.honeypot.tokens_per_page;
-        let toks = guardkit_core::traplib::probe_tokens(&sid, count);
-        h.core.register_probes(&sid, &toks);
+        let toks = guardkit_core::traplib::probe_tokens(&trap_sid, count);
+        h.core.register_probes(&trap_sid, &toks);
         let wm_pair = if cfg.traps.watermark {
             Some(h.core.issue_watermark(
-                &sid,
+                &trap_sid,
                 &norm_path,
                 tls_meta.map(|m| m.ja4.as_str()),
             ))
@@ -1040,8 +1048,8 @@ pub(crate) async fn handle(
             None
         };
         let lab_seed = if cfg.labyrinth.enabled {
-            let s = guardkit_core::labyrinth::entry_seed(&sid, &norm_path);
-            h.core.register_labyrinth_seed(&sid, &s);
+            let s = guardkit_core::labyrinth::entry_seed(&trap_sid, &norm_path);
+            h.core.register_labyrinth_seed(&trap_sid, &s);
             Some(s)
         } else {
             None

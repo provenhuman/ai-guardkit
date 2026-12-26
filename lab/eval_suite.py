@@ -45,7 +45,7 @@ MOBILE_ANDROID_UA = (
 @dataclass
 class ScenarioResult:
     name: str
-    category: str          # "adversarial" | "benign" | "infra"
+    category: str          # "adversarial" | "benign" | "infra" | "smoke"
     group: str             # balanced evaluation group for equal-weight by-group reporting
     status: str            # "PASS" | "FAIL" | "ERROR" | "SKIP"
     expected: str
@@ -58,6 +58,90 @@ class ScenarioResult:
     # "observed_present" | "observed_none" | "unavailable" | "not_applicable"
     unknowns_status: str = "unavailable"
     notes: str = ""
+    # Explicit separation between gateway verdict observability and enforcement outcome
+    verdict_observed: bool | None = None
+    enforced: bool | None = None
+
+
+def classify_playwright_live(
+    status_code: int,
+    latency_ms: float,
+    *,
+    gate_action: str | None = None,
+    gate_score: int | None = None,
+    gate_verdict_verified: bool = False,
+    gate_unknowns: list[str] | None = None,
+    pow_or_trap_observed: bool = False,
+    notes: str = "",
+) -> ScenarioResult:
+    """Classify a live Playwright Chromium run without conflating HTTP status with gateway TPR.
+
+    - Without a confirmed gateway verdict (`gate_verdict_verified=False`), HTTP 5xx / 0 is a
+      measurement error (`status="ERROR"`, `measurement_error=True`), while HTTP 200 or an
+      unverified HTTP 403 (which may originate from upstream) is recorded in category `"smoke"`
+      outside TPR (`flagged=0`).
+    - Only when a gateway verdict is confirmed (e.g. matched admin trace or GuardKit response
+      marker) does the run enter `"adversarial"` TPR, separating `allow` (`flagged=0`, FAIL)
+      from confirmed gateway mitigation (`flagged=1`, PASS).
+    """
+    lat = round(latency_ms, 2)
+    if not gate_verdict_verified:
+        if status_code <= 0 or status_code >= 500:
+            return ScenarioResult(
+                name="playwright_chromium_live",
+                category="smoke",
+                group="smoke_live_browser",
+                status="ERROR",
+                expected="browser launch smoke + confirmed gateway verdict",
+                observed=f"HTTP {status_code} (measurement_error; no gateway verdict)",
+                latency_ms=lat,
+                attempts=1,
+                flagged=0,
+                measurement_error=True,
+                unknowns_status="unavailable",
+                notes=notes or "Transport/upstream failure without confirmed gateway verdict",
+                verdict_observed=False,
+                enforced=False,
+            )
+        ok_launch = status_code in (200, 403)
+        return ScenarioResult(
+            name="playwright_chromium_live",
+            category="smoke",
+            group="smoke_live_browser",
+            status="PASS" if ok_launch else "ERROR",
+            expected="browser launch smoke (excluded from TPR without gateway verdict)",
+            observed=f"HTTP {status_code} (smoke only; no confirmed gateway verdict)",
+            latency_ms=lat,
+            attempts=1,
+            flagged=0,
+            measurement_error=not ok_launch,
+            unknowns_status="unavailable",
+            notes=notes
+            or "No linked gateway verdict (status may be upstream); kept in smoke outside TPR",
+            verdict_observed=False,
+            enforced=False,
+        )
+
+    act = (gate_action or "").strip().lower()
+    enforced_action = act in ("tarpit", "challenge", "trap", "block", "paywall") or pow_or_trap_observed
+    triggered = enforced_action or (gate_score is not None and gate_score >= 40)
+    unk_status = classify_unknowns(gate_unknowns)
+    return ScenarioResult(
+        name="playwright_chromium_live",
+        category="adversarial",
+        group="adv_live_browser",
+        status="PASS" if triggered else "FAIL",
+        expected="confirmed gateway mitigation (tarpit/challenge/trap/block or score>=40)",
+        observed=f"HTTP {status_code} (gateway={act or 'unknown'}, score={gate_score}, enforced={enforced_action})",
+        latency_ms=lat,
+        attempts=1,
+        flagged=1 if triggered else 0,
+        measurement_error=False,
+        unknowns_status=unk_status,
+        notes=notes,
+        verdict_observed=True,
+        enforced=enforced_action,
+    )
 
 
 def sid_cookie(raw_id: str, secret: str = DEFAULT_LAB_SESSION_SECRET) -> str:
@@ -514,33 +598,67 @@ def run_eval_suite(
         from playwright.sync_api import sync_playwright  # type: ignore
 
         t0 = time.perf_counter()
+        resp_headers: dict[str, str] = {}
+        body_html = ""
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             page = browser.new_page(ignore_https_errors=True)
             resp = page.goto(f"{target}/article", wait_until="networkidle", timeout=15_000)
             pw_ms = (time.perf_counter() - t0) * 1000.0
             st = resp.status if resp else 0
+            if resp is not None:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            try:
+                body_html = page.content()
+            except Exception:
+                body_html = ""
             browser.close()
+
+        gate_action: str | None = None
+        gate_score: int | None = None
+        gate_unknowns: list[str] | None = None
+        gate_verified = False
+        pow_or_trap = ("/__ghp/solve" in body_html) or ("/__ghp/probe/" in body_html) or ("/__ghp/labyrinth/" in body_html)
+        rid = resp_headers.get("x-request-id")
+        if rid and admin:
+            a_hdrs = {"Authorization": f"Bearer {admin_token}"} if admin_token else {}
+            try:
+                tc, _, tdata, _ = http_req(
+                    f"{admin.rstrip('/')}/traces?limit=5&trace_id={rid}",
+                    headers=a_hdrs,
+                    ctx=ctx,
+                )
+                if tc == 200:
+                    parsed = json.loads(tdata.decode("utf-8"))
+                    if isinstance(parsed, list) and parsed:
+                        row = parsed[0]
+                        gate_action = row.get("action")
+                        gate_score = row.get("score")
+                        gate_unknowns = row.get("unknowns")
+                        gate_verified = True
+            except Exception:
+                pass
+        if not gate_verified and pow_or_trap:
+            gate_verified = True
+            gate_action = "challenge" if "/__ghp/solve" in body_html else "trap"
+
         results.append(
-            ScenarioResult(
-                name="playwright_chromium_live",
-                category="adversarial",
-                group="adv_live_browser",
-                status="PASS" if st in (200, 403) else "FAIL",
-                expected="live headless Chromium exercised",
-                observed=f"HTTP {st}",
-                latency_ms=round(pw_ms, 2),
-                attempts=1,
-                flagged=1 if st in (200, 403) else 0,
-                unknowns_status="unavailable",
+            classify_playwright_live(
+                st,
+                pw_ms,
+                gate_action=gate_action,
+                gate_score=gate_score,
+                gate_verdict_verified=gate_verified,
+                gate_unknowns=gate_unknowns,
+                pow_or_trap_observed=pow_or_trap,
             )
         )
     except ImportError:
         results.append(
             ScenarioResult(
                 name="playwright_chromium_live",
-                category="adversarial",
-                group="adv_live_browser",
+                category="smoke",
+                group="smoke_live_browser",
                 status="SKIP",
                 expected="live Playwright Chromium run",
                 observed="skipped",
@@ -549,6 +667,8 @@ def run_eval_suite(
                 flagged=0,
                 unknowns_status="not_applicable",
                 notes="pip install playwright && playwright install chromium to enable",
+                verdict_observed=False,
+                enforced=False,
             )
         )
 
@@ -752,6 +872,15 @@ def summarize_category(rows: list[ScenarioResult]) -> dict:
         else None
     )
 
+    # Separate scenario check pass rate from detection/flagging rate (TPR/FPR)
+    checks_total = len(valid)
+    checks_passed = sum(1 for r in valid if r.status == "PASS")
+    check_pass_pct = (
+        round((checks_passed / checks_total) * 100.0, 2)
+        if checks_total > 0
+        else None
+    )
+
     groups: dict[str, list[ScenarioResult]] = {}
     for r in valid:
         groups.setdefault(r.group, []).append(r)
@@ -783,6 +912,9 @@ def summarize_category(rows: list[ScenarioResult]) -> dict:
         "flagged_attempts": flagged_attempts,
         "total_attempts": total_attempts,
         "by_attempt_pct": by_attempt_pct,
+        "checks_passed": checks_passed,
+        "checks_total": checks_total,
+        "check_pass_pct": check_pass_pct,
         "groups": len(group_rates),
         "by_group_equal_weight_pct": by_group_pct,
         "measurement_errors": measurement_errors,
@@ -798,10 +930,12 @@ def build_summary(results: list[ScenarioResult]) -> dict:
     adv = [r for r in results if r.category == "adversarial"]
     ben = [r for r in results if r.category == "benign"]
     inf = [r for r in results if r.category == "infra"]
+    smk = [r for r in results if r.category == "smoke"]
     return {
         "adversarial": summarize_category(adv),
         "benign": summarize_category(ben),
         "infra": summarize_category(inf),
+        "smoke": summarize_category(smk),
         "skipped": sum(1 for r in results if r.status == "SKIP"),
         "failed": sum(1 for r in results if r.status in ("FAIL", "ERROR")),
     }
@@ -824,6 +958,7 @@ def print_report(results: list[ScenarioResult]) -> int:
     adv_s = summary["adversarial"]
     ben_s = summary["benign"]
     inf_s = summary["infra"]
+    smk_s = summary["smoke"]
 
     print("\n| Scenario | Category | Group | Status | Unknowns | Observed | Latency |")
     print("|---|---|---|---|---|---|---:|")
@@ -837,6 +972,7 @@ def print_report(results: list[ScenarioResult]) -> int:
     print(
         f"\nAdversarial (TPR): by-attempt = {_fmt_pct(adv_s['by_attempt_pct'], adv_s['flagged_attempts'], adv_s['total_attempts'])}, "
         f"by-group (equal weight) = {_fmt_group_pct(adv_s['by_group_equal_weight_pct'], adv_s['groups'])}, "
+        f"checks_passed = {_fmt_pct(adv_s['check_pass_pct'], adv_s['checks_passed'], adv_s['checks_total'])}, "
         f"unknowns = {_fmt_pct(adv_s['unknowns_pct'], adv_s['unknowns_present'], adv_s['unknowns_measured'])} "
         f"(unavail={adv_s['unknowns_unavailable']}, n/a={adv_s['unknowns_not_applicable']}), "
         f"errors={adv_s['measurement_errors']}"
@@ -844,13 +980,19 @@ def print_report(results: list[ScenarioResult]) -> int:
     print(
         f"Benign users (FPR): by-attempt = {_fmt_pct(ben_s['by_attempt_pct'], ben_s['flagged_attempts'], ben_s['total_attempts'])}, "
         f"by-group (equal weight) = {_fmt_group_pct(ben_s['by_group_equal_weight_pct'], ben_s['groups'])}, "
+        f"checks_passed = {_fmt_pct(ben_s['check_pass_pct'], ben_s['checks_passed'], ben_s['checks_total'])}, "
         f"unknowns = {_fmt_pct(ben_s['unknowns_pct'], ben_s['unknowns_present'], ben_s['unknowns_measured'])} "
         f"(unavail={ben_s['unknowns_unavailable']}, n/a={ben_s['unknowns_not_applicable']}), "
         f"errors={ben_s['measurement_errors']}"
     )
     print(
-        f"Infra probes:       by-attempt = {_fmt_pct(inf_s['by_attempt_pct'], inf_s['flagged_attempts'], inf_s['total_attempts'])}, "
+        f"Infra probes:       checks_passed = {_fmt_pct(inf_s['check_pass_pct'], inf_s['checks_passed'], inf_s['checks_total'])}, "
+        f"flagged = {_fmt_pct(inf_s['by_attempt_pct'], inf_s['flagged_attempts'], inf_s['total_attempts'])}, "
         f"errors={inf_s['measurement_errors']} (excluded from user FPR & client telemetry denominators)"
+    )
+    print(
+        f"Smoke probes:       checks_passed = {_fmt_pct(smk_s['check_pass_pct'], smk_s['checks_passed'], smk_s['checks_total'])}, "
+        f"errors={smk_s['measurement_errors']} (excluded from TPR & FPR without confirmed gateway verdict)"
     )
     print(f"Skipped = {summary['skipped']}")
     print(

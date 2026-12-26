@@ -1124,8 +1124,11 @@ impl GuardCore {
     }
 
     /// Verify whether `sid` already holds a valid, unexpired, HMAC-signed human consent cookie
-    /// (or a recorded consent grant in the active session store).
+    /// (or a recorded consent grant in the active session store for a verified individual session).
     pub fn has_valid_consent(&self, headers: &HashMap<String, String>, sid: &str) -> bool {
+        if !Self::is_verified_session(sid) {
+            return false;
+        }
         let cfg = self.config();
         if let Some(ck) = consent::extract_consent_cookie(headers) {
             if consent::verify_consent_cookie(
@@ -1451,6 +1454,13 @@ impl GuardCore {
         }
     }
 
+    /// Returns `true` when `sid` represents an individual verified session
+    /// (signed `guard_sid` cookie `ck:...` or an explicit adapter session ID),
+    /// and `false` for the unverified network-level `ip:...` fallback.
+    pub fn is_verified_session(sid: &str) -> bool {
+        !sid.is_empty() && !sid.starts_with("ip:")
+    }
+
     pub fn resolve_sid(&self, ctx: &Ctx<'_>) -> String {
         if let Some(s) = ctx.session {
             return s.to_string();
@@ -1540,24 +1550,28 @@ impl GuardCore {
         let origin_sid = self.lock().probe_owners.get(tok).map(|o| o.sid.clone());
         let is_cross = origin_sid.as_deref().is_some_and(|orig| orig != sid);
 
-        self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
-            record_hit_bounded(st, tok, ts_ms);
-            if is_cross {
-                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
-                let seq = next_event_seq(st);
-                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
-                st.last_bot_evidence_seq = seq;
-            }
-        });
-        if is_cross {
-            if let Some(orig) = origin_sid {
-                self.sessions.with_session_mut(&orig, now, &cfg.store, |st| {
-                    record_hit_bounded(st, tok, ts_ms);
+        if Self::is_verified_session(sid) {
+            self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
+                record_hit_bounded(st, tok, ts_ms);
+                if is_cross {
                     st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
                     let seq = next_event_seq(st);
                     st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
                     st.last_bot_evidence_seq = seq;
-                });
+                }
+            });
+        }
+        if is_cross {
+            if let Some(orig) = origin_sid {
+                if Self::is_verified_session(&orig) {
+                    self.sessions.with_session_mut(&orig, now, &cfg.store, |st| {
+                        record_hit_bounded(st, tok, ts_ms);
+                        st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                        let seq = next_event_seq(st);
+                        st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                        st.last_bot_evidence_seq = seq;
+                    });
+                }
             }
         }
         true
@@ -1599,36 +1613,41 @@ impl GuardCore {
             .unwrap_or(false);
 
         let has_measured_telemetry = telemetry.is_some_and(BeaconTelemetry::has_measurements);
-        self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
-            st.js_beacon_seen = true;
-            if has_measured_telemetry {
-                st.js_telemetry_seen = true;
-            }
-            for t in tokens {
-                if !t.is_empty() && !st.beacons.iter().any(|b| b == t) {
-                    push_bounded(&mut st.beacons, t.clone(), MAX_TOKENS_PER_SESSION);
+        if Self::is_verified_session(sid) {
+            self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
+                st.js_beacon_seen = true;
+                if has_measured_telemetry {
+                    st.js_telemetry_seen = true;
                 }
-            }
-            let mut record_bot_ev = false;
-            if automated {
-                st.automated_js = true;
-                record_bot_ev = true;
-            }
-            if clock_contradiction {
-                st.clock_skew_js = true;
-            }
-            if !cross_origins.is_empty() {
-                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
-                record_bot_ev = true;
-            }
-            if record_bot_ev {
-                let seq = next_event_seq(st);
-                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
-                st.last_bot_evidence_seq = seq;
-            }
-        });
+                for t in tokens {
+                    if !t.is_empty() && !st.beacons.iter().any(|b| b == t) {
+                        push_bounded(&mut st.beacons, t.clone(), MAX_TOKENS_PER_SESSION);
+                    }
+                }
+                let mut record_bot_ev = false;
+                if automated {
+                    st.automated_js = true;
+                    record_bot_ev = true;
+                }
+                if clock_contradiction {
+                    st.clock_skew_js = true;
+                }
+                if !cross_origins.is_empty() {
+                    st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                    record_bot_ev = true;
+                }
+                if record_bot_ev {
+                    let seq = next_event_seq(st);
+                    st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                    st.last_bot_evidence_seq = seq;
+                }
+            });
+        }
 
         for (orig, tok) in cross_origins {
+            if !Self::is_verified_session(&orig) {
+                continue;
+            }
             self.sessions.with_session_mut(&orig, now, &cfg.store, |st| {
                 st.js_beacon_seen = true;
                 if has_measured_telemetry {
@@ -1664,25 +1683,31 @@ impl GuardCore {
         };
         let is_cross = origin_sid.as_deref().is_some_and(|orig| orig != sid);
 
-        let hits = self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
-            st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
-            let seq = next_event_seq(st);
-            st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
-            st.last_bot_evidence_seq = seq;
-            if is_cross {
-                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
-            }
-            st.labyrinth_hits
-        });
+        let hits = if Self::is_verified_session(sid) {
+            self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
+                st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
+                let seq = next_event_seq(st);
+                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                st.last_bot_evidence_seq = seq;
+                if is_cross {
+                    st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                }
+                st.labyrinth_hits
+            })
+        } else {
+            1
+        };
         if is_cross {
             if let Some(orig) = origin_sid {
-                self.sessions.with_session_mut(&orig, now, &cfg.store, |st| {
-                    st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
-                    st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
-                    let seq = next_event_seq(st);
-                    st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
-                    st.last_bot_evidence_seq = seq;
-                });
+                if Self::is_verified_session(&orig) {
+                    self.sessions.with_session_mut(&orig, now, &cfg.store, |st| {
+                        st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
+                        st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                        let seq = next_event_seq(st);
+                        st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                        st.last_bot_evidence_seq = seq;
+                    });
+                }
             }
         }
         hits
@@ -1960,11 +1985,13 @@ impl GuardCore {
                 g.challenges.remove(tok);
                 g.stats.pow_passed += 1;
             }
-            self.sessions.with_session_mut(&ch.sid, now, &cfg.store, |st| {
-                st.passed_until = until;
-            });
+            if Self::is_verified_session(&ch.sid) {
+                self.sessions.with_session_mut(&ch.sid, now, &cfg.store, |st| {
+                    st.passed_until = until;
+                });
+            }
             if let Some(extra) = caller_sid {
-                if extra != ch.sid && !ch.sid.starts_with("ck:") {
+                if extra != ch.sid && !ch.sid.starts_with("ck:") && Self::is_verified_session(extra) {
                     self.sessions.with_session_mut(extra, now, &cfg.store, |st| {
                         st.passed_until = until;
                     });
@@ -2064,7 +2091,12 @@ impl GuardCore {
             });
         }
 
-        // uniform jitter over last 10 deltas (CV) - computed BEFORE pushing current ts
+        // Individual behavioral history (timing jitter, nav velocity, JS telemetry, honeypots,
+        // consent, PoW grace) is ONLY tracked and carried over for verified individual sessions
+        // (`ck:...` signed cookie or explicit session ID). Unverified network-only `ip:...`
+        // fallbacks MUST NOT pool distinct browsers behind shared NAT/CGNAT/Tor exits into one
+        // session (especially in `--shadow` mode where no session cookies are set).
+        let verified_session = Self::is_verified_session(&sid);
         let now_millis = now_ms();
         let now_secs = now_s();
         let track_nav = ctx
@@ -2084,73 +2116,77 @@ impl GuardCore {
             ts_len,
             js_observed,
             uniform_jitter_tripped,
-        ) = self.sessions.with_session_mut(&sid, now_secs, &cfg.store, |st| {
-            let lab_tripped = st.labyrinth_hits > 0;
-            let auto_js = st.automated_js;
-            let clk_skew = st.clock_skew_js;
-            let cross_tripped = st.cross_surface_hits > 0;
-            let consented_s = st.consent_granted_s;
-            let consented_ms = st.consent_granted_ms;
-            let consented_seq = st.consent_granted_seq;
-            let bot_ev_s = st.last_bot_evidence_s;
-            let bot_ev_seq = st.last_bot_evidence_seq;
-            let prev_ts_len = st.ts.len();
-            let has_js_obs = st.js_telemetry_seen;
+        ) = if verified_session {
+            self.sessions.with_session_mut(&sid, now_secs, &cfg.store, |st| {
+                let lab_tripped = st.labyrinth_hits > 0;
+                let auto_js = st.automated_js;
+                let clk_skew = st.clock_skew_js;
+                let cross_tripped = st.cross_surface_hits > 0;
+                let consented_s = st.consent_granted_s;
+                let consented_ms = st.consent_granted_ms;
+                let consented_seq = st.consent_granted_seq;
+                let bot_ev_s = st.last_bot_evidence_s;
+                let bot_ev_seq = st.last_bot_evidence_seq;
+                let prev_ts_len = st.ts.len();
+                let has_js_obs = st.js_telemetry_seen;
 
-            let mut jitter_tripped = false;
-            if st.ts.len() >= 6 {
-                let recent = &st.ts[st.ts.len().saturating_sub(10)..];
-                let deltas: Vec<i64> = recent
-                    .windows(2)
-                    .map(|w| w[1] as i64 - w[0] as i64)
-                    .collect();
-                if let Some(cv) = cv(&deltas) {
-                    if cv < cfg.jitter_ratio {
-                        jitter_tripped = true;
+                let mut jitter_tripped = false;
+                if st.ts.len() >= 6 {
+                    let recent = &st.ts[st.ts.len().saturating_sub(10)..];
+                    let deltas: Vec<i64> = recent
+                        .windows(2)
+                        .map(|w| w[1] as i64 - w[0] as i64)
+                        .collect();
+                    if let Some(cv) = cv(&deltas) {
+                        if cv < cfg.jitter_ratio {
+                            jitter_tripped = true;
+                        }
                     }
                 }
-            }
 
-            if let Some(j) = ctx.ja4 {
-                st.last_ja4 = Some(j.to_string());
-            }
-            push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
+                if let Some(j) = ctx.ja4 {
+                    st.last_ja4 = Some(j.to_string());
+                }
+                push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
 
-            let mut nav_tripped = false;
-            if track_nav {
-                if let Some(p) = ctx.path {
-                    let win_ms = cfg.nav_velocity_window_ms.max(1000);
-                    let max_pages = cfg.nav_velocity_max_pages.max(2);
-                    st.recent_paths
-                        .retain(|(ts, _)| now_millis.saturating_sub(*ts) <= win_ms);
-                    if !st.recent_paths.iter().any(|(_, existing)| existing == p) {
-                        push_bounded(
-                            &mut st.recent_paths,
-                            (now_millis, p.to_string()),
-                            max_pages.saturating_mul(2),
-                        );
-                    }
-                    if st.recent_paths.len() >= max_pages {
-                        nav_tripped = true;
+                let mut nav_tripped = false;
+                if track_nav {
+                    if let Some(p) = ctx.path {
+                        let win_ms = cfg.nav_velocity_window_ms.max(1000);
+                        let max_pages = cfg.nav_velocity_max_pages.max(2);
+                        st.recent_paths
+                            .retain(|(ts, _)| now_millis.saturating_sub(*ts) <= win_ms);
+                        if !st.recent_paths.iter().any(|(_, existing)| existing == p) {
+                            push_bounded(
+                                &mut st.recent_paths,
+                                (now_millis, p.to_string()),
+                                max_pages.saturating_mul(2),
+                            );
+                        }
+                        if st.recent_paths.len() >= max_pages {
+                            nav_tripped = true;
+                        }
                     }
                 }
-            }
-            (
-                lab_tripped,
-                auto_js,
-                clk_skew,
-                cross_tripped,
-                consented_s,
-                consented_ms,
-                consented_seq,
-                bot_ev_s,
-                bot_ev_seq,
-                nav_tripped,
-                prev_ts_len,
-                has_js_obs,
-                jitter_tripped,
-            )
-        });
+                (
+                    lab_tripped,
+                    auto_js,
+                    clk_skew,
+                    cross_tripped,
+                    consented_s,
+                    consented_ms,
+                    consented_seq,
+                    bot_ev_s,
+                    bot_ev_seq,
+                    nav_tripped,
+                    prev_ts_len,
+                    has_js_obs,
+                    jitter_tripped,
+                )
+            })
+        } else {
+            (false, false, false, false, 0, 0, 0, 0, 0, false, 0, false, false)
+        };
 
         if uniform_jitter_tripped {
             sig.push(Signal {
@@ -2166,7 +2202,7 @@ impl GuardCore {
             });
         }
 
-        let probe_tripped = self.agent_evidence(&sid);
+        let probe_tripped = verified_session && self.agent_evidence(&sid);
         if probe_tripped {
             sig.push(Signal {
                 name: "probe_hit_no_beacon",
@@ -2247,6 +2283,9 @@ impl GuardCore {
 
         // Honest uncertainty tracking: explicitly note unobserved or ambiguous channels
         let mut unknowns = Vec::new();
+        if !verified_session {
+            unknowns.push("session_unverified");
+        }
         if ctx.ja4.is_none() {
             unknowns.push("tls_unterminated");
         }
@@ -2353,9 +2392,10 @@ impl GuardCore {
             return ("paywall", None);
         }
         if s >= th.challenge {
-            let graced = self
-                .sessions
-                .with_session(sid, |opt| opt.is_some_and(|st| st.passed_until > now_s()));
+            let graced = Self::is_verified_session(sid)
+                && self
+                    .sessions
+                    .with_session(sid, |opt| opt.is_some_and(|st| st.passed_until > now_s()));
             if graced {
                 return ("warn", Some("pow_grace_downgrade"));
             }
@@ -2765,16 +2805,16 @@ mod tests {
         h.insert("accept-language".into(), "en-US".into());
         h.insert("sec-fetch-mode".into(), "navigate".into());
 
-        core.register_probes("ip:aaaa", &["p_shared_tok".into()]);
-        core.register_labyrinth_seed("ip:aaaa", "idx-shared");
+        core.register_probes("ck:aaaa", &["p_shared_tok".into()]);
+        core.register_labyrinth_seed("ck:aaaa", "idx-shared");
 
-        core.note_probe_hit("ip:bbbb", "p_shared_tok");
+        core.note_probe_hit("ck:bbbb", "p_shared_tok");
         let va = core.inspect(Ctx {
             headers: &h,
             method: "GET",
             ua: "Mozilla/5.0 Chrome/126.0",
             ip: "1.1.1.1",
-            session: Some("ip:aaaa"),
+            session: Some("ck:aaaa"),
             ja3_browser: Some(true),
             ja4: None,
             ja4h: None,
@@ -2785,7 +2825,7 @@ mod tests {
             method: "GET",
             ua: "Mozilla/5.0 Chrome/126.0",
             ip: "2.2.2.2",
-            session: Some("ip:bbbb"),
+            session: Some("ck:bbbb"),
             ja3_browser: Some(true),
             ja4: None,
             ja4h: None,
@@ -2796,13 +2836,13 @@ mod tests {
         assert_eq!(va.score, 50);
         assert_eq!(vb.score, 50);
 
-        core.note_labyrinth_hit("ip:cccc", "idx-shared");
+        core.note_labyrinth_hit("ck:cccc", "idx-shared");
         let va2 = core.inspect(Ctx {
             headers: &h,
             method: "GET",
             ua: "Mozilla/5.0 Chrome/126.0",
             ip: "1.1.1.1",
-            session: Some("ip:aaaa"),
+            session: Some("ck:aaaa"),
             ja3_browser: Some(true),
             ja4: None,
             ja4h: None,
@@ -2813,7 +2853,7 @@ mod tests {
             method: "GET",
             ua: "Mozilla/5.0 Chrome/126.0",
             ip: "3.3.3.3",
-            session: Some("ip:cccc"),
+            session: Some("ck:cccc"),
             ja3_browser: Some(true),
             ja4: None,
             ja4h: None,
@@ -2821,6 +2861,24 @@ mod tests {
         });
         assert_eq!(va2.action, "block");
         assert_eq!(vc.action, "block");
+
+        // Fetching a verified session's probe from a cookie-less IP still flags the verified
+        // origin session without polluting the shared unverified `ip:` bucket.
+        core.register_probes("ck:origin2", &["p_tok2".into()]);
+        core.note_probe_hit("ip:dddd", "p_tok2");
+        let v_orig2 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/126.0",
+            ip: "4.4.4.4",
+            session: Some("ck:origin2"),
+            ja3_browser: Some(true),
+            ja4: None,
+            ja4h: None,
+            path: Some("/"),
+        });
+        assert!(v_orig2.signals.iter().any(|s| s.name == "cross_surface"));
+        assert!(core.peek_session("ip:dddd").is_none());
     }
 
     #[test]
@@ -3197,5 +3255,100 @@ mod tests {
         assert_eq!(rep_full["events_matched_total"], 5);
         assert_eq!(rep_full["events_returned"], 5);
         assert_eq!(rep_full["events_truncated"], false);
+    }
+
+    #[test]
+    fn unverified_ip_sessions_do_not_pool_history_or_mitigations_across_browsers() {
+        let cfg = Config {
+            nav_velocity_max_pages: 4,
+            nav_velocity_window_ms: 60_000,
+            ..Default::default()
+        };
+        let core = GuardCore::new(Some(cfg));
+
+        let mut h_browser = HashMap::new();
+        h_browser.insert("accept-language".into(), "en-US,en;q=0.9".into());
+        h_browser.insert("sec-fetch-mode".into(), "navigate".into());
+
+        // 1) Two clean browsers behind shared NAT IP without `guard_sid` cookies
+        //    must not accumulate shared timing, nav velocity, telemetry, or PoW grace.
+        let ip_sid = core.resolve_sid(&Ctx {
+            headers: &h_browser,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "198.51.100.42",
+            session: None,
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            ja4h: None,
+            path: Some("/a"),
+        });
+        assert!(ip_sid.starts_with("ip:"));
+        assert!(!GuardCore::is_verified_session(&ip_sid));
+
+        // Attempt to taint the unverified ip: fallback via labyrinth, webdriver beacon, probe hit
+        core.note_labyrinth_hit(&ip_sid, "seed-no-cookie");
+        core.note_probe_hit_at(&ip_sid, "probe-no-cookie", 1);
+        let wd = BeaconTelemetry {
+            webdriver: true,
+            zero_screen: true,
+            client_elapsed_ms: Some(400),
+            raf_frames: Some(0),
+            ..Default::default()
+        };
+        core.mark_beacon_with_telemetry(&ip_sid, &["probe-no-cookie".into()], Some(&wd));
+
+        // Visit 8 unique pages across two browsers on the same IP without cookies
+        for i in 0..8 {
+            let p = format!("/page/{i}");
+            let v = core.inspect(Ctx {
+                headers: &h_browser,
+                method: "GET",
+                ua: if i % 2 == 0 {
+                    "Mozilla/5.0 Chrome/131.0"
+                } else {
+                    "Mozilla/5.0 Firefox/135.0"
+                },
+                ip: "198.51.100.42",
+                session: None,
+                ja3_browser: Some(true),
+                ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+                ja4h: None,
+                path: Some(&p),
+            });
+            assert_eq!(v.score, 0, "unverified IP session must not pool history: {:?}", v.signals);
+            assert_eq!(v.action, "allow");
+            assert!(v.unknowns.contains(&"session_unverified"));
+            assert!(v.unknowns.contains(&"timing_insufficient"));
+            assert!(v.unknowns.contains(&"js_unobserved"));
+        }
+        assert!(core.peek_session(&ip_sid).is_none());
+
+        // 2) Positive control: one profile WITH a valid signed `guard_sid` cookie DOES retain
+        //    its own individual history and emits no `session_unverified` unknown.
+        let mut h_with_ck = h_browser.clone();
+        h_with_ck.insert(
+            "cookie".into(),
+            format!("guard_sid={}", core.sign_session_id("browser-pos-1")),
+        );
+        let mut last_v = None;
+        for i in 0..5 {
+            let p = format!("/tracked/{i}");
+            last_v = Some(core.inspect(Ctx {
+                headers: &h_with_ck,
+                method: "GET",
+                ua: "Mozilla/5.0 Chrome/131.0",
+                ip: "198.51.100.42",
+                session: None,
+                ja3_browser: Some(true),
+                ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+                ja4h: None,
+                path: Some(&p),
+            }));
+        }
+        let v_pos = last_v.unwrap();
+        assert!(v_pos.session_id.starts_with("ck:"));
+        assert!(v_pos.signals.iter().any(|s| s.name == "nav_velocity_linear"));
+        assert!(!v_pos.unknowns.contains(&"session_unverified"));
     }
 }

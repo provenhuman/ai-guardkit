@@ -153,6 +153,103 @@ class EvalSuiteReportingTests(unittest.TestCase):
         self.assertEqual(s["unknowns_unavailable"], 1)
         self.assertEqual(s["unknowns_pct"], 33.33)
 
+    def test_playwright_200_without_gateway_verdict_is_smoke_outside_tpr(self):
+        r = es.classify_playwright_live(200, 145.0, gate_verdict_verified=False)
+        self.assertEqual(r.category, "smoke")
+        self.assertEqual(r.status, "PASS")
+        self.assertEqual(r.flagged, 0)
+        self.assertFalse(r.measurement_error)
+        self.assertFalse(r.verdict_observed)
+        summary = es.build_summary([r])
+        self.assertEqual(summary["adversarial"]["total_attempts"], 0)
+        self.assertIsNone(summary["adversarial"]["by_attempt_pct"])
+        self.assertEqual(summary["smoke"]["checks_passed"], 1)
+        self.assertEqual(summary["smoke"]["check_pass_pct"], 100.0)
+
+    def test_playwright_200_with_confirmed_allow_is_adversarial_miss(self):
+        r = es.classify_playwright_live(
+            200,
+            120.0,
+            gate_action="allow",
+            gate_score=0,
+            gate_verdict_verified=True,
+            gate_unknowns=["js_unobserved"],
+        )
+        self.assertEqual(r.category, "adversarial")
+        self.assertEqual(r.status, "FAIL")
+        self.assertEqual(r.flagged, 0)
+        self.assertTrue(r.verdict_observed)
+        self.assertFalse(r.enforced)
+        summary = es.build_summary([r])
+        self.assertEqual(summary["adversarial"]["by_attempt_pct"], 0.0)
+        self.assertEqual(summary["adversarial"]["by_group_equal_weight_pct"], 0.0)
+        self.assertEqual(summary["adversarial"]["check_pass_pct"], 0.0)
+
+    def test_playwright_200_with_confirmed_gateway_mitigation_counts_in_tpr(self):
+        r = es.classify_playwright_live(
+            200,
+            210.0,
+            gate_action="trap",
+            gate_score=75,
+            gate_verdict_verified=True,
+            gate_unknowns=[],
+            pow_or_trap_observed=True,
+        )
+        self.assertEqual(r.category, "adversarial")
+        self.assertEqual(r.status, "PASS")
+        self.assertEqual(r.flagged, 1)
+        self.assertTrue(r.verdict_observed)
+        self.assertTrue(r.enforced)
+        summary = es.build_summary([r])
+        self.assertEqual(summary["adversarial"]["by_attempt_pct"], 100.0)
+        self.assertEqual(summary["adversarial"]["by_group_equal_weight_pct"], 100.0)
+        self.assertEqual(summary["adversarial"]["check_pass_pct"], 100.0)
+
+    def test_playwright_403_from_upstream_without_gateway_verdict_excluded_from_tpr(self):
+        r = es.classify_playwright_live(403, 95.0, gate_verdict_verified=False)
+        self.assertEqual(r.category, "smoke")
+        self.assertEqual(r.flagged, 0)
+        self.assertFalse(r.verdict_observed)
+        summary = es.build_summary([r])
+        self.assertEqual(summary["adversarial"]["total_attempts"], 0)
+        self.assertIsNone(summary["adversarial"]["by_attempt_pct"])
+
+    def test_playwright_503_without_gateway_verdict_is_measurement_error(self):
+        r = es.classify_playwright_live(503, 50.0, gate_verdict_verified=False)
+        self.assertEqual(r.category, "smoke")
+        self.assertEqual(r.status, "ERROR")
+        self.assertTrue(r.measurement_error)
+        self.assertEqual(r.flagged, 0)
+        self.assertFalse(r.verdict_observed)
+        summary = es.build_summary([r])
+        self.assertEqual(summary["smoke"]["measurement_errors"], 1)
+        self.assertEqual(summary["smoke"]["total_attempts"], 0)
+        self.assertEqual(summary["adversarial"]["total_attempts"], 0)
+        self.assertEqual(summary["failed"], 1)
+
+    def test_check_pass_rate_is_separated_from_tpr(self):
+        # A passing scenario whose check passed with flagged=0 (e.g., benign user allowed)
+        # must report check_pass_pct=100% while by_attempt_pct (FPR)=0%.
+        rows = [
+            es.ScenarioResult(
+                name="benign_ok",
+                category="benign",
+                group="g1",
+                status="PASS",
+                expected="allow",
+                observed="allow",
+                latency_ms=5.0,
+                attempts=1,
+                flagged=0,
+                unknowns_status="observed_none",
+            )
+        ]
+        s = es.summarize_category(rows)
+        self.assertEqual(s["checks_passed"], 1)
+        self.assertEqual(s["checks_total"], 1)
+        self.assertEqual(s["check_pass_pct"], 100.0)
+        self.assertEqual(s["by_attempt_pct"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
