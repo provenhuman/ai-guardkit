@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-26
+
+### Fixed
+- **Release Workflow Resilience:** marked the `macos-latest` arm64 runner matrix leg as `continue-on-error` in `.github/workflows/release.yml` so hosted macOS runner capacity outages no longer block publishing Linux, Windows, SBOM, SLSA provenance, and GHCR container releases.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
