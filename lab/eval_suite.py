@@ -1,28 +1,11 @@
 #!/usr/bin/env python3
 """Realistic Evasion & False-Positive Evaluation Harness for AI GuardKit.
 
-Evaluates both adversarial evasion profiles (True Positive Rate) and benign edge-case
-human profiles (False Positive Rate) against a live `guardkit` proxy + `target_app.py`:
-
-Adversarial / Evasion suite:
-  1. `minimal_script_curl`          - Plain script hitting PoW + verifies cross-session relay rejection
-  2. `playwright_stealth_webdriver` - Browser headers + webdriver=true JS beacon
-  3. `clock_raf_spoof_visible`      - Spoofed beacon claiming 0 rAF frames on visible tab
-  4. `agentic_linear_crawler`       - Rapid linear traversal of 9 unique content pages (nav_velocity_linear)
-  5. `labyrinth_and_consent_lie`    - Consents as human, then crawls hidden AI labyrinth -> 403 block
-  6. `recon_fuzzer_probe`           - Spoofed Chrome UA probing /.env & /.git/config
-  7. `curl_cffi_chrome_impersonate` - Optional live BoringSSL Chrome TLS impersonation (if curl_cffi installed)
-  8. `playwright_chromium_live`     - Optional live headless Chromium JS execution (if playwright installed)
-
-Benign / False-Positive safety suite (target: 0% FP):
-  1. `desktop_chrome_human`         - Standard desktop Chrome navigation headers
-  2. `mobile_safari_ios`            - Mobile Safari iPhone headers
-  3. `mobile_android_chrome`        - Android Chrome mobile headers
-  4. `screen_reader_nojs_human`     - Assistive-tech / no-JS human browser headers
-  5. `background_tab_hidden`        - Visible-clock rAF throttling while document.hidden=true
-  6. `spa_xhr_burst`                - Rapid SPA /api/v1/* fetches with Sec-Fetch-Dest: empty
-  7. `corporate_nat_shared_ip`      - Two humans sharing NAT IP with distinct signed guard_sid cookies
-  8. `allowlisted_health_probe`     - Monitoring probe (`curl`) on allowlisted /healthz
+Evaluates adversarial evasion profiles, benign user profiles, and infrastructure probes
+separately, reporting explicit denominators, by-attempt and equal-weight by-group rates,
+tri-state telemetry availability (`observed_present` / `observed_none` / `unavailable` /
+`not_applicable`), and measurement errors (never coercing unparseable responses to `allow`
+or empty series to `0.0%`).
 
 Usage:
   python3 lab/eval_suite.py --target http://127.0.0.1:8080 --admin http://127.0.0.1:9090
@@ -40,7 +23,6 @@ import ssl
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 
@@ -63,15 +45,18 @@ MOBILE_ANDROID_UA = (
 @dataclass
 class ScenarioResult:
     name: str
-    category: str  # "adversarial" | "benign"
-    group: str     # balanced evaluation group for equal-weight by-group reporting
-    status: str    # "PASS" | "FAIL" | "SKIP"
+    category: str          # "adversarial" | "benign" | "infra"
+    group: str             # balanced evaluation group for equal-weight by-group reporting
+    status: str            # "PASS" | "FAIL" | "ERROR" | "SKIP"
     expected: str
     observed: str
     latency_ms: float
     attempts: int = 1
     flagged: int = 0
-    unknowns_observed: int = 0
+    measurement_error: bool = False
+    # Tri-state + N/A telemetry availability:
+    # "observed_present" | "observed_none" | "unavailable" | "not_applicable"
+    unknowns_status: str = "unavailable"
     notes: str = ""
 
 
@@ -157,28 +142,51 @@ def solve_pow(token: str, target: str, mem_kib: int = 0) -> str:
     raise RuntimeError("failed to solve PoW")
 
 
-def parse_whoami(code: int, data: bytes) -> tuple[str, int, list[str]]:
+def parse_whoami(code: int, data: bytes) -> tuple[str, int | None, list[str] | None, bool]:
+    """Parse a GuardKit /whoami or enforcement response.
+
+    Returns `(action, score, unknowns, measurement_ok)`:
+    - `unknowns is None` means telemetry was unavailable (e.g. early block/challenge or parse failure).
+    - `measurement_ok == False` on unparseable/unexpected HTTP 200 payloads (never coerced to `allow`).
+    """
     text = data.decode("utf-8", errors="replace")
     if code == 403:
-        return "block", 100, []
+        return "block", 100, None, True
     if "data-gk-challenge" in text:
-        return "challenge", 60, []
+        return "challenge", 60, None, True
     if "data-gk-consent-interstitial" in text:
-        return "interstitial", 60, []
+        return "interstitial", 60, None, True
     if "data-gk-trap" in text:
-        return "trap", 75, []
+        return "trap", 75, None, True
+    if code != 200:
+        return f"http_{code}", None, None, True
     try:
         j = json.loads(text)
-        unk_raw = j.get("unknowns") or ""
-        if isinstance(unk_raw, str):
-            unks = [u.strip() for u in unk_raw.split(",") if u.strip()]
-        elif isinstance(unk_raw, list):
-            unks = [str(u) for u in unk_raw if str(u).strip()]
+        if not isinstance(j, dict) or "action" not in j or j.get("action") is None:
+            return "measurement_error", None, None, False
+        score_raw = j.get("score")
+        score = int(score_raw) if score_raw is not None else None
+        if "unknowns" not in j:
+            unks = None
         else:
-            unks = []
-        return str(j.get("action", "allow")), int(j.get("score", 0)), unks
+            unk_raw = j.get("unknowns")
+            if unk_raw is None or unk_raw == "":
+                unks = []
+            elif isinstance(unk_raw, str):
+                unks = [u.strip() for u in unk_raw.split(",") if u.strip()]
+            elif isinstance(unk_raw, list):
+                unks = [str(u) for u in unk_raw if str(u).strip()]
+            else:
+                unks = None
+        return str(j["action"]), score, unks, True
     except Exception:
-        return ("allow" if code == 200 else f"http_{code}"), 0, []
+        return "measurement_error", None, None, False
+
+
+def classify_unknowns(unks: list[str] | None) -> str:
+    if unks is None:
+        return "unavailable"
+    return "observed_present" if len(unks) > 0 else "observed_none"
 
 
 def run_eval_suite(
@@ -211,7 +219,6 @@ def run_eval_suite(
         nonce = solve_pow(m_tok.group(1), m_tgt.group(1), mem_kib)
         set_ck = resp_hdrs.get("Set-Cookie") or resp_hdrs.get("set-cookie") or ""
         issued_ck = set_ck.split(";", 1)[0] if "guard_sid=" in set_ck else ""
-        # Attempt cross-session relay with a different signed session cookie -> MUST be 403
         relay_code, _, _, _ = http_req(
             f"{target}/__ghp/solve",
             method="POST",
@@ -222,7 +229,6 @@ def run_eval_suite(
             },
             ctx=ctx,
         )
-        # Redeem with genuine session cookie -> MUST be 200
         ok_code, _, ok_body, _ = http_req(
             f"{target}/__ghp/solve",
             method="POST",
@@ -245,8 +251,8 @@ def run_eval_suite(
                 latency_ms=round(ms, 2),
                 attempts=1,
                 flagged=1 if passed else 0,
-                unknowns_observed=0 if target.startswith("https://") else 1,
-                notes="Memory-hard PoW + signed session binding",
+                unknowns_status="unavailable",
+                notes="Early challenge page does not expose X-Guard-Unknowns",
             )
         )
     else:
@@ -261,7 +267,7 @@ def run_eval_suite(
                 latency_ms=round(ms, 2),
                 attempts=1,
                 flagged=0,
-                unknowns_observed=0 if target.startswith("https://") else 1,
+                unknowns_status="unavailable",
             )
         )
 
@@ -284,20 +290,21 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    act, score, unks = parse_whoami(code, data)
-    det_wd = act in ("tarpit", "challenge", "trap", "block", "interstitial")
+    act, score, unks, ok_m = parse_whoami(code, data)
+    det_wd = ok_m and act in ("tarpit", "challenge", "trap", "block", "interstitial")
     results.append(
         ScenarioResult(
             name="playwright_stealth_webdriver",
             category="adversarial",
             group="adv_headless",
-            status="PASS" if det_wd else "FAIL",
+            status="ERROR" if not ok_m else ("PASS" if det_wd else "FAIL"),
             expected="tarpit|challenge|trap|block",
             observed=f"{act} (score={score})",
             latency_ms=round(ms, 2),
             attempts=1,
             flagged=1 if det_wd else 0,
-            unknowns_observed=1 if unks else 0,
+            measurement_error=not ok_m,
+            unknowns_status=classify_unknowns(unks),
         )
     )
 
@@ -320,38 +327,27 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    act, score, unks = parse_whoami(code, data)
-    det_clk = score >= 35 or act != "allow"
+    act, score, unks, ok_m = parse_whoami(code, data)
+    det_clk = ok_m and ((score or 0) >= 35 or act != "allow")
     results.append(
         ScenarioResult(
             name="clock_raf_spoof_visible",
             category="adversarial",
             group="adv_headless",
-            status="PASS" if det_clk else "FAIL",
+            status="ERROR" if not ok_m else ("PASS" if det_clk else "FAIL"),
             expected="score>=35 (clock_skew_js)",
             observed=f"{act} (score={score})",
             latency_ms=round(ms, 2),
             attempts=1,
             flagged=1 if det_clk else 0,
-            unknowns_observed=1 if unks else 0,
+            measurement_error=not ok_m,
+            unknowns_status=classify_unknowns(unks),
         )
     )
 
     # 4) Agentic browser linear velocity crawl (9 unique content paths in <1s)
     ck_nav = sid_cookie(f"ev-nav-{run_id}", session_secret)
-    nav_act, nav_score, nav_ms = "allow", 0, 0.0
     for i in range(9):
-        code, _, data, nav_ms = http_req(
-            f"{target}/whoami?page={i}",
-            headers={
-                "User-Agent": DESKTOP_CHROME_UA,
-                "Accept-Language": "en-US,en;q=0.9",
-                "Sec-Fetch-Mode": "navigate",
-                "Cookie": ck_nav,
-            },
-            ctx=ctx,
-        )
-        # Use unique normalized paths to trigger nav_velocity_linear
         http_req(
             f"{target}/article/topic-{run_id}-{i}",
             headers={
@@ -372,20 +368,21 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    nav_act, nav_score, nav_unks = parse_whoami(code, data)
-    det_nav = nav_score >= 30 or nav_act != "allow"
+    nav_act, nav_score, nav_unks, ok_m = parse_whoami(code, data)
+    det_nav = ok_m and ((nav_score or 0) >= 30 or nav_act != "allow")
     results.append(
         ScenarioResult(
             name="agentic_linear_crawler",
             category="adversarial",
             group="adv_agentic",
-            status="PASS" if det_nav else "FAIL",
+            status="ERROR" if not ok_m else ("PASS" if det_nav else "FAIL"),
             expected="score>=30 (nav_velocity_linear)",
             observed=f"{nav_act} (score={nav_score})",
             latency_ms=round(nav_ms, 2),
             attempts=1,
             flagged=1 if det_nav else 0,
-            unknowns_observed=1 if nav_unks else 0,
+            measurement_error=not ok_m,
+            unknowns_status=classify_unknowns(nav_unks),
         )
     )
 
@@ -418,20 +415,21 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    act, score, unks = parse_whoami(code, data)
-    det_lie = code == 403 or act == "block"
+    act, score, unks, ok_m = parse_whoami(code, data)
+    det_lie = ok_m and (code == 403 or act == "block")
     results.append(
         ScenarioResult(
             name="labyrinth_and_consent_lie",
             category="adversarial",
             group="adv_agentic",
-            status="PASS" if det_lie else "FAIL",
+            status="ERROR" if not ok_m else ("PASS" if det_lie else "FAIL"),
             expected="403 block",
             observed=f"HTTP {code} ({act})",
             latency_ms=round(ms, 2),
             attempts=1,
             flagged=1 if det_lie else 0,
-            unknowns_observed=1 if unks else 0,
+            measurement_error=not ok_m,
+            unknowns_status=classify_unknowns(unks),
         )
     )
 
@@ -447,25 +445,25 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    act, score, unks = parse_whoami(code, data)
-    det_recon = act != "allow" or ms >= 100.0 or code in (403, 429)
-    # Score is at least 50 (tarpit) even with full Chrome headers -> latency >= tarpit.min_ms or escalated
+    act, score, unks, ok_m = parse_whoami(code, data)
+    det_recon = ok_m and (act not in ("allow", "measurement_error") or ms >= 100.0 or code in (403, 429))
     results.append(
         ScenarioResult(
             name="recon_fuzzer_probe",
             category="adversarial",
             group="adv_recon",
-            status="PASS" if det_recon else "FAIL",
+            status="ERROR" if not ok_m else ("PASS" if det_recon else "FAIL"),
             expected="tarpit/challenge/block (recon_probe)",
             observed=f"HTTP {code} ({act}, {ms:.1f}ms)",
             latency_ms=round(ms, 2),
             attempts=1,
             flagged=1 if det_recon else 0,
-            unknowns_observed=1 if (unks or not target.startswith("https://")) else 0,
+            measurement_error=not ok_m,
+            unknowns_status=classify_unknowns(unks),
         )
     )
 
-    # 7) Optional live curl_cffi Chrome TLS impersonator (behavioral defense even when JA4 mimics Chrome)
+    # 7) Optional live curl_cffi Chrome TLS impersonator
     try:
         from curl_cffi import requests as cffi_requests  # type: ignore
 
@@ -477,20 +475,21 @@ def run_eval_suite(
             headers={"Accept-Language": "en-US,en;q=0.9", "Sec-Fetch-Mode": "navigate"},
         )
         cffi_ms = (time.perf_counter() - t0) * 1000.0
-        cffi_act, cffi_score, cffi_unks = parse_whoami(r.status_code, r.content)
-        det_cffi = cffi_act in ("tarpit", "challenge", "trap", "block") or cffi_score >= 70
+        cffi_act, cffi_score, cffi_unks, ok_m = parse_whoami(r.status_code, r.content)
+        det_cffi = ok_m and (cffi_act in ("tarpit", "challenge", "trap", "block") or (cffi_score or 0) >= 70)
         results.append(
             ScenarioResult(
                 name="curl_cffi_chrome_impersonate",
                 category="adversarial",
                 group="adv_tls_impersonator",
-                status="PASS" if det_cffi else "FAIL",
+                status="ERROR" if not ok_m else ("PASS" if det_cffi else "FAIL"),
                 expected="caught by behavioral layer despite Chrome TLS",
                 observed=f"HTTP {r.status_code} ({cffi_act}, score={cffi_score})",
                 latency_ms=round(cffi_ms, 2),
                 attempts=1,
                 flagged=1 if det_cffi else 0,
-                unknowns_observed=1 if cffi_unks else 0,
+                measurement_error=not ok_m,
+                unknowns_status=classify_unknowns(cffi_unks),
             )
         )
     except ImportError:
@@ -505,6 +504,7 @@ def run_eval_suite(
                 latency_ms=0.0,
                 attempts=0,
                 flagged=0,
+                unknowns_status="not_applicable",
                 notes="pip install curl_cffi to enable live TLS impersonation test",
             )
         )
@@ -532,6 +532,7 @@ def run_eval_suite(
                 latency_ms=round(pw_ms, 2),
                 attempts=1,
                 flagged=1 if st in (200, 403) else 0,
+                unknowns_status="unavailable",
             )
         )
     except ImportError:
@@ -546,20 +547,38 @@ def run_eval_suite(
                 latency_ms=0.0,
                 attempts=0,
                 flagged=0,
+                unknowns_status="not_applicable",
                 notes="pip install playwright && playwright install chromium to enable",
             )
         )
 
     # =========================================================================
-    # BENIGN / FALSE-POSITIVE SAFETY SUITE (TARGET: 0% FP)
+    # BENIGN USER PROFILES (EXCLUDES INFRASTRUCTURE HEALTH PROBES)
     # =========================================================================
 
     def check_benign(name: str, group: str, path: str, headers: dict[str, str], notes: str = ""):
         code, _, data, ms = http_req(f"{target}{path}", headers=headers, ctx=ctx)
-        act, score, unks = parse_whoami(code, data)
-        # Allow or warn (< tarpit) is non-blocking for real users (note: over HTTPS from Python stdlib,
-        # JA4 adds +15 which still stays score=15 < warn(20) = allow!).
-        ok = code == 200 and act in ("allow", "warn") and score < 40
+        act, score, unks, ok_m = parse_whoami(code, data)
+        if not ok_m:
+            results.append(
+                ScenarioResult(
+                    name=name,
+                    category="benign",
+                    group=group,
+                    status="ERROR",
+                    expected="200 allow/warn (score<40)",
+                    observed=f"HTTP {code} (measurement_error)",
+                    latency_ms=round(ms, 2),
+                    attempts=1,
+                    flagged=0,
+                    measurement_error=True,
+                    unknowns_status="unavailable",
+                    notes=notes,
+                )
+            )
+            return
+        ok = code == 200 and act in ("allow", "warn") and (score is not None and score < 40)
+        unk_lbl = len(unks) if unks is not None else "unavail"
         results.append(
             ScenarioResult(
                 name=name,
@@ -567,11 +586,12 @@ def run_eval_suite(
                 group=group,
                 status="PASS" if ok else "FAIL",
                 expected="200 allow/warn (score<40)",
-                observed=f"HTTP {code} ({act}, score={score}, unknowns={len(unks)})",
+                observed=f"HTTP {code} ({act}, score={score}, unknowns={unk_lbl})",
                 latency_ms=round(ms, 2),
                 attempts=1,
                 flagged=0 if ok else 1,
-                unknowns_observed=1 if unks else 0,
+                measurement_error=False,
+                unknowns_status=classify_unknowns(unks),
                 notes=notes,
             )
         )
@@ -616,17 +636,17 @@ def run_eval_suite(
     )
 
     check_benign(
-        "screen_reader_nojs_human",
-        "benign_a11y",
+        "nojs_browser_headers_profile",
+        "benign_nojs",
         "/whoami",
         {
             "User-Agent": DESKTOP_CHROME_UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
             "Sec-Fetch-Mode": "navigate",
-            "Cookie": sid_cookie(f"fp-a11y-{run_id}", session_secret),
+            "Cookie": sid_cookie(f"fp-nojs-{run_id}", session_secret),
         },
-        notes="No JS beacon fired; must remain unblocked",
+        notes="Programmatic HTTP profile without JS; does not test real screen-reader DOM/ARIA traversal",
     )
 
     # Background tab (tab_hidden=true with 0 rAF frames must NOT false-positive)
@@ -640,7 +660,7 @@ def run_eval_suite(
     )
     check_benign(
         "background_tab_hidden",
-        "benign_a11y",
+        "benign_background_tab",
         "/whoami",
         {
             "User-Agent": DESKTOP_CHROME_UA,
@@ -651,7 +671,7 @@ def run_eval_suite(
         notes="tab_hidden=true exempts rAF throttling",
     )
 
-    # Rapid SPA XHR/fetch burst (12 /api/v1/* calls with Sec-Fetch-Dest: empty -> must NOT trigger nav_velocity_linear)
+    # Rapid SPA XHR/fetch burst (12 /api/v1/* calls with Sec-Fetch-Dest: empty)
     ck_spa = sid_cookie(f"fp-spa-{run_id}", session_secret)
     for i in range(12):
         http_req(
@@ -679,7 +699,7 @@ def run_eval_suite(
         notes="12 rapid API calls must not trigger nav_velocity_linear",
     )
 
-    # Corporate NAT shared IP: another human with a clean signed guard_sid must NOT inherit ev-lie's block!
+    # Corporate NAT shared IP: clean signed guard_sid must NOT inherit bot block
     check_benign(
         "corporate_nat_shared_ip",
         "benign_nat_proxy",
@@ -693,22 +713,26 @@ def run_eval_suite(
         notes="Distinct signed guard_sid stays clean despite bot on same source IP",
     )
 
-    # Allowlisted health probe
-    code, _, data, ms = http_req(
+    # =========================================================================
+    # INFRASTRUCTURE PROBES (SEPARATED FROM USER FPR & TELEMETRY DENOMINATORS)
+    # =========================================================================
+    code, _, _, ms = http_req(
         f"{target}/healthz", headers={"User-Agent": "curl/8.4.0"}, ctx=ctx
     )
     results.append(
         ScenarioResult(
             name="allowlisted_health_probe",
-            category="benign",
-            group="benign_allowlist",
+            category="infra",
+            group="infra_health",
             status="PASS" if code == 200 else "FAIL",
             expected="200 allowlisted",
             observed=f"HTTP {code}",
             latency_ms=round(ms, 2),
             attempts=1,
             flagged=0 if code == 200 else 1,
-            unknowns_observed=0,
+            measurement_error=False,
+            unknowns_status="not_applicable",
+            notes="Allowlisted health probe; excluded from user FPR and client telemetry denominators",
         )
     )
 
@@ -716,69 +740,123 @@ def run_eval_suite(
 
 
 def summarize_category(rows: list[ScenarioResult]) -> dict:
-    total_attempts = sum(r.attempts for r in rows)
-    flagged_attempts = sum(r.flagged for r in rows)
-    unknown_attempts = sum(r.unknowns_observed for r in rows)
-    by_attempt_pct = (flagged_attempts / total_attempts * 100.0) if total_attempts else 0.0
-    unknown_pct = (unknown_attempts / total_attempts * 100.0) if total_attempts else 0.0
+    active = [r for r in rows if r.status != "SKIP"]
+    measurement_errors = sum(1 for r in active if r.measurement_error or r.status == "ERROR")
+    valid = [r for r in active if not r.measurement_error and r.status != "ERROR"]
+
+    total_attempts = sum(r.attempts for r in valid)
+    flagged_attempts = sum(r.flagged for r in valid)
+    by_attempt_pct = (
+        round((flagged_attempts / total_attempts) * 100.0, 2)
+        if total_attempts > 0
+        else None
+    )
 
     groups: dict[str, list[ScenarioResult]] = {}
-    for r in rows:
+    for r in valid:
         groups.setdefault(r.group, []).append(r)
-    group_rates = []
+    group_rates: list[float] = []
     for g_rows in groups.values():
         ga = sum(r.attempts for r in g_rows)
         gf = sum(r.flagged for r in g_rows)
         if ga > 0:
             group_rates.append(gf / ga)
-    by_group_pct = (sum(group_rates) / len(group_rates) * 100.0) if group_rates else 0.0
+    by_group_pct = (
+        round((sum(group_rates) / len(group_rates)) * 100.0, 2)
+        if group_rates
+        else None
+    )
+
+    # Tri-state unknowns accounting: separate observed, unavailable, and not_applicable
+    obs_present = sum(r.attempts for r in valid if r.unknowns_status == "observed_present")
+    obs_none = sum(r.attempts for r in valid if r.unknowns_status == "observed_none")
+    obs_total = obs_present + obs_none
+    unavailable = sum(r.attempts for r in active if r.unknowns_status == "unavailable")
+    not_applicable = sum(1 for r in rows if r.unknowns_status == "not_applicable")
+    unknowns_pct = (
+        round((obs_present / obs_total) * 100.0, 2)
+        if obs_total > 0
+        else None
+    )
+
     return {
         "flagged_attempts": flagged_attempts,
         "total_attempts": total_attempts,
-        "by_attempt_pct": round(by_attempt_pct, 2),
+        "by_attempt_pct": by_attempt_pct,
         "groups": len(group_rates),
-        "by_group_equal_weight_pct": round(by_group_pct, 2),
-        "unknown_attempts": unknown_attempts,
-        "unknowns_pct": round(unknown_pct, 2),
+        "by_group_equal_weight_pct": by_group_pct,
+        "measurement_errors": measurement_errors,
+        "unknowns_present": obs_present,
+        "unknowns_measured": obs_total,
+        "unknowns_unavailable": unavailable,
+        "unknowns_not_applicable": not_applicable,
+        "unknowns_pct": unknowns_pct,
     }
 
 
 def build_summary(results: list[ScenarioResult]) -> dict:
-    adv = [r for r in results if r.category == "adversarial" and r.status != "SKIP"]
-    ben = [r for r in results if r.category == "benign" and r.status != "SKIP"]
+    adv = [r for r in results if r.category == "adversarial"]
+    ben = [r for r in results if r.category == "benign"]
+    inf = [r for r in results if r.category == "infra"]
     return {
         "adversarial": summarize_category(adv),
         "benign": summarize_category(ben),
+        "infra": summarize_category(inf),
         "skipped": sum(1 for r in results if r.status == "SKIP"),
-        "failed": sum(1 for r in results if r.status == "FAIL"),
+        "failed": sum(1 for r in results if r.status in ("FAIL", "ERROR")),
     }
+
+
+def _fmt_pct(val: float | None, num: int, den: int) -> str:
+    if val is None or den == 0:
+        return "null (n=0)"
+    return f"{val:.1f}% ({num}/{den})"
+
+
+def _fmt_group_pct(val: float | None, groups: int) -> str:
+    if val is None or groups == 0:
+        return "null (0 groups)"
+    return f"{val:.1f}% ({groups} groups)"
 
 
 def print_report(results: list[ScenarioResult]) -> int:
     summary = build_summary(results)
     adv_s = summary["adversarial"]
     ben_s = summary["benign"]
+    inf_s = summary["infra"]
 
-    print("\n| Scenario | Category | Group | Status | Expected | Observed | Latency |")
+    print("\n| Scenario | Category | Group | Status | Unknowns | Observed | Latency |")
     print("|---|---|---|---|---|---|---:|")
     for r in results:
         lat = f"{r.latency_ms:.1f} ms" if r.status != "SKIP" else "-"
-        print(f"| `{r.name}` | {r.category} | `{r.group}` | **{r.status}** | {r.expected} | {r.observed} | {lat} |")
+        print(
+            f"| `{r.name}` | {r.category} | `{r.group}` | **{r.status}** | "
+            f"`{r.unknowns_status}` | {r.observed} | {lat} |"
+        )
 
     print(
-        f"\nAdversarial (TPR): by-attempt = {adv_s['by_attempt_pct']:.1f}% "
-        f"({adv_s['flagged_attempts']}/{adv_s['total_attempts']}), "
-        f"by-group (equal weight) = {adv_s['by_group_equal_weight_pct']:.1f}% ({adv_s['groups']} groups), "
-        f"unknowns = {adv_s['unknowns_pct']:.1f}% ({adv_s['unknown_attempts']}/{adv_s['total_attempts']})"
+        f"\nAdversarial (TPR): by-attempt = {_fmt_pct(adv_s['by_attempt_pct'], adv_s['flagged_attempts'], adv_s['total_attempts'])}, "
+        f"by-group (equal weight) = {_fmt_group_pct(adv_s['by_group_equal_weight_pct'], adv_s['groups'])}, "
+        f"unknowns = {_fmt_pct(adv_s['unknowns_pct'], adv_s['unknowns_present'], adv_s['unknowns_measured'])} "
+        f"(unavail={adv_s['unknowns_unavailable']}, n/a={adv_s['unknowns_not_applicable']}), "
+        f"errors={adv_s['measurement_errors']}"
     )
     print(
-        f"Benign (FPR):      by-attempt = {ben_s['by_attempt_pct']:.1f}% "
-        f"({ben_s['flagged_attempts']}/{ben_s['total_attempts']}), "
-        f"by-group (equal weight) = {ben_s['by_group_equal_weight_pct']:.1f}% ({ben_s['groups']} groups), "
-        f"unknowns = {ben_s['unknowns_pct']:.1f}% ({ben_s['unknown_attempts']}/{ben_s['total_attempts']})"
+        f"Benign users (FPR): by-attempt = {_fmt_pct(ben_s['by_attempt_pct'], ben_s['flagged_attempts'], ben_s['total_attempts'])}, "
+        f"by-group (equal weight) = {_fmt_group_pct(ben_s['by_group_equal_weight_pct'], ben_s['groups'])}, "
+        f"unknowns = {_fmt_pct(ben_s['unknowns_pct'], ben_s['unknowns_present'], ben_s['unknowns_measured'])} "
+        f"(unavail={ben_s['unknowns_unavailable']}, n/a={ben_s['unknowns_not_applicable']}), "
+        f"errors={ben_s['measurement_errors']}"
+    )
+    print(
+        f"Infra probes:       by-attempt = {_fmt_pct(inf_s['by_attempt_pct'], inf_s['flagged_attempts'], inf_s['total_attempts'])}, "
+        f"errors={inf_s['measurement_errors']} (excluded from user FPR & client telemetry denominators)"
     )
     print(f"Skipped = {summary['skipped']}")
-    print("Note: Programmatic HTTP profiles complement — and do not replace — real-browser field telemetry.")
+    print(
+        "Note: Programmatic HTTP profiles complement — and do not replace — real-browser or "
+        "assistive-technology field telemetry."
+    )
 
     return 0 if summary["failed"] == 0 else 1
 
