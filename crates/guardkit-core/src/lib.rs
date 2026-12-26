@@ -403,10 +403,23 @@ impl GuardCore {
         if cfg.obs.json_logs {
             println!("{}", obs::format_json_log(&rec));
         }
+        let enqueue_otlp = cfg
+            .obs
+            .otlp_endpoint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         self.traces
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(rec, cfg.obs.max_traces);
+            .push_with_otlp(rec, cfg.obs.max_traces, enqueue_otlp);
+    }
+
+    /// Drain up to `max_batch` pending traces queued for OTLP export.
+    pub fn drain_otlp_traces(&self, max_batch: usize) -> Vec<obs::TraceRecord> {
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_otlp(max_batch)
     }
 
     /// Query recent traces with optional filters.

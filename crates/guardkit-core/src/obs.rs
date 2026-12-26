@@ -1,11 +1,13 @@
 //! Structured observability: W3C `traceparent` propagation, JSON access/security logs,
 //! bounded in-memory trace ring buffer (`GET /traces`), and constant-time admin auth.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{now_ms, random_hex};
+
+const MAX_PENDING_OTLP_TRACES: usize = 2048;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -16,6 +18,18 @@ pub struct ObsCfg {
     pub max_traces: usize,
     /// Require admin bearer token on `/healthz` and `/readyz` too (default: false for k8s probes).
     pub auth_health_endpoints: bool,
+    /// Optional OTLP/HTTP base URL (e.g. `http://127.0.0.1:4318`) for OpenTelemetry trace & metric export.
+    pub otlp_endpoint: Option<String>,
+    /// Optional extra HTTP headers sent on OTLP requests (e.g. `Authorization: Bearer ...`).
+    pub otlp_headers: HashMap<String, String>,
+    /// OpenTelemetry `service.name` resource attribute (default: `"ai-guardkit"`).
+    pub otlp_service_name: String,
+    /// Background OTLP flush interval in milliseconds (default: 5000).
+    pub otlp_flush_interval_ms: u64,
+    /// Maximum spans exported per OTLP/HTTP POST batch (default: 64).
+    pub otlp_batch_size: usize,
+    /// Also export periodic OTLP/HTTP metrics alongside traces when `otlp_endpoint` is set (default: true).
+    pub otlp_export_metrics: bool,
 }
 
 impl Default for ObsCfg {
@@ -24,6 +38,12 @@ impl Default for ObsCfg {
             json_logs: false,
             max_traces: 1000,
             auth_health_endpoints: false,
+            otlp_endpoint: None,
+            otlp_headers: HashMap::new(),
+            otlp_service_name: "ai-guardkit".to_string(),
+            otlp_flush_interval_ms: 5_000,
+            otlp_batch_size: 64,
+            otlp_export_metrics: true,
         }
     }
 }
@@ -51,9 +71,10 @@ pub struct TraceRecord {
     pub unknowns: Vec<String>,
 }
 
-/// Bounded in-memory ring buffer of recent request traces.
+/// Bounded in-memory ring buffer of recent request traces (+ optional bounded OTLP export queue).
 pub struct TraceBuffer {
     rows: VecDeque<TraceRecord>,
+    pending_otlp: VecDeque<TraceRecord>,
     max_rows: usize,
 }
 
@@ -61,17 +82,39 @@ impl TraceBuffer {
     pub fn new(max_rows: usize) -> Self {
         Self {
             rows: VecDeque::new(),
+            pending_otlp: VecDeque::new(),
             max_rows: max_rows.max(1),
         }
     }
 
     pub fn push(&mut self, rec: TraceRecord, max_rows: usize) {
+        self.push_with_otlp(rec, max_rows, false);
+    }
+
+    pub fn push_with_otlp(&mut self, rec: TraceRecord, max_rows: usize, enqueue_otlp: bool) {
         let cap = max_rows.max(1);
         self.max_rows = cap;
+        if enqueue_otlp {
+            while self.pending_otlp.len() >= MAX_PENDING_OTLP_TRACES {
+                self.pending_otlp.pop_front();
+            }
+            self.pending_otlp.push_back(rec.clone());
+        }
         while self.rows.len() >= cap {
             self.rows.pop_front();
         }
         self.rows.push_back(rec);
+    }
+
+    pub fn drain_otlp(&mut self, max_batch: usize) -> Vec<TraceRecord> {
+        let n = max_batch.max(1).min(self.pending_otlp.len());
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            if let Some(r) = self.pending_otlp.pop_front() {
+                out.push(r);
+            }
+        }
+        out
     }
 
     pub fn query(

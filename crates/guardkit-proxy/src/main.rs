@@ -7,6 +7,7 @@ fn usage_text() -> &'static str {
     "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]\n\
      \x20               [--tls-cert PEM --tls-key PEM] [--upstream-ca PEM]\n\
      \x20               [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH] [--audit-file PATH]\n\
+     \x20               [--redis-url URL] [--otlp-endpoint URL]\n\
      \x20               [--log-json] [--shadow] [--trust-proxy] [--strict-secrets] [--strict]\n\
      \x20      guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]\n\
      \x20      guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]\n\
@@ -27,6 +28,8 @@ fn usage_text() -> &'static str {
      \x20 --admin-token TOKEN         Require Bearer / X-Admin-Token on admin endpoints (or env GUARDKIT_ADMIN_TOKEN)\n\
      \x20 --state-file PATH           Persist sessions, credits, mandate usage & MCP pins across restarts (flushed every 30s & on shutdown)\n\
      \x20 --audit-file PATH           Append-only Ed25519 hash-chained NDJSON audit log written asynchronously off the hot path\n\
+     \x20 --redis-url URL             Redis / Valkey state sync backend (redis://[user:pass@]host[:port][/db] or env GUARDKIT_REDIS_URL)\n\
+     \x20 --otlp-endpoint URL         OpenTelemetry OTLP/HTTP base URL for traces & metrics (e.g. http://127.0.0.1:4318 or env GUARDKIT_OTLP_ENDPOINT)\n\
      \x20 --log-json                  Emit one structured JSON log line to stdout per handled request\n\
      \x20 --shadow                    Observe-only mode: score, log, and trace without blocking/challenging/trapping\n\
      \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
@@ -184,6 +187,12 @@ fn main() {
         .filter(|s| !s.trim().is_empty());
     let mut state_file: Option<String> = None;
     let mut audit_file: Option<String> = None;
+    let mut redis_url: Option<String> = std::env::var("GUARDKIT_REDIS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut otlp_endpoint: Option<String> = std::env::var("GUARDKIT_OTLP_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut log_json = false;
     let mut shadow = false;
     let mut trust_proxy = false;
@@ -258,6 +267,18 @@ fn main() {
             "--audit-file" => {
                 audit_file = Some(it.next().unwrap_or_else(|| {
                     eprintln!("error: --audit-file requires a path");
+                    std::process::exit(2);
+                }));
+            }
+            "--redis-url" => {
+                redis_url = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --redis-url requires a redis:// URL");
+                    std::process::exit(2);
+                }));
+            }
+            "--otlp-endpoint" => {
+                otlp_endpoint = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --otlp-endpoint requires an http(s):// URL");
                     std::process::exit(2);
                 }));
             }
@@ -354,7 +375,7 @@ fn main() {
         })
     });
 
-    if log_json || shadow || audit_file.is_some() {
+    if log_json || shadow || audit_file.is_some() || redis_url.is_some() || otlp_endpoint.is_some() {
         let mut c = core_cfg.unwrap_or_default();
         if log_json {
             c.obs.json_logs = true;
@@ -364,6 +385,12 @@ fn main() {
         }
         if let Some(ref af) = audit_file {
             c.mandates.audit_file = Some(af.clone());
+        }
+        if let Some(ref rurl) = redis_url {
+            c.store.redis_url = Some(rurl.clone());
+        }
+        if let Some(ref otlp) = otlp_endpoint {
+            c.obs.otlp_endpoint = Some(otlp.clone());
         }
         core_cfg = Some(c);
     }
@@ -519,6 +546,7 @@ fn main() {
             std::process::exit(2);
         })
     });
+    let otlp_ca_pem = upstream_ca_pem.clone();
     let proxy_opts = proxy::ProxyOptions {
         trust_proxy_headers: trust_proxy,
         upstream_ca_pem,
@@ -530,6 +558,57 @@ fn main() {
 
     let server_res: Result<(), String> = rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        // Optional Redis / Valkey multi-node state sync backend
+        let redis_handle = if let Some(ref rurl) = core.config().store.redis_url {
+            let ep = guardkit_proxy::redis_sync::parse_redis_url(rurl)?;
+            let rkey = core.config().store.redis_key.clone();
+            let rttl = core.config().store.redis_ttl_s;
+            let rint = core.config().store.redis_sync_interval_s;
+            match guardkit_proxy::redis_sync::sync_once(&ep, &rkey, rttl, &core).await {
+                Ok(n) => eprintln!(
+                    "guardkit redis state backend connected ({}:{}, key='{}', merged_sessions={n})",
+                    ep.host, ep.port, rkey
+                ),
+                Err(e) => eprintln!(
+                    "warning: initial redis state sync failed ({}:{}): {e} (running with local sharded store)",
+                    ep.host, ep.port
+                ),
+            }
+            Some(guardkit_proxy::redis_sync::spawn_redis_sync(
+                ep,
+                rkey,
+                rttl,
+                rint,
+                core.clone(),
+                shutdown_rx.clone(),
+            ))
+        } else {
+            None
+        };
+
+        // Optional OpenTelemetry OTLP/HTTP trace & metric exporter
+        let otlp_handle = if let Some(ref ep) = core.config().obs.otlp_endpoint {
+            if !ep.trim().is_empty() {
+                let conn = guardkit_proxy::upstream::UpstreamConnector::new(
+                    std::time::Duration::from_secs(5),
+                    otlp_ca_pem.as_deref(),
+                )?;
+                let otlp_client =
+                    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                        .build(conn);
+                eprintln!("guardkit OTLP exporter enabled -> {ep}");
+                Some(guardkit_proxy::otlp::spawn_otlp_exporter(
+                    otlp_client,
+                    core.clone(),
+                    shutdown_rx.clone(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let serve_fut: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>>>> =
             match (tls_cert, tls_key) {
@@ -577,6 +656,12 @@ fn main() {
 
         let res = serve_fut.await.map_err(|e| e.to_string());
         shutdown_core.flush_audit();
+        if let Some(h) = otlp_handle {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h).await;
+        }
+        if let Some(h) = redis_handle {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h).await;
+        }
         if let Some(ref path_str) = shutdown_state {
             if let Err(e) = shutdown_core.save_state_file(std::path::Path::new(path_str)) {
                 eprintln!("warning: failed to flush state file '{path_str}': {e}");

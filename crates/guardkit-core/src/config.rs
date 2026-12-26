@@ -283,12 +283,28 @@ pub struct StoreCfg {
     /// Trust inbound `X-Guard-Session` header (disabled by default; enable only behind a trusted internal adapter).
     #[serde(default)]
     pub trust_session_header: bool,
+    /// Optional Redis / Valkey connection URL (`redis://[user:password@]host[:port][/db]`) for
+    /// multi-node state synchronization as an alternative to peer `/state` + `/sync`.
+    #[serde(default)]
+    pub redis_url: Option<String>,
+    /// Redis / Valkey key used to store the synchronized `StateSnapshot` JSON (default: `"guardkit:state"`).
+    #[serde(default = "default_redis_key")]
+    pub redis_key: String,
+    /// Background Redis / Valkey synchronization interval in seconds (default: 10).
+    #[serde(default = "default_redis_sync_s")]
+    pub redis_sync_interval_s: u64,
+    /// Expiration TTL applied to the synchronized Redis / Valkey state key in seconds (default: 86400).
+    #[serde(default = "default_redis_ttl_s")]
+    pub redis_ttl_s: u64,
 }
 fn sttl() -> u64 { 3600 }
 fn cttl() -> u64 { 300 }
 fn msess() -> usize { 10_000 }
 fn mchal() -> usize { 10_000 }
 fn ssec() -> String { DEFAULT_SESSION_SECRET.into() }
+fn default_redis_key() -> String { "guardkit:state".into() }
+fn default_redis_sync_s() -> u64 { 10 }
+fn default_redis_ttl_s() -> u64 { 86_400 }
 impl Default for StoreCfg {
     fn default() -> Self {
         Self {
@@ -298,6 +314,10 @@ impl Default for StoreCfg {
             max_challenges: 10_000,
             session_secret: ssec(),
             trust_session_header: false,
+            redis_url: None,
+            redis_key: default_redis_key(),
+            redis_sync_interval_s: default_redis_sync_s(),
+            redis_ttl_s: default_redis_ttl_s(),
         }
     }
 }

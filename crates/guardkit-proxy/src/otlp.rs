@@ -1,0 +1,378 @@
+//! Zero-dependency OpenTelemetry OTLP/HTTP JSON exporter for traces (`/v1/traces`) and
+//! metrics (`/v1/metrics`), compatible with OpenTelemetry Collector, Jaeger, Grafana Tempo,
+//! Datadog, and Honeycomb.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use guardkit_core::obs::{ObsCfg, TraceRecord};
+use guardkit_core::{GuardCore, StatsSnapshot};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::header::{self, HeaderName, HeaderValue};
+use hyper::{Request, Uri};
+use hyper_util::client::legacy::Client;
+
+use crate::upstream::UpstreamConnector;
+
+const OTLP_TIMEOUT_MS: u64 = 5_000;
+const MAX_OTLP_RESP_BYTES: usize = 16 * 1024;
+
+/// Build an OpenTelemetry `ExportTraceServiceRequest` JSON payload for a batch of `TraceRecord`s.
+pub fn build_otlp_traces_json(service_name: &str, traces: &[TraceRecord]) -> String {
+    let spans: Vec<serde_json::Value> = traces
+        .iter()
+        .map(|t| {
+            let start_ns = (t.ts_ms as u128).saturating_mul(1_000_000);
+            let end_ns = start_ns.saturating_add((t.duration_ms as u128).saturating_mul(1_000_000));
+            let mut attrs = vec![
+                kv_str("http.request.method", &t.method),
+                kv_str("url.path", &t.path),
+                kv_int("http.response.status_code", t.status as i64),
+                kv_str("network.protocol.name", &t.proto),
+                kv_str("client.address", &t.client_ip),
+                kv_str("guardkit.action", &t.action),
+                kv_int("guardkit.score", t.score as i64),
+            ];
+            if let Some(ref ja4) = t.ja4 {
+                attrs.push(kv_str("guardkit.ja4", ja4));
+            }
+            if !t.signals.is_empty() {
+                attrs.push(kv_str("guardkit.signals", &t.signals.join(",")));
+            }
+            if let Some(ref agent) = t.agent {
+                attrs.push(kv_str("guardkit.agent", agent));
+            }
+            if let Some(ref tool) = t.mcp_tool {
+                attrs.push(kv_str("guardkit.mcp.tool", tool));
+            }
+            if let Some(ref pay) = t.payment {
+                attrs.push(kv_str("guardkit.payment", pay));
+            }
+            if !t.unknowns.is_empty() {
+                attrs.push(kv_str("guardkit.unknowns", &t.unknowns.join(",")));
+            }
+            let status_code = if t.status >= 500 { 2 } else { 1 }; // 1 = OK, 2 = ERROR
+            serde_json::json!({
+                "traceId": t.trace_id,
+                "spanId": t.span_id,
+                "name": format!("{} {}", t.method, t.path),
+                "kind": 2, // SPAN_KIND_SERVER
+                "startTimeUnixNano": start_ns.to_string(),
+                "endTimeUnixNano": end_ns.to_string(),
+                "attributes": attrs,
+                "status": { "code": status_code }
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    kv_str("service.name", service_name),
+                    kv_str("service.version", env!("CARGO_PKG_VERSION"))
+                ]
+            },
+            "scopeSpans": [{
+                "scope": {
+                    "name": "ai-guardkit",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "spans": spans
+            }]
+        }]
+    })
+    .to_string()
+}
+
+/// Build an OpenTelemetry `ExportMetricsServiceRequest` JSON payload from a `StatsSnapshot`.
+pub fn build_otlp_metrics_json(service_name: &str, snap: &StatsSnapshot, now_ns: u128) -> String {
+    let ts = now_ns.to_string();
+    let metrics = vec![
+        otlp_sum("guardkit.requests.total", snap.requests_total, &ts),
+        otlp_sum("guardkit.allowlisted.total", snap.allowlisted_total, &ts),
+        otlp_sum("guardkit.rate_limited.total", snap.rate_limited_total, &ts),
+        otlp_sum("guardkit.pow.issued", snap.pow_issued, &ts),
+        otlp_sum("guardkit.pow.passed", snap.pow_passed, &ts),
+        otlp_sum("guardkit.mcp.calls.allowed", snap.mcp_calls_allowed, &ts),
+        otlp_sum("guardkit.mcp.calls.blocked", snap.mcp_calls_blocked, &ts),
+        otlp_sum("guardkit.paywall.paid", snap.paywall_paid, &ts),
+        otlp_sum("guardkit.paywall.challenged", snap.paywall_challenged, &ts),
+        otlp_sum("guardkit.consent.granted", snap.consent_granted, &ts),
+        otlp_gauge("guardkit.active_sessions", snap.active_sessions as u64, &ts),
+        otlp_gauge("guardkit.active_challenges", snap.active_challenges as u64, &ts),
+    ];
+
+    serde_json::json!({
+        "resourceMetrics": [{
+            "resource": {
+                "attributes": [
+                    kv_str("service.name", service_name),
+                    kv_str("service.version", env!("CARGO_PKG_VERSION"))
+                ]
+            },
+            "scopeMetrics": [{
+                "scope": {
+                    "name": "ai-guardkit",
+                    "version": env!("CARGO_PKG_VERSION")
+                },
+                "metrics": metrics
+            }]
+        }]
+    })
+    .to_string()
+}
+
+fn kv_str(k: &str, v: &str) -> serde_json::Value {
+    serde_json::json!({ "key": k, "value": { "stringValue": v } })
+}
+
+fn kv_int(k: &str, v: i64) -> serde_json::Value {
+    serde_json::json!({ "key": k, "value": { "intValue": v.to_string() } })
+}
+
+fn otlp_sum(name: &str, val: u64, ts_ns: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "sum": {
+            "aggregationTemporality": 2, // CUMULATIVE
+            "isMonotonic": true,
+            "dataPoints": [{
+                "timeUnixNano": ts_ns,
+                "asInt": val.to_string()
+            }]
+        }
+    })
+}
+
+fn otlp_gauge(name: &str, val: u64, ts_ns: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "gauge": {
+            "dataPoints": [{
+                "timeUnixNano": ts_ns,
+                "asInt": val.to_string()
+            }]
+        }
+    })
+}
+
+fn resolve_signal_url(endpoint: &str, suffix: &str) -> Result<Uri, String> {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    let full = if trimmed.ends_with("/v1/traces") || trimmed.ends_with("/v1/metrics") {
+        let base = trimmed
+            .trim_end_matches("/v1/traces")
+            .trim_end_matches("/v1/metrics");
+        format!("{base}{suffix}")
+    } else {
+        format!("{trimmed}{suffix}")
+    };
+    let uri: Uri = full.parse().map_err(|e| format!("invalid OTLP URL '{full}': {e}"))?;
+    match uri.scheme_str() {
+        Some("http") | Some("https") => Ok(uri),
+        _ => Err(format!("OTLP endpoint must use http:// or https:// (got '{full}')")),
+    }
+}
+
+async fn post_otlp_json(
+    client: &Client<UpstreamConnector, Full<Bytes>>,
+    uri: Uri,
+    cfg: &ObsCfg,
+    payload: String,
+) -> Result<(), String> {
+    let mut rb = Request::builder()
+        .method("POST")
+        .uri(uri.clone())
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json");
+    if let Some(auth) = uri.authority() {
+        rb = rb.header(header::HOST, auth.as_str());
+    }
+    for (k, v) in &cfg.otlp_headers {
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.trim().as_bytes()),
+            HeaderValue::from_str(v.trim()),
+        ) {
+            rb = rb.header(hn, hv);
+        }
+    }
+    let req = rb
+        .body(Full::new(Bytes::from(payload)))
+        .map_err(|e| format!("otlp request build: {e}"))?;
+
+    let res = tokio::time::timeout(
+        Duration::from_millis(OTLP_TIMEOUT_MS),
+        client.request(req),
+    )
+    .await
+    .map_err(|_| "otlp export timeout".to_string())?
+    .map_err(|e| format!("otlp http error: {e}"))?;
+
+    let status = res.status();
+    let _ = Limited::new(res.into_body(), MAX_OTLP_RESP_BYTES)
+        .collect()
+        .await;
+    if !status.is_success() {
+        return Err(format!("otlp collector returned HTTP {status}"));
+    }
+    Ok(())
+}
+
+/// Export one batch of pending traces (and optionally current metrics) to the configured OTLP collector.
+pub async fn flush_once(
+    client: &Client<UpstreamConnector, Full<Bytes>>,
+    core: &GuardCore,
+) -> Result<usize, String> {
+    let cfg = core.config();
+    let Some(ref endpoint) = cfg.obs.otlp_endpoint else {
+        return Ok(0);
+    };
+    if endpoint.trim().is_empty() {
+        return Ok(0);
+    }
+
+    let batch = core.drain_otlp_traces(cfg.obs.otlp_batch_size.max(1));
+    let exported = batch.len();
+    if !batch.is_empty() {
+        let traces_uri = resolve_signal_url(endpoint, "/v1/traces")?;
+        let payload = build_otlp_traces_json(&cfg.obs.otlp_service_name, &batch);
+        post_otlp_json(client, traces_uri, &cfg.obs, payload).await?;
+    }
+
+    if cfg.obs.otlp_export_metrics {
+        let metrics_uri = resolve_signal_url(endpoint, "/v1/metrics")?;
+        let snap = core.stats_snapshot();
+        let now_ns = (guardkit_core::now_ms() as u128).saturating_mul(1_000_000);
+        let payload = build_otlp_metrics_json(&cfg.obs.otlp_service_name, &snap, now_ns);
+        post_otlp_json(client, metrics_uri, &cfg.obs, payload).await?;
+    }
+
+    Ok(exported)
+}
+
+/// Spawn the background OTLP periodic exporter task with graceful flush on shutdown.
+pub fn spawn_otlp_exporter(
+    client: Client<UpstreamConnector, Full<Bytes>>,
+    core: GuardCore,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let interval_ms = core.config().obs.otlp_flush_interval_ms.clamp(500, 300_000);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {
+                    if let Err(e) = flush_once(&client, &core).await {
+                        eprintln!("warning: OTLP export failed: {e}");
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        let _ = flush_once(&client, &core).await;
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use hyper::service::service_fn;
+    use hyper::{Response, StatusCode};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn otlp_exporter_posts_valid_traces_and_metrics_json() {
+        let received: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recv_bg = received.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = recv_bg.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let rec = rec.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let auth = req
+                                .headers()
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            assert_eq!(auth.as_deref(), Some("Bearer otlp-secret"));
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            rec.lock().unwrap().push((path, json));
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from("{}")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut cfg = guardkit_core::Config::default();
+        cfg.obs.otlp_endpoint = Some(format!("http://{addr}"));
+        cfg.obs.otlp_service_name = "guardkit-test".into();
+        cfg.obs
+            .otlp_headers
+            .insert("Authorization".into(), "Bearer otlp-secret".into());
+        let core = GuardCore::new(Some(cfg));
+
+        core.record_trace(TraceRecord {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: "00f067aa0ba902b7".into(),
+            ts_ms: 1_700_000_000_000,
+            duration_ms: 12,
+            method: "GET".into(),
+            path: "/docs".into(),
+            status: 200,
+            client_ip: "203.0.113.10".into(),
+            sid: "ip:abc".into(),
+            proto: "h2".into(),
+            ja4: Some("t13d1516h2_abc_def".into()),
+            score: 15,
+            action: "allow".into(),
+            signals: vec!["ja4_mismatch".into()],
+            agent: None,
+            payment: None,
+            mcp_tool: None,
+            unknowns: vec!["js_unobserved".into()],
+        });
+
+        let connector = UpstreamConnector::new(Duration::from_secs(5), None).unwrap();
+        let client = Client::builder(TokioExecutor::new()).build(connector);
+        let exported = flush_once(&client, &core).await.unwrap();
+        assert_eq!(exported, 1);
+
+        let msgs = received.lock().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].0, "/v1/traces");
+        assert_eq!(
+            msgs[0].1["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"],
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(msgs[1].0, "/v1/metrics");
+        assert!(msgs[1].1["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 10);
+    }
+}

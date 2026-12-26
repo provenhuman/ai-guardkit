@@ -204,7 +204,8 @@ Requests matching `allowlist` (`ips` / IPv4 & IPv6 CIDRs, `paths` / prefix globs
 ```text
 Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
                 [--tls-cert PEM --tls-key PEM] [--upstream-ca PEM]
-                [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH]
+                [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH] [--audit-file PATH]
+                [--redis-url URL] [--otlp-endpoint URL]
                 [--log-json] [--shadow] [--trust-proxy] [--strict-secrets] [--strict]
        guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]
        guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]

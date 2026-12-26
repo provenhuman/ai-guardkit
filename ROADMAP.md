@@ -80,7 +80,7 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 ### Scale & performance
 - [x] **L** Shard the in-memory store (`DashMap` or sharded `Mutex`), and move audit signing off the hot path (batched / async append-only file).
 - [x] **M** Per-IP token-bucket rate limiter that runs before expensive crypto (Ed25519, RFC 9421).
-- [ ] **M** Redis/Valkey state backend as an alternative to `/state` + `/sync`.
+- [x] **M** Redis/Valkey state backend as an alternative to `/state` + `/sync`.
 
 ### Standards & interoperability
 - [ ] **M** Versioned protocol adapters (MCP versions, Web Bot Auth draft revisions) plus conformance tests against official test vectors.
@@ -98,7 +98,7 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [ ] **M** Raise the cost for native PoW solvers: WASM and/or memory-hard challenge, plus binding challenges to TLS/session signals.
 
 ### Observability & deployment
-- [ ] **M** OTLP trace/metric export (OpenTelemetry).
+- [x] **M** OTLP trace/metric export (OpenTelemetry).
 - [x] **S** TLS certificate hot reload (cert-manager / ACME).
 - [x] **M** Helm chart, systemd unit, Grafana dashboard JSON.
 - [ ] **S** README focus: one headline use case, with the other capabilities exposed as presets.
