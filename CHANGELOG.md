@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-27
+
+### Fixed
+- **Shared NAT / CGNAT session isolation:** unverified network-only `ip:...` fallbacks (when no signed `guard_sid` cookie is present) no longer pool per-visitor behavioral history (`uniform_jitter`, `nav_velocity_linear`, JS telemetry, honeypot/labyrinth hits, consent, or PoW grace) across distinct browsers sharing a NAT/CGNAT/Tor exit IP — especially critical in `--shadow` mode. `Verdict.unknowns` now explicitly emits `session_unverified` while network-level rate limits and per-IP connection/MCP caps continue to operate per IP. In `enforce` mode, `trap` responses now mint an isolated signed `guard_sid` cookie via `ensure_sid_cookie`.
+- **Evaluation harness (`lab/eval_suite.py`):** separated unverified live browser launch checks into a dedicated `smoke` category outside TPR/FPR, classified `503`/`0` transport failures as `measurement_error` (`ERROR`), and reported `check_pass_pct` independently from `TPR`/`FPR`.
+
 ## [0.3.2] - 2026-12-26
 
 ### Fixed
