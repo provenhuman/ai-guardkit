@@ -7,7 +7,7 @@
     <parent>
         <groupId>dev.provenhuman.guardkit</groupId>
         <artifactId>guardkit-java-parent</artifactId>
-        <version>0.2.0</version>
+        <version>0.2.1</version>
     </parent>
 
     <artifactId>guardkit-java-core</artifactId>

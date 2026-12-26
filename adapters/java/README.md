@@ -36,7 +36,7 @@ Add the starter dependency to your Spring Boot application:
 <dependency>
     <groupId>dev.provenhuman.guardkit</groupId>
     <artifactId>guardkit-spring-boot-starter</artifactId>
-    <version>0.2.0</version>
+    <version>0.2.1</version>
 </dependency>
 ```
 

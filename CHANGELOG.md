@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-26
+
+### Added
+- **Java / Spring Boot 3 Companion (`adapters/java/`):** zero-dependency `guardkit-java-core` and auto-configured `guardkit-spring-boot-starter` (Spring Boot `3.5.16`) providing constant-time `X-Guard-Origin-Token` verification, servlet path-parameter (`;`) and double-encoded traversal hardening on `origin-bypass-paths`, typed `GuardContext` MVC argument resolution, sanitized SLF4J MDC propagation, declarative `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402` annotations, and production Docker Compose & Kubernetes sidecar templates.
+- **DoS & Connection-Exhaustion Controls:** added `proxy.max_connections_per_ip` (default `64`) with RAII per-IP connection tracking across HTTP and TLS listeners, `proxy.idle_connection_timeout_s` (default `60s`) with `IdleTimeoutStream` across HTTP/1.1 & HTTP/2, HTTP/2 keep-alive ping/timeout, and `proxy.http2_max_pending_accept_reset_streams` (default `20`) mitigating Rapid Reset / MadeYouReset floods.
+- **Nightly Security Regression CI (`.github/workflows/security-nightly.yml`):** daily SHA-pinned workflow executing `cargo-deny --all-features`, the full Rust/Java/Python/Node security test suites, and `guardkit doctor` validation across all deployment presets.
+
+### Security
+- **Atomic External x402 Anti-Replay:** `PaywallEngine::claim_external_payment` atomically reserves `PAYMENT-SIGNATURE` hashes before async external facilitator `/verify` + `/settle` and `POST /__ghp/topup` calls, preventing concurrent HTTP/2 stream race conditions and double-crediting.
+- **Untrusted Forwarding Header Isolation:** when `trust_proxy_headers=false`, both HTTP and MCP proxy pipelines strip client-supplied `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Port`, `X-Real-IP`, `X-Host`, and `Forwarded` headers and inject authoritative `X-Forwarded-For` / `X-Forwarded-Proto` values.
+- **MCP Upstream Parity & Cookie Isolation:** aligned `mcp_flow` with HTTP forwarding so `X-Guard-Origin-Token`, `X-Guard-Mcp-Tool`, `X-Guard-Action`, `X-Guard-Score`, `X-Guard-Proto`, `X-Guard-TLS-Browser`, `strip_untrusted_headers`, and upstream `Set-Cookie` isolation for `guard_sid`/`guard_consent` apply uniformly across MCP routes.
+- **SSRF IPv6 Transition Range Blocking:** expanded `wba_fetch::is_blocked_ssrf_ip` to block NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001:0000::/32`), IPv4-compatible (`::w.x.y.z`), documentation (`2001:db8::/32`), and discard-only (`100::/64`) addresses, plus a 302-redirect non-following regression test.
+- **2-Pass Canonical Path Normalization:** upgraded `obs::normalize_path` to perform two percent-decoding passes (neutralizing `%252e%252e%252f`) and strip NUL bytes (`\0`/`%00`/`%2500`).
+- **Restrictive Preset File Permissions:** `guardkit init --output` now creates preset configuration files with mode `0600` on Unix so generated secrets pass `guardkit doctor` out of the box.
+
+### Fixed
+- **Audit Replay & Telemetry Accuracy:** included `recon_probe` and `pow_grace_downgrade` in policy replay comparisons, disambiguated same-second consent/bot ordering via monotonic per-session event sequences, separated `js_beacon_seen` from `js_telemetry_seen`, mapped negative `BeaconTelemetry` sentinels (`-1`) to unobserved `None` without dropping sibling fields, and added explicit TLS ECH (`0xfe0d`) detection in `ja4.rs` without false-flagging modern browsers.
+
 ## [0.2.0] - 2026-12-26
 
 ### Security
