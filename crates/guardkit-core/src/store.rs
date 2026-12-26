@@ -1,6 +1,7 @@
-//! Session store, bounded O(N) hysteresis eviction, and portable `StateSnapshot` types.
+//! Sharded session store, bounded O(N) hysteresis eviction, and portable `StateSnapshot` types.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,7 @@ use crate::{consent, watermark};
 
 pub(crate) const MAX_TS_PER_SESSION: usize = 32;
 pub(crate) const MAX_TOKENS_PER_SESSION: usize = 64;
+const SESSION_SHARDS: usize = 64;
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -69,8 +71,182 @@ pub struct StateSnapshot {
 }
 
 #[derive(Default)]
+struct SessionShard {
+    map: HashMap<String, Session>,
+    ops: u64,
+}
+
+impl SessionShard {
+    fn maybe_cleanup(&mut self, cfg: &StoreCfg, now: u64, shard_cap: usize) {
+        self.ops = self.ops.wrapping_add(1);
+        if self.ops % 64 == 0 || self.map.len() > shard_cap {
+            self.cleanup(cfg, now, shard_cap);
+        }
+    }
+
+    fn cleanup(&mut self, cfg: &StoreCfg, now: u64, shard_cap: usize) {
+        let sttl = cfg.session_ttl_s;
+        self.map.retain(|_, st| {
+            let active = now.saturating_sub(st.last_seen_s) <= sttl;
+            let has_grace = st.passed_until > now;
+            active || has_grace
+        });
+        evict_with_hysteresis(&mut self.map, shard_cap, |s| s.last_seen_s);
+    }
+}
+
+/// 64-way sharded in-memory session table eliminating global store lock contention on hot paths.
+pub struct ShardedSessions {
+    shards: Box<[Mutex<SessionShard>]>,
+}
+
+impl Default for ShardedSessions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn session_shard_idx(sid: &str, shard_count: usize) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in sid.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h as usize) & (shard_count - 1)
+}
+
+#[inline]
+fn per_shard_cap(max_sessions: usize) -> usize {
+    // Allow slight slack per shard for hash variance while bounding total memory tightly.
+    ((max_sessions / SESSION_SHARDS).saturating_add(1)).max(16)
+}
+
+impl ShardedSessions {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(SESSION_SHARDS);
+        for _ in 0..SESSION_SHARDS {
+            shards.push(Mutex::new(SessionShard::default()));
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+        }
+    }
+
+    pub fn get_cloned(&self, sid: &str) -> Option<Session> {
+        let idx = session_shard_idx(sid, self.shards.len());
+        let g = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        g.map.get(sid).cloned()
+    }
+
+    pub fn with_session<R>(&self, sid: &str, f: impl FnOnce(Option<&Session>) -> R) -> R {
+        let idx = session_shard_idx(sid, self.shards.len());
+        let g = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        f(g.map.get(sid))
+    }
+
+    pub fn with_session_mut<R>(
+        &self,
+        sid: &str,
+        now: u64,
+        cfg: &StoreCfg,
+        f: impl FnOnce(&mut Session) -> R,
+    ) -> R {
+        let idx = session_shard_idx(sid, self.shards.len());
+        let mut g = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        let st = g.map.entry(sid.to_string()).or_default();
+        st.last_seen_s = now;
+        let out = f(st);
+        g.maybe_cleanup(cfg, now, per_shard_cap(cfg.max_sessions));
+        out
+    }
+
+    pub fn with_existing_mut<R>(
+        &self,
+        sid: &str,
+        f: impl FnOnce(&mut Session) -> R,
+    ) -> Option<R> {
+        let idx = session_shard_idx(sid, self.shards.len());
+        let mut g = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        g.map.get_mut(sid).map(f)
+    }
+
+    pub fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|sh| sh.lock().unwrap_or_else(|e| e.into_inner()).map.len())
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn cleanup_all(&self, cfg: &StoreCfg, now: u64) {
+        let cap = per_shard_cap(cfg.max_sessions);
+        for sh in self.shards.iter() {
+            let mut g = sh.lock().unwrap_or_else(|e| e.into_inner());
+            g.cleanup(cfg, now, cap);
+        }
+    }
+
+    pub fn export_all(&self) -> HashMap<String, Session> {
+        let mut out = HashMap::new();
+        for sh in self.shards.iter() {
+            let g = sh.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in &g.map {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+
+    pub fn merge_session(&self, sid: String, incoming: Session) {
+        let idx = session_shard_idx(&sid, self.shards.len());
+        let mut g = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        g.map
+            .entry(sid)
+            .and_modify(|cur| {
+                cur.passed_until = cur.passed_until.max(incoming.passed_until);
+                cur.last_seen_s = cur.last_seen_s.max(incoming.last_seen_s);
+                cur.labyrinth_hits = cur.labyrinth_hits.max(incoming.labyrinth_hits);
+                cur.automated_js |= incoming.automated_js;
+                cur.clock_skew_js |= incoming.clock_skew_js;
+                cur.cross_surface_hits = cur.cross_surface_hits.max(incoming.cross_surface_hits);
+                cur.consent_granted_s = cur.consent_granted_s.max(incoming.consent_granted_s);
+                cur.consent_granted_ms = cur.consent_granted_ms.max(incoming.consent_granted_ms);
+                cur.event_seq = cur.event_seq.max(incoming.event_seq);
+                cur.consent_granted_seq =
+                    cur.consent_granted_seq.max(incoming.consent_granted_seq);
+                cur.js_beacon_seen |= incoming.js_beacon_seen;
+                cur.js_telemetry_seen |= incoming.js_telemetry_seen;
+                cur.last_bot_evidence_s =
+                    cur.last_bot_evidence_s.max(incoming.last_bot_evidence_s);
+                cur.last_bot_evidence_seq =
+                    cur.last_bot_evidence_seq.max(incoming.last_bot_evidence_seq);
+                if cur.last_ja4.is_none() {
+                    cur.last_ja4 = incoming.last_ja4.clone();
+                }
+                for (t, ts) in &incoming.hits {
+                    record_hit_bounded(cur, t, *ts);
+                }
+                for b in &incoming.beacons {
+                    if !cur.beacons.contains(b) {
+                        push_bounded(&mut cur.beacons, b.clone(), MAX_TOKENS_PER_SESSION);
+                    }
+                }
+                for tok in &incoming.issued {
+                    if !cur.issued.contains(tok) {
+                        push_bounded(&mut cur.issued, tok.clone(), MAX_TOKENS_PER_SESSION);
+                    }
+                }
+            })
+            .or_insert(incoming);
+    }
+}
+
+#[derive(Default)]
 pub struct Store {
-    pub sessions: HashMap<String, Session>,
     pub challenges: HashMap<String, Challenge>,
     pub attributions: HashMap<String, watermark::AttributionRecord>,
     pub consents: HashMap<String, consent::ConsentRecord>,
@@ -84,7 +260,6 @@ impl Store {
     pub(crate) fn maybe_cleanup(&mut self, cfg: &StoreCfg, consent_ttl_days: u64, now: u64) {
         self.ops = self.ops.wrapping_add(1);
         if self.ops % 256 == 0
-            || self.sessions.len() > cfg.max_sessions
             || self.challenges.len() > cfg.max_challenges
             || self.consents.len() > cfg.max_sessions.max(1024)
         {
@@ -94,12 +269,6 @@ impl Store {
 
     pub(crate) fn cleanup(&mut self, cfg: &StoreCfg, consent_ttl_days: u64, now: u64) {
         let sttl = cfg.session_ttl_s;
-        self.sessions.retain(|_, st| {
-            let active = now.saturating_sub(st.last_seen_s) <= sttl;
-            let has_grace = st.passed_until > now;
-            active || has_grace
-        });
-
         let cttl = cfg.challenge_ttl_s;
         self.challenges
             .retain(|_, ch| now.saturating_sub(ch.created_s) <= cttl);
@@ -119,7 +288,6 @@ impl Store {
             cfg.max_sessions.max(1024),
             |r| r.granted_s,
         );
-        evict_with_hysteresis(&mut self.sessions, cfg.max_sessions, |s| s.last_seen_s);
         evict_with_hysteresis(&mut self.challenges, cfg.max_challenges, |c| c.created_s);
 
         self.probe_owners

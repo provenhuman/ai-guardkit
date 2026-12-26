@@ -78,7 +78,7 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 ## P1: v0.2
 
 ### Scale & performance
-- [ ] **L** Shard the in-memory store (`DashMap` or sharded `Mutex`), and move audit signing off the hot path (batched / async append-only file).
+- [x] **L** Shard the in-memory store (`DashMap` or sharded `Mutex`), and move audit signing off the hot path (batched / async append-only file).
 - [x] **M** Per-IP token-bucket rate limiter that runs before expensive crypto (Ed25519, RFC 9421).
 - [ ] **M** Redis/Valkey state backend as an alternative to `/state` + `/sync`.
 

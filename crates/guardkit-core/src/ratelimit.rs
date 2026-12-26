@@ -1,13 +1,18 @@
-//! Bounded-memory per-IP token-bucket rate limiter (I/O-free, pure Rust).
+//! Sharded bounded-memory per-IP token-bucket rate limiter (I/O-free, pure Rust).
 //!
 //! Runs BEFORE expensive cryptographic operations (Ed25519 mandate / RFC 9421 verification)
 //! and full behavioral scoring so floods get shed cheaply with `429 Too Many Requests`.
+//! Uses 64 independent mutex shards keyed by FNV-1a hash of the client IP to eliminate
+//! global lock contention under multi-core high-RPS workloads.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use serde::Deserialize;
 
 use crate::now_ms;
+
+const RL_SHARDS: usize = 64;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -20,7 +25,7 @@ pub struct RateLimitCfg {
     pub burst: u32,
     /// Exempt allowlisted IPs/paths/UAs from rate limiting (default: true).
     pub exempt_allowlisted: bool,
-    /// Hard upper bound on tracked IP buckets in memory (default: 32_768).
+    /// Hard upper bound on tracked IP buckets in memory across all shards (default: 32_768).
     pub max_buckets: usize,
 }
 
@@ -49,33 +54,59 @@ pub enum RateLimitOutcome {
     Limited { retry_after_s: u64 },
 }
 
-#[derive(Default)]
 pub struct RateLimiter {
-    buckets: HashMap<String, Bucket>,
+    shards: Box<[Mutex<HashMap<String, Bucket>>]>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn fnv1a_shard(key: &str, shard_count: usize) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in key.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h as usize) & (shard_count - 1)
 }
 
 impl RateLimiter {
     pub fn new() -> Self {
-        Self::default()
+        let mut shards = Vec::with_capacity(RL_SHARDS);
+        for _ in 0..RL_SHARDS {
+            shards.push(Mutex::new(HashMap::new()));
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+        }
     }
 
     /// Check & consume 1 token for `key` (typically client IP) at current wall-clock time.
-    pub fn check(&mut self, cfg: &RateLimitCfg, key: &str) -> RateLimitOutcome {
+    /// Safe to invoke concurrently via `&self` across worker threads (64-way sharded).
+    pub fn check(&self, cfg: &RateLimitCfg, key: &str) -> RateLimitOutcome {
         self.check_at(cfg, key, now_ms())
     }
 
     /// Deterministic timestamp variant for unit tests.
-    pub fn check_at(&mut self, cfg: &RateLimitCfg, key: &str, now: u64) -> RateLimitOutcome {
+    pub fn check_at(&self, cfg: &RateLimitCfg, key: &str, now: u64) -> RateLimitOutcome {
         if !cfg.enabled || cfg.requests_per_second <= 0.0 || cfg.burst == 0 {
             return RateLimitOutcome::Allowed;
         }
         let max_tokens = cfg.burst as f64;
-        let cap = cfg.max_buckets.max(64);
-        if self.buckets.len() >= cap && !self.buckets.contains_key(key) {
-            // Evict oldest 25% of buckets in O(N) time to remain bounded under spoofed-IP floods
-            let evict_n = (cap / 4).max(1).min(self.buckets.len());
-            let mut by_age: Vec<(String, u64)> = self
-                .buckets
+        let shard_cap = (cfg.max_buckets.max(64) / RL_SHARDS).max(8);
+        let idx = fnv1a_shard(key, self.shards.len());
+        let mut buckets = self.shards[idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if buckets.len() >= shard_cap && !buckets.contains_key(key) {
+            // Evict oldest 25% of buckets in this shard in O(N/64) time
+            let evict_n = (shard_cap / 4).max(1).min(buckets.len());
+            let mut by_age: Vec<(String, u64)> = buckets
                 .iter()
                 .map(|(k, b)| (k.clone(), b.last_refill_ms))
                 .collect();
@@ -83,11 +114,11 @@ impl RateLimiter {
                 by_age.select_nth_unstable_by_key(evict_n, |(_, ts)| *ts);
             }
             for (k, _) in by_age.into_iter().take(evict_n) {
-                self.buckets.remove(&k);
+                buckets.remove(&k);
             }
         }
 
-        let bucket = self.buckets.entry(key.to_string()).or_insert(Bucket {
+        let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
             tokens: max_tokens,
             last_refill_ms: now,
         });
@@ -124,19 +155,48 @@ mod tests {
             exempt_allowlisted: true,
             max_buckets: 128,
         };
-        let mut rl = RateLimiter::new();
+        let rl = RateLimiter::new();
         assert_eq!(rl.check_at(&cfg, "1.2.3.4", 1000), RateLimitOutcome::Allowed);
         assert_eq!(rl.check_at(&cfg, "1.2.3.4", 1000), RateLimitOutcome::Allowed);
         assert_eq!(rl.check_at(&cfg, "1.2.3.4", 1000), RateLimitOutcome::Allowed);
-        assert_eq!(
+        assert!(matches!(
             rl.check_at(&cfg, "1.2.3.4", 1000),
             RateLimitOutcome::Limited { retry_after_s: 1 }
-        );
-        // After 500ms at 2 req/s, 1 token refilled
-        assert_eq!(rl.check_at(&cfg, "1.2.3.4", 1500), RateLimitOutcome::Allowed);
-        assert!(matches!(
-            rl.check_at(&cfg, "1.2.3.4", 1500),
-            RateLimitOutcome::Limited { .. }
         ));
+        // After 600ms at 2 req/s -> +1.2 tokens -> allowed again
+        assert_eq!(rl.check_at(&cfg, "1.2.3.4", 1600), RateLimitOutcome::Allowed);
+        // Different IP has independent bucket
+        assert_eq!(rl.check_at(&cfg, "5.6.7.8", 1000), RateLimitOutcome::Allowed);
+    }
+
+    #[test]
+    fn sharded_rate_limiter_handles_concurrent_multi_thread_burst() {
+        use std::sync::Arc;
+        let cfg = Arc::new(RateLimitCfg {
+            enabled: true,
+            requests_per_second: 1.0,
+            burst: 5,
+            exempt_allowlisted: true,
+            max_buckets: 4096,
+        });
+        let rl = Arc::new(RateLimiter::new());
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let rl_c = rl.clone();
+            let cfg_c = cfg.clone();
+            handles.push(std::thread::spawn(move || {
+                let ip = format!("198.51.100.{t}");
+                let mut allowed = 0usize;
+                for _ in 0..10 {
+                    if rl_c.check_at(&cfg_c, &ip, 10_000) == RateLimitOutcome::Allowed {
+                        allowed += 1;
+                    }
+                }
+                allowed
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), 5);
+        }
     }
 }

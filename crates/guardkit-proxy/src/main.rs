@@ -6,7 +6,7 @@ use guardkit_proxy::proxy;
 fn usage_text() -> &'static str {
     "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]\n\
      \x20               [--tls-cert PEM --tls-key PEM] [--upstream-ca PEM]\n\
-     \x20               [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH]\n\
+     \x20               [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH] [--audit-file PATH]\n\
      \x20               [--log-json] [--shadow] [--trust-proxy] [--strict-secrets] [--strict]\n\
      \x20      guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]\n\
      \x20      guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]\n\
@@ -26,6 +26,7 @@ fn usage_text() -> &'static str {
      \x20 --admin-listen ADDR         Internal admin/observability address (/healthz, /readyz, /stats, /metrics, /traces, /audit, /decode, /state, /sync, /reload, /mandates, /web-bot-auth/keys, /paywall/*, /mcp/pins)\n\
      \x20 --admin-token TOKEN         Require Bearer / X-Admin-Token on admin endpoints (or env GUARDKIT_ADMIN_TOKEN)\n\
      \x20 --state-file PATH           Persist sessions, credits, mandate usage & MCP pins across restarts (flushed every 30s & on shutdown)\n\
+     \x20 --audit-file PATH           Append-only Ed25519 hash-chained NDJSON audit log written asynchronously off the hot path\n\
      \x20 --log-json                  Emit one structured JSON log line to stdout per handled request\n\
      \x20 --shadow                    Observe-only mode: score, log, and trace without blocking/challenging/trapping\n\
      \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
@@ -182,6 +183,7 @@ fn main() {
         .ok()
         .filter(|s| !s.trim().is_empty());
     let mut state_file: Option<String> = None;
+    let mut audit_file: Option<String> = None;
     let mut log_json = false;
     let mut shadow = false;
     let mut trust_proxy = false;
@@ -253,6 +255,12 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--audit-file" => {
+                audit_file = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --audit-file requires a path");
+                    std::process::exit(2);
+                }));
+            }
             "--log-json" => log_json = true,
             "--shadow" => shadow = true,
             "--trust-proxy" => trust_proxy = true,
@@ -306,14 +314,21 @@ fn main() {
             eprintln!("error: failed to read '{path}': {e}");
             std::process::exit(1);
         });
-        let bundle: guardkit_core::mandate::AuditBundle =
-            serde_json::from_str(&txt).unwrap_or_else(|e| {
-                eprintln!("error: invalid audit bundle JSON: {e}");
-                std::process::exit(1);
-            });
-        match guardkit_core::mandate::verify_audit_chain(&bundle.rows, &bundle.gate_pk) {
-            Ok(n) => {
-                println!("audit chain VALID ({n} rows, gate_pk={})", bundle.gate_pk);
+        if let Ok(bundle) = serde_json::from_str::<guardkit_core::mandate::AuditBundle>(&txt) {
+            match guardkit_core::mandate::verify_audit_chain(&bundle.rows, &bundle.gate_pk) {
+                Ok(n) => {
+                    println!("audit chain VALID ({n} rows, gate_pk={})", bundle.gate_pk);
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("audit chain INVALID: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        match guardkit_core::mandate::verify_audit_ndjson(&txt) {
+            Ok((pk, n)) => {
+                println!("audit NDJSON chain VALID ({n} rows, gate_pk={pk})");
                 return;
             }
             Err(e) => {
@@ -339,13 +354,16 @@ fn main() {
         })
     });
 
-    if log_json || shadow {
+    if log_json || shadow || audit_file.is_some() {
         let mut c = core_cfg.unwrap_or_default();
         if log_json {
             c.obs.json_logs = true;
         }
         if shadow {
             c.mode = "shadow".into();
+        }
+        if let Some(ref af) = audit_file {
+            c.mandates.audit_file = Some(af.clone());
         }
         core_cfg = Some(c);
     }
@@ -558,6 +576,7 @@ fn main() {
         });
 
         let res = serve_fut.await.map_err(|e| e.to_string());
+        shutdown_core.flush_audit();
         if let Some(ref path_str) = shutdown_state {
             if let Err(e) = shutdown_core.save_state_file(std::path::Path::new(path_str)) {
                 eprintln!("warning: failed to flush state file '{path_str}': {e}");

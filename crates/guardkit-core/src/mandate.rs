@@ -5,6 +5,9 @@
 //! `guardkit/mandate/v1/<kind>\n<canonical_sorted_json>`
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -31,6 +34,8 @@ pub struct MandateCfg {
     pub audit_inspect_min_score: u32,
     /// Optional preloaded signed mandates from config file.
     pub preloaded: Vec<SignedMandate>,
+    /// Optional path to an append-only NDJSON audit log file written asynchronously off the hot path.
+    pub audit_file: Option<String>,
 }
 
 impl Default for MandateCfg {
@@ -41,6 +46,7 @@ impl Default for MandateCfg {
             max_audit_rows: 4096,
             audit_inspect_min_score: 0,
             preloaded: Vec::new(),
+            audit_file: None,
         }
     }
 }
@@ -383,6 +389,25 @@ impl MandateEngine {
         mandate_id: Option<String>,
         reason: Option<String>,
     ) {
+        let _ = self.record_audit_returning(
+            kind, sid, method, path, score, action, signals, mandate_id, reason,
+        );
+    }
+
+    /// Append a tamper-evident Ed25519-signed row and return a clone for async file persistence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit_returning(
+        &mut self,
+        kind: &str,
+        sid: &str,
+        method: &str,
+        path: &str,
+        score: u32,
+        action: &str,
+        signals: Vec<String>,
+        mandate_id: Option<String>,
+        reason: Option<String>,
+    ) -> AuditRow {
         let seq = self.next_seq;
         self.next_seq += 1;
         let ts_s = now_s();
@@ -427,7 +452,8 @@ impl MandateEngine {
         while self.rows.len() >= self.max_rows {
             self.rows.pop_front();
         }
-        self.rows.push_back(row);
+        self.rows.push_back(row.clone());
+        row
     }
 
     /// Export the current audit log along with the gate public key and self-verification status.
@@ -771,6 +797,207 @@ fn header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a
         .map(|(_, v)| v.as_str())
 }
 
+/// Owned payload submitted off the hot request path to [`AuditPipeline`].
+pub struct AuditJob {
+    pub kind: String,
+    pub sid: String,
+    pub method: String,
+    pub path: String,
+    pub score: u32,
+    pub action: String,
+    pub signals: Vec<String>,
+    pub mandate_id: Option<String>,
+    pub reason: Option<String>,
+}
+
+enum AuditCmd {
+    Record(AuditJob),
+    SetFile(Option<String>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+const AUDIT_QUEUE_CAP: usize = 4096;
+
+/// Background Ed25519 signing + optional append-only NDJSON writer.
+/// Moves Ed25519 audit signing and disk I/O completely off request worker threads while
+/// guaranteeing linearizable reads via [`AuditPipeline::flush`].
+pub struct AuditPipeline {
+    tx: mpsc::SyncSender<AuditCmd>,
+    dropped: AtomicU64,
+}
+
+impl AuditPipeline {
+    pub fn spawn(mandates: Arc<Mutex<MandateEngine>>, initial_file: Option<String>) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<AuditCmd>(AUDIT_QUEUE_CAP);
+        let _ = std::thread::Builder::new()
+            .name("guardkit-audit".into())
+            .spawn(move || audit_worker_loop(mandates, rx, initial_file));
+        Self {
+            tx,
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Enqueue an audit event without blocking the request path. Returns `false` if the
+    /// bounded queue is saturated (incrementing `dropped_count` instead of stalling/OOMing).
+    pub fn enqueue(&self, job: AuditJob) -> bool {
+        match self.tx.try_send(AuditCmd::Record(job)) {
+            Ok(()) => true,
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Block until all previously enqueued audit events are signed and flushed to memory/disk.
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(0);
+        if self.tx.send(AuditCmd::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    /// Switch or disable the append-only NDJSON audit file path at runtime.
+    pub fn set_audit_file(&self, path: Option<String>) {
+        let _ = self.tx.send(AuditCmd::SetFile(path));
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+fn open_append_only_audit_file(
+    path: &str,
+    gate_pk_hex: &str,
+) -> std::io::Result<std::io::BufWriter<std::fs::File>> {
+    let existed_nonempty = std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut w = std::io::BufWriter::new(f);
+    if !existed_nonempty {
+        let hdr = serde_json::json!({
+            "type": "guardkit_audit_header",
+            "version": 1,
+            "gate_pk": gate_pk_hex,
+        });
+        writeln!(w, "{hdr}")?;
+        w.flush()?;
+    }
+    Ok(w)
+}
+
+fn audit_worker_loop(
+    mandates: Arc<Mutex<MandateEngine>>,
+    rx: mpsc::Receiver<AuditCmd>,
+    initial_file: Option<String>,
+) {
+    let gate_pk = mandates
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .gate_pk_hex
+        .clone();
+    let mut writer: Option<std::io::BufWriter<std::fs::File>> = initial_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| open_append_only_audit_file(p, &gate_pk).ok());
+    let mut pending_writes: usize = 0;
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            AuditCmd::Record(job) => {
+                let row = mandates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_audit_returning(
+                        &job.kind,
+                        &job.sid,
+                        &job.method,
+                        &job.path,
+                        job.score,
+                        &job.action,
+                        job.signals,
+                        job.mandate_id,
+                        job.reason,
+                    );
+                if let Some(ref mut w) = writer {
+                    if let Ok(line) = serde_json::to_string(&row) {
+                        let _ = writeln!(w, "{line}");
+                        pending_writes += 1;
+                        if pending_writes >= 32 {
+                            let _ = w.flush();
+                            pending_writes = 0;
+                        }
+                    }
+                }
+            }
+            AuditCmd::SetFile(new_path) => {
+                if let Some(ref mut w) = writer {
+                    let _ = w.flush();
+                }
+                pending_writes = 0;
+                writer = new_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|p| open_append_only_audit_file(p, &gate_pk).ok());
+            }
+            AuditCmd::Flush(ack) => {
+                if let Some(ref mut w) = writer {
+                    let _ = w.flush();
+                }
+                pending_writes = 0;
+                let _ = ack.send(());
+            }
+        }
+    }
+    if let Some(ref mut w) = writer {
+        let _ = w.flush();
+    }
+}
+
+/// Verify an append-only NDJSON audit log written by `--audit-file` / `mandates.audit_file`.
+/// Expects line 1 to be `{"type":"guardkit_audit_header","gate_pk":"..."}` followed by `AuditRow` JSON lines.
+pub fn verify_audit_ndjson(text: &str) -> Result<(String, usize), String> {
+    let mut gate_pk: Option<String> = None;
+    let mut rows: Vec<AuditRow> = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(line)
+            .map_err(|e| format!("invalid JSON on line {}: {e}", idx + 1))?;
+        if val.get("type").and_then(|v| v.as_str()) == Some("guardkit_audit_header") {
+            let pk = val
+                .get("gate_pk")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "audit header missing gate_pk".to_string())?;
+            gate_pk = Some(pk.to_string());
+            continue;
+        }
+        let row: AuditRow = serde_json::from_value(val)
+            .map_err(|e| format!("invalid AuditRow on line {}: {e}", idx + 1))?;
+        rows.push(row);
+    }
+    let pk = gate_pk.ok_or_else(|| "missing guardkit_audit_header line with gate_pk".to_string())?;
+    let verified = verify_audit_chain(&rows, &pk)?;
+    Ok((pk, verified))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,5 +1166,50 @@ mod tests {
         assert_eq!(diff.changed, 1);
         assert_eq!(diff.escalations, 1);
         assert_eq!(diff.downgrades, 0);
+    }
+
+    #[test]
+    fn async_audit_pipeline_and_ndjson_file_verification() {
+        let tmp = std::env::temp_dir().join(format!(
+            "guardkit-audit-test-{}.ndjson",
+            crate::random_hex(6)
+        ));
+        let cfg = MandateCfg {
+            audit_file: Some(tmp.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let eng = Arc::new(Mutex::new(MandateEngine::new(&cfg)));
+        let pipe = AuditPipeline::spawn(eng.clone(), cfg.audit_file.clone());
+
+        for i in 0..5u32 {
+            assert!(pipe.enqueue(AuditJob {
+                kind: "inspect".into(),
+                sid: format!("ip:s{i}"),
+                method: "GET".into(),
+                path: format!("/p/{i}"),
+                score: i * 10,
+                action: "allow".into(),
+                signals: Vec::new(),
+                mandate_id: None,
+                reason: None,
+            }));
+        }
+        pipe.flush();
+        assert_eq!(pipe.dropped_count(), 0);
+
+        let bundle = eng.lock().unwrap().audit_bundle();
+        assert!(bundle.verified);
+        assert_eq!(bundle.count, 5);
+
+        let raw_ndjson = std::fs::read_to_string(&tmp).expect("audit file written");
+        let (pk, count) = verify_audit_ndjson(&raw_ndjson).expect("ndjson chain valid");
+        assert_eq!(pk, bundle.gate_pk);
+        assert_eq!(count, 5);
+
+        // Tamper a single byte in the NDJSON file -> verification must fail
+        let tampered = raw_ndjson.replacen("/p/2", "/p/9", 1);
+        assert!(verify_audit_ndjson(&tampered).is_err());
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

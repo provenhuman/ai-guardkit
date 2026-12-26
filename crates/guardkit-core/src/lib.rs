@@ -270,30 +270,80 @@ pub struct Ctx<'a> {
 pub struct GuardCore {
     cfg: Arc<RwLock<Arc<Config>>>,
     pub store: Arc<Mutex<Store>>,
+    pub sessions: Arc<ShardedSessions>,
     pub mandates: Arc<Mutex<mandate::MandateEngine>>,
+    audit: Arc<mandate::AuditPipeline>,
     pub web_bot_auth: Arc<Mutex<web_bot_auth::WebBotRegistry>>,
     pub paywall: Arc<Mutex<paywall::PaywallEngine>>,
     pub mcp: Arc<Mutex<mcp::McpInspector>>,
     pub traces: Arc<Mutex<obs::TraceBuffer>>,
-    pub rate_limiter: Arc<Mutex<ratelimit::RateLimiter>>,
+    pub rate_limiter: Arc<ratelimit::RateLimiter>,
 }
 
 impl GuardCore {
     pub fn new(cfg: Option<Config>) -> Self {
         let c = cfg.unwrap_or_default();
-        let m_eng = mandate::MandateEngine::new(&c.mandates);
+        let m_eng = Arc::new(Mutex::new(mandate::MandateEngine::new(&c.mandates)));
+        let audit = Arc::new(mandate::AuditPipeline::spawn(
+            m_eng.clone(),
+            c.mandates.audit_file.clone(),
+        ));
         let wba = web_bot_auth::WebBotRegistry::new(&c.web_bot_auth);
         let max_traces = c.obs.max_traces;
         Self {
             cfg: Arc::new(RwLock::new(Arc::new(c))),
             store: Arc::new(Mutex::new(Store::default())),
-            mandates: Arc::new(Mutex::new(m_eng)),
+            sessions: Arc::new(ShardedSessions::new()),
+            mandates: m_eng,
+            audit,
             web_bot_auth: Arc::new(Mutex::new(wba)),
             paywall: Arc::new(Mutex::new(paywall::PaywallEngine::new())),
             mcp: Arc::new(Mutex::new(mcp::McpInspector::new())),
             traces: Arc::new(Mutex::new(obs::TraceBuffer::new(max_traces))),
-            rate_limiter: Arc::new(Mutex::new(ratelimit::RateLimiter::new())),
+            rate_limiter: Arc::new(ratelimit::RateLimiter::new()),
         }
+    }
+
+    /// Submit an audit row to the off-hot-path Ed25519 signing & append-only file worker.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_audit(
+        &self,
+        kind: &str,
+        sid: &str,
+        method: &str,
+        path: &str,
+        score: u32,
+        action: &str,
+        signals: Vec<String>,
+        mandate_id: Option<String>,
+        reason: Option<String>,
+    ) {
+        self.audit.enqueue(mandate::AuditJob {
+            kind: kind.to_string(),
+            sid: sid.to_string(),
+            method: method.to_string(),
+            path: path.to_string(),
+            score,
+            action: action.to_string(),
+            signals,
+            mandate_id,
+            reason,
+        });
+    }
+
+    /// Wait until all previously enqueued audit events are cryptographically signed and flushed.
+    pub fn flush_audit(&self) {
+        self.audit.flush();
+    }
+
+    /// Configure or rotate the append-only NDJSON audit log file at runtime.
+    pub fn set_audit_file(&self, path: Option<String>) {
+        self.audit.set_audit_file(path);
+    }
+
+    /// Number of audit jobs dropped due to bounded queue saturation.
+    pub fn audit_dropped_count(&self) -> u64 {
+        self.audit.dropped_count()
     }
 
     /// Evaluate the per-IP token-bucket rate limiter BEFORE expensive crypto / scoring.
@@ -310,11 +360,7 @@ impl GuardCore {
         if cfg.rate_limit.exempt_allowlisted && cfg.allowlist.is_allowed(ip, path, ua) {
             return ratelimit::RateLimitOutcome::Allowed;
         }
-        let out = self
-            .rate_limiter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check(&cfg.rate_limit, ip);
+        let out = self.rate_limiter.check(&cfg.rate_limit, ip);
         if matches!(out, ratelimit::RateLimitOutcome::Limited { .. }) {
             let mut g = self.lock();
             g.stats.rate_limited_total += 1;
@@ -339,6 +385,9 @@ impl GuardCore {
             for sm in &new_cfg.mandates.preloaded {
                 let _ = m.register_mandate(sm.clone(), &new_cfg.mandates.trusted_owners);
             }
+        }
+        if new_cfg.mandates.audit_file.is_some() {
+            self.audit.set_audit_file(new_cfg.mandates.audit_file.clone());
         }
         {
             let mut w = self.lock_web_bot_auth();
@@ -435,7 +484,7 @@ impl GuardCore {
             } => {
                 if rpc_method == "tools/call" {
                     self.lock().stats.mcp_calls_allowed += 1;
-                    self.lock_mandates().record_audit(
+                    self.enqueue_audit(
                         "mcp",
                         sid,
                         "POST",
@@ -452,7 +501,7 @@ impl GuardCore {
                 tool_name, reason, ..
             } => {
                 self.lock().stats.mcp_calls_blocked += 1;
-                self.lock_mandates().record_audit(
+                self.enqueue_audit(
                     "mcp",
                     sid,
                     "POST",
@@ -506,7 +555,7 @@ impl GuardCore {
         } = out
         {
             self.lock().stats.mcp_poisoning_detected += 1;
-            self.lock_mandates().record_audit(
+            self.enqueue_audit(
                 "mcp_poisoning",
                 sid,
                 "POST",
@@ -540,7 +589,7 @@ impl GuardCore {
         } = outcome
         {
             self.lock().stats.paywall_paid += 1;
-            self.lock_mandates().record_audit(
+            self.enqueue_audit(
                 "paywall",
                 sid,
                 method,
@@ -565,7 +614,7 @@ impl GuardCore {
         reason: &str,
     ) {
         self.lock().stats.paywall_challenged += 1;
-        self.lock_mandates().record_audit(
+        self.enqueue_audit(
             "paywall",
             sid,
             method,
@@ -601,7 +650,7 @@ impl GuardCore {
                 payer, settled_via, ..
             } => {
                 self.lock().stats.paywall_paid += 1;
-                self.lock_mandates().record_audit(
+                self.enqueue_audit(
                     "paywall",
                     sid,
                     method,
@@ -630,7 +679,7 @@ impl GuardCore {
         tx_hash: Option<&str>,
     ) {
         self.lock().stats.paywall_paid += 1;
-        self.lock_mandates().record_audit(
+        self.enqueue_audit(
             "paywall",
             sid,
             method,
@@ -662,7 +711,7 @@ impl GuardCore {
                     g.stats.web_bot_verified += 1;
                     *g.stats.actions.entry(policy.clone()).or_insert(0) += 1;
                 }
-                self.lock_mandates().record_audit(
+                self.enqueue_audit(
                     "web_bot_auth",
                     sid,
                     req.method,
@@ -681,7 +730,7 @@ impl GuardCore {
                     g.stats.web_bot_rejected += 1;
                     *g.stats.actions.entry("block".to_string()).or_insert(0) += 1;
                 }
-                self.lock_mandates().record_audit(
+                self.enqueue_audit(
                     "web_bot_auth",
                     sid,
                     req.method,
@@ -733,7 +782,7 @@ impl GuardCore {
                     g.stats.mandate_allowed += 1;
                     *g.stats.actions.entry("allow".to_string()).or_insert(0) += 1;
                 }
-                self.lock_mandates().record_audit(
+                self.enqueue_audit(
                     "mandate",
                     sid,
                     method,
@@ -752,7 +801,7 @@ impl GuardCore {
                     g.stats.mandate_denied += 1;
                     *g.stats.actions.entry("block".to_string()).or_insert(0) += 1;
                 }
-                self.lock_mandates().record_audit(
+                self.enqueue_audit(
                     "mandate",
                     sid,
                     method,
@@ -768,13 +817,15 @@ impl GuardCore {
         outcome
     }
 
-    /// Export the Ed25519-signed hash-chained audit log.
+    /// Export the Ed25519-signed hash-chained audit log (flushes pending async writes first).
     pub fn audit_bundle(&self) -> mandate::AuditBundle {
+        self.flush_audit();
         self.lock_mandates().audit_bundle()
     }
 
     /// Run a what-if policy replay of recorded audit rows against a candidate `Config`.
     pub fn replay_policy(&self, candidate: &Config) -> mandate::ReplayDiff {
+        self.flush_audit();
         let mut m = self.lock_mandates();
         let slice = m.rows.make_contiguous();
         mandate::replay_compare(slice, candidate)
@@ -782,6 +833,8 @@ impl GuardCore {
 
     /// Snapshot current counters, active store sizes, and top JA4 fingerprints.
     pub fn stats_snapshot(&self) -> StatsSnapshot {
+        self.flush_audit();
+        let active_sessions = self.sessions.len();
         let g = self.lock();
         let mut top_ja4: Vec<(String, u64)> = g
             .stats
@@ -815,7 +868,7 @@ impl GuardCore {
             consent_granted: g.stats.consent_granted,
             consent_misrepresented: g.stats.consent_misrepresented,
             rate_limited_total: g.stats.rate_limited_total,
-            active_sessions: g.sessions.len(),
+            active_sessions,
             active_challenges: g.challenges.len(),
             stored_attributions: g.attributions.len(),
             audit_rows,
@@ -840,11 +893,8 @@ impl GuardCore {
                 return true;
             }
         }
-        self.lock()
-            .sessions
-            .get(sid)
-            .map(|s| s.consent_granted_s > 0)
-            .unwrap_or(false)
+        self.sessions
+            .with_session(sid, |opt| opt.is_some_and(|s| s.consent_granted_s > 0))
     }
 
     /// Record explicit human consent ("I am human, continue"), mint a signed `guard_consent` cookie,
@@ -877,18 +927,19 @@ impl GuardCore {
             ua: ua.chars().take(256).collect(),
             lang: lang.to_string(),
         };
-        {
-            let mut g = self.lock();
-            let st = Self::touch3(&mut g, sid);
+        self.sessions.with_session_mut(sid, ts_s, &cfg.store, |st| {
             let seq = next_event_seq(st);
             st.consent_granted_s = ts_s;
             st.consent_granted_ms = now_ms();
             st.consent_granted_seq = seq;
+        });
+        {
+            let mut g = self.lock();
             g.consents.insert(sid.to_string(), rec.clone());
             g.stats.consent_granted += 1;
             g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, ts_s);
         }
-        self.lock_mandates().record_audit(
+        self.enqueue_audit(
             "consent_granted",
             sid,
             "POST",
@@ -964,8 +1015,10 @@ impl GuardCore {
     /// Evict expired sessions, challenges, consents & enforce hard size caps to prevent OOM.
     pub fn cleanup_expired(&self) {
         let cfg = self.config();
+        let now = now_s();
+        self.sessions.cleanup_all(&cfg.store, now);
         let mut g = self.lock();
-        g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now_s());
+        g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
     }
 
     /// Public helper used by tests/ports: seed ts history of a session (create if absent).
@@ -975,21 +1028,15 @@ impl GuardCore {
 
     /// Seed an exact ts value (tests use it to feed deterministic deltas for the jitter CV check).
     pub fn touch_ts_at(&self, sid: &str, ms: u64) {
-        let mut g = self.lock();
-        let st = Self::touch3(&mut g, sid);
-        push_bounded(&mut st.ts, ms, MAX_TS_PER_SESSION);
-    }
-
-    fn touch3<'a>(s: &'a mut Store, sid: &str) -> &'a mut Session {
-        let now = now_s();
-        let st = s.sessions.entry(sid.to_string()).or_default();
-        st.last_seen_s = now;
-        st
+        let cfg = self.config();
+        self.sessions.with_session_mut(sid, now_s(), &cfg.store, |st| {
+            push_bounded(&mut st.ts, ms, MAX_TS_PER_SESSION);
+        });
     }
 
     /// Read-only peek of a session (None when unknown).
     pub fn peek_session(&self, sid: &str) -> Option<Session> {
-        self.lock().sessions.get(sid).cloned()
+        self.sessions.get_cloned(sid)
     }
 
     /// Sign a raw session ID using HMAC-SHA256 (`<raw>.<mac24>`) for the `guard_sid` cookie.
@@ -1057,17 +1104,16 @@ impl GuardCore {
 
     pub fn register_probes(&self, sid: &str, tokens: &[String]) {
         let cfg = self.config();
-        let mut g = self.lock();
         let now = now_s();
-        {
-            let st = Self::touch3(&mut g, sid);
+        self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
             for t in tokens {
                 if !t.is_empty() && !st.issued.iter().any(|x| x == t) {
                     push_bounded(&mut st.issued, t.clone(), MAX_TOKENS_PER_SESSION);
                 }
             }
-        }
+        });
         let now_millis = now_ms();
+        let mut g = self.lock();
         for t in tokens {
             if !t.is_empty() {
                 g.probe_owners.insert(
@@ -1113,13 +1159,11 @@ impl GuardCore {
             return false;
         }
         let cfg = self.config();
-        let mut s = self.lock();
         let now = now_s();
-        let origin_sid = s.probe_owners.get(tok).map(|o| o.sid.clone());
+        let origin_sid = self.lock().probe_owners.get(tok).map(|o| o.sid.clone());
         let is_cross = origin_sid.as_deref().is_some_and(|orig| orig != sid);
 
-        {
-            let st = Self::touch3(&mut s, sid);
+        self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
             record_hit_bounded(st, tok, ts_ms);
             if is_cross {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
@@ -1127,18 +1171,18 @@ impl GuardCore {
                 st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
                 st.last_bot_evidence_seq = seq;
             }
-        }
+        });
         if is_cross {
             if let Some(orig) = origin_sid {
-                let st = Self::touch3(&mut s, &orig);
-                record_hit_bounded(st, tok, ts_ms);
-                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
-                let seq = next_event_seq(st);
-                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
-                st.last_bot_evidence_seq = seq;
+                self.sessions.with_session_mut(&orig, now, &cfg.store, |st| {
+                    record_hit_bounded(st, tok, ts_ms);
+                    st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                    let seq = next_event_seq(st);
+                    st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                    st.last_bot_evidence_seq = seq;
+                });
             }
         }
-        s.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
         true
     }
 
@@ -1154,20 +1198,22 @@ impl GuardCore {
         telemetry: Option<&BeaconTelemetry>,
     ) {
         let cfg = self.config();
-        let mut g = self.lock();
         let now = now_s();
         let now_millis = now_ms();
         let automated = telemetry.map(|t| t.is_automated()).unwrap_or(false);
 
         let mut cross_origins: Vec<(String, String)> = Vec::new();
         let mut server_elapsed_ms: Option<u64> = None;
-        for t in tokens {
-            if let Some(owner) = g.probe_owners.get(t) {
-                if owner.issued_ms > 0 {
-                    server_elapsed_ms = Some(now_millis.saturating_sub(owner.issued_ms));
-                }
-                if owner.sid != sid {
-                    cross_origins.push((owner.sid.clone(), t.clone()));
+        {
+            let g = self.lock();
+            for t in tokens {
+                if let Some(owner) = g.probe_owners.get(t) {
+                    if owner.issued_ms > 0 {
+                        server_elapsed_ms = Some(now_millis.saturating_sub(owner.issued_ms));
+                    }
+                    if owner.sid != sid {
+                        cross_origins.push((owner.sid.clone(), t.clone()));
+                    }
                 }
             }
         }
@@ -1176,8 +1222,7 @@ impl GuardCore {
             .unwrap_or(false);
 
         let has_measured_telemetry = telemetry.is_some_and(BeaconTelemetry::has_measurements);
-        {
-            let st = Self::touch3(&mut g, sid);
+        self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
             st.js_beacon_seen = true;
             if has_measured_telemetry {
                 st.js_telemetry_seen = true;
@@ -1204,43 +1249,45 @@ impl GuardCore {
                 st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
                 st.last_bot_evidence_seq = seq;
             }
-        }
+        });
 
         for (orig, tok) in cross_origins {
-            let st = Self::touch3(&mut g, &orig);
-            st.js_beacon_seen = true;
-            if has_measured_telemetry {
-                st.js_telemetry_seen = true;
-            }
-            if !st.beacons.iter().any(|b| b == &tok) {
-                push_bounded(&mut st.beacons, tok, MAX_TOKENS_PER_SESSION);
-            }
-            if automated {
-                st.automated_js = true;
-            }
-            if clock_contradiction {
-                st.clock_skew_js = true;
-            }
-            st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
-            let seq = next_event_seq(st);
-            st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
-            st.last_bot_evidence_seq = seq;
+            self.sessions.with_session_mut(&orig, now, &cfg.store, |st| {
+                st.js_beacon_seen = true;
+                if has_measured_telemetry {
+                    st.js_telemetry_seen = true;
+                }
+                if !st.beacons.iter().any(|b| b == &tok) {
+                    push_bounded(&mut st.beacons, tok, MAX_TOKENS_PER_SESSION);
+                }
+                if automated {
+                    st.automated_js = true;
+                }
+                if clock_contradiction {
+                    st.clock_skew_js = true;
+                }
+                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                let seq = next_event_seq(st);
+                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                st.last_bot_evidence_seq = seq;
+            });
         }
-
-        g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
     }
 
     /// Record that a session crawled into the hidden AI Labyrinth honeypot.
     pub fn note_labyrinth_hit(&self, sid: &str, seed: &str) -> u32 {
         let cfg = self.config();
-        let mut g = self.lock();
         let now = now_s();
-        g.stats.labyrinth_pages_served += 1;
-        let origin_sid = g.labyrinth_owners.get(seed).map(|o| o.sid.clone());
+        let origin_sid = {
+            let mut g = self.lock();
+            g.stats.labyrinth_pages_served += 1;
+            let orig = g.labyrinth_owners.get(seed).map(|o| o.sid.clone());
+            g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
+            orig
+        };
         let is_cross = origin_sid.as_deref().is_some_and(|orig| orig != sid);
 
-        let hits = {
-            let st = Self::touch3(&mut g, sid);
+        let hits = self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
             st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
             let seq = next_event_seq(st);
             st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
@@ -1249,26 +1296,29 @@ impl GuardCore {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
             }
             st.labyrinth_hits
-        };
+        });
         if is_cross {
             if let Some(orig) = origin_sid {
-                let st = Self::touch3(&mut g, &orig);
-                st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
-                st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
-                let seq = next_event_seq(st);
-                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
-                st.last_bot_evidence_seq = seq;
+                self.sessions.with_session_mut(&orig, now, &cfg.store, |st| {
+                    st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
+                    st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                    let seq = next_event_seq(st);
+                    st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                    st.last_bot_evidence_seq = seq;
+                });
             }
         }
-        g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
         hits
     }
 
     /// Export a portable state snapshot for disk persistence or peer synchronization (Gap G6).
     pub fn export_state(&self) -> StateSnapshot {
         let cfg = self.config();
+        let now = now_s();
+        self.sessions.cleanup_all(&cfg.store, now);
+        let sessions = self.sessions.export_all();
         let mut g = self.lock();
-        g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now_s());
+        g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
         let paywall_credits = self.lock_paywall().export_credits();
         let mcp_tool_pins = self.lock_mcp().tool_pins.clone();
         let mandate_usage = self
@@ -1278,7 +1328,7 @@ impl GuardCore {
             .map(|(k, v)| (k.clone(), (v.used, v.revoked)))
             .collect();
         StateSnapshot {
-            sessions: g.sessions.clone(),
+            sessions,
             challenges: g.challenges.clone(),
             attributions: g.attributions.clone(),
             consents: g.consents.clone(),
@@ -1294,53 +1344,14 @@ impl GuardCore {
     /// the strictest security flags, longest PoW/consent grace windows, credits, MCP pins, and mandate usage.
     pub fn import_state(&self, snap: StateSnapshot) -> usize {
         let cfg = self.config();
-        let merged_sessions = {
+        let now = now_s();
+        let merged_sessions = snap.sessions.len();
+        for (sid, inc) in snap.sessions {
+            self.sessions.merge_session(sid, inc);
+        }
+        self.sessions.cleanup_all(&cfg.store, now);
+        {
             let mut g = self.lock();
-            let now = now_s();
-            let count = snap.sessions.len();
-
-            for (sid, inc) in snap.sessions {
-                match g.sessions.get_mut(&sid) {
-                    Some(cur) => {
-                        cur.passed_until = cur.passed_until.max(inc.passed_until);
-                        cur.last_seen_s = cur.last_seen_s.max(inc.last_seen_s);
-                        cur.consent_granted_s = cur.consent_granted_s.max(inc.consent_granted_s);
-                        cur.consent_granted_ms = cur.consent_granted_ms.max(inc.consent_granted_ms);
-                        cur.event_seq = cur.event_seq.max(inc.event_seq);
-                        cur.consent_granted_seq = cur.consent_granted_seq.max(inc.consent_granted_seq);
-                        cur.labyrinth_hits = cur.labyrinth_hits.max(inc.labyrinth_hits);
-                        cur.cross_surface_hits = cur.cross_surface_hits.max(inc.cross_surface_hits);
-                        cur.automated_js |= inc.automated_js;
-                        cur.clock_skew_js |= inc.clock_skew_js;
-                        cur.js_beacon_seen |= inc.js_beacon_seen;
-                        cur.js_telemetry_seen |= inc.js_telemetry_seen;
-                        cur.last_bot_evidence_s = cur.last_bot_evidence_s.max(inc.last_bot_evidence_s);
-                        cur.last_bot_evidence_seq = cur.last_bot_evidence_seq.max(inc.last_bot_evidence_seq);
-                        if cur.last_ja4.is_none() {
-                            cur.last_ja4 = inc.last_ja4;
-                        }
-                        for (k, v) in inc.hits {
-                            cur.hits
-                                .entry(k)
-                                .and_modify(|e| *e = (*e).max(v))
-                                .or_insert(v);
-                        }
-                        for b in inc.beacons {
-                            if !cur.beacons.iter().any(|x| x == &b) {
-                                push_bounded(&mut cur.beacons, b, MAX_TOKENS_PER_SESSION);
-                            }
-                        }
-                        for iss in inc.issued {
-                            if !cur.issued.iter().any(|x| x == &iss) {
-                                push_bounded(&mut cur.issued, iss, MAX_TOKENS_PER_SESSION);
-                            }
-                        }
-                    }
-                    None => {
-                        g.sessions.insert(sid, inc);
-                    }
-                }
-            }
             for (k, v) in snap.challenges {
                 g.challenges.entry(k).or_insert(v);
             }
@@ -1365,8 +1376,7 @@ impl GuardCore {
             }
 
             g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
-            count
-        };
+        }
 
         if !snap.paywall_credits.is_empty() {
             self.lock_paywall().import_credits(snap.paywall_credits);
@@ -1414,10 +1424,8 @@ impl GuardCore {
         let ts = now_s();
         let secret = &cfg.traps.watermark_secret;
         let effective_ja4 = ja4.map(str::to_string).or_else(|| {
-            self.lock()
-                .sessions
-                .get(sid)
-                .and_then(|s| s.last_ja4.clone())
+            self.sessions
+                .with_session(sid, |opt| opt.and_then(|s| s.last_ja4.clone()))
         });
         let canary_id = watermark::make_canary_id(sid, ts, path, secret);
         let zw = watermark::make_session_watermark(sid, ts, effective_ja4.as_deref(), secret);
@@ -1465,13 +1473,13 @@ impl GuardCore {
     pub fn agent_evidence(&self, sid: &str) -> bool {
         let grace = self.config().evidence_grace_ms;
         let now = now_ms();
-        let s = self.lock();
-        let st = match s.sessions.get(sid) {
-            Some(s) => s,
-            None => return false,
-        };
-        st.hits.iter().any(|(tok, last)| {
-            !st.beacons.iter().any(|b| b == tok) && now.saturating_sub(*last) > grace
+        self.sessions.with_session(sid, |opt| {
+            let Some(st) = opt else {
+                return false;
+            };
+            st.hits.iter().any(|(tok, last)| {
+                !st.beacons.iter().any(|b| b == tok) && now.saturating_sub(*last) > grace
+            })
         })
     }
 
@@ -1527,13 +1535,19 @@ impl GuardCore {
         let ok = hex.starts_with(&"0".repeat(ch.diff as usize));
         if ok {
             let until = now + POW_GRACE_SECONDS;
-            let mut g = self.lock();
-            g.challenges.remove(tok);
-            g.stats.pow_passed += 1;
-            Self::touch3(&mut g, &ch.sid).passed_until = until;
+            {
+                let mut g = self.lock();
+                g.challenges.remove(tok);
+                g.stats.pow_passed += 1;
+            }
+            self.sessions.with_session_mut(&ch.sid, now, &cfg.store, |st| {
+                st.passed_until = until;
+            });
             if let Some(extra) = caller_sid {
                 if extra != ch.sid {
-                    Self::touch3(&mut g, extra).passed_until = until;
+                    self.sessions.with_session_mut(extra, now, &cfg.store, |st| {
+                        st.passed_until = until;
+                    });
                 }
             }
         } else {
@@ -1635,56 +1649,39 @@ impl GuardCore {
             nav_velocity_tripped,
             ts_len,
             js_observed,
-        ) = {
-            let mut g = self.lock();
-            let mut lab_tripped = false;
-            let mut auto_js = false;
-            let mut clk_skew = false;
-            let mut cross_tripped = false;
-            let mut consented_s = 0u64;
-            let mut consented_ms = 0u64;
-            let mut consented_seq = 0u64;
-            let mut bot_ev_s = 0u64;
-            let mut bot_ev_seq = 0u64;
-            let mut prev_ts_len = 0usize;
-            let mut has_js_obs = false;
-            if let Some(st) = g.sessions.get(&sid) {
-                lab_tripped = st.labyrinth_hits > 0;
-                auto_js = st.automated_js;
-                clk_skew = st.clock_skew_js;
-                cross_tripped = st.cross_surface_hits > 0;
-                consented_s = st.consent_granted_s;
-                consented_ms = st.consent_granted_ms;
-                consented_seq = st.consent_granted_seq;
-                bot_ev_s = st.last_bot_evidence_s;
-                bot_ev_seq = st.last_bot_evidence_seq;
-                prev_ts_len = st.ts.len();
-                // Only structured JS telemetry with concrete measurements counts as JS observation;
-                // image probe fetches, empty beacons, or empty `{}` objects leave `js_unobserved` set.
-                has_js_obs = st.js_telemetry_seen;
-                if st.ts.len() >= 6 {
-                    let recent = &st.ts[st.ts.len().saturating_sub(10)..];
-                    let deltas: Vec<i64> = recent
-                        .windows(2)
-                        .map(|w| w[1] as i64 - w[0] as i64)
-                        .collect();
-                    if let Some(cv) = cv(&deltas) {
-                        if cv < cfg.jitter_ratio {
-                            sig.push(Signal {
-                                name: "uniform_jitter",
-                                weight: w.uniform_jitter,
-                            });
-                        }
+            uniform_jitter_tripped,
+        ) = self.sessions.with_session_mut(&sid, now_secs, &cfg.store, |st| {
+            let lab_tripped = st.labyrinth_hits > 0;
+            let auto_js = st.automated_js;
+            let clk_skew = st.clock_skew_js;
+            let cross_tripped = st.cross_surface_hits > 0;
+            let consented_s = st.consent_granted_s;
+            let consented_ms = st.consent_granted_ms;
+            let consented_seq = st.consent_granted_seq;
+            let bot_ev_s = st.last_bot_evidence_s;
+            let bot_ev_seq = st.last_bot_evidence_seq;
+            let prev_ts_len = st.ts.len();
+            let has_js_obs = st.js_telemetry_seen;
+
+            let mut jitter_tripped = false;
+            if st.ts.len() >= 6 {
+                let recent = &st.ts[st.ts.len().saturating_sub(10)..];
+                let deltas: Vec<i64> = recent
+                    .windows(2)
+                    .map(|w| w[1] as i64 - w[0] as i64)
+                    .collect();
+                if let Some(cv) = cv(&deltas) {
+                    if cv < cfg.jitter_ratio {
+                        jitter_tripped = true;
                     }
                 }
             }
-            let st = Self::touch3(&mut g, &sid);
+
             if let Some(j) = ctx.ja4 {
                 st.last_ja4 = Some(j.to_string());
             }
             push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
 
-            // Track unique navigation page visits over sliding window (excludes static assets & XHR/API fetches)
             let mut nav_tripped = false;
             if track_nav {
                 if let Some(p) = ctx.path {
@@ -1693,14 +1690,17 @@ impl GuardCore {
                     st.recent_paths
                         .retain(|(ts, _)| now_millis.saturating_sub(*ts) <= win_ms);
                     if !st.recent_paths.iter().any(|(_, existing)| existing == p) {
-                        push_bounded(&mut st.recent_paths, (now_millis, p.to_string()), max_pages.saturating_mul(2));
+                        push_bounded(
+                            &mut st.recent_paths,
+                            (now_millis, p.to_string()),
+                            max_pages.saturating_mul(2),
+                        );
                     }
                     if st.recent_paths.len() >= max_pages {
                         nav_tripped = true;
                     }
                 }
             }
-            g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now_secs);
             (
                 lab_tripped,
                 auto_js,
@@ -1714,8 +1714,16 @@ impl GuardCore {
                 nav_tripped,
                 prev_ts_len,
                 has_js_obs,
+                jitter_tripped,
             )
-        };
+        });
+
+        if uniform_jitter_tripped {
+            sig.push(Signal {
+                name: "uniform_jitter",
+                weight: w.uniform_jitter,
+            });
+        }
 
         if nav_velocity_tripped {
             sig.push(Signal {
@@ -1836,7 +1844,7 @@ impl GuardCore {
             }
         }
         if score >= cfg.mandates.audit_inspect_min_score {
-            self.lock_mandates().record_audit(
+            self.enqueue_audit(
                 "inspect",
                 &sid,
                 ctx.method,
@@ -1865,30 +1873,31 @@ impl GuardCore {
         let cfg = self.config();
         let now = now_ms();
         let grace = cfg.evidence_grace_ms;
-        let g = self.lock();
-        let Some(st) = g.sessions.get(sid) else {
-            return (false, false);
-        };
-        let mut ambiguous = false;
-        for (tok, ts_ms) in &st.hits {
-            if st.beacons.iter().any(|b| b == tok) || now.saturating_sub(*ts_ms) < grace {
-                continue;
+        self.sessions.with_session(sid, |opt| {
+            let Some(st) = opt else {
+                return (false, false);
+            };
+            let mut ambiguous = false;
+            for (tok, ts_ms) in &st.hits {
+                if st.beacons.iter().any(|b| b == tok) || now.saturating_sub(*ts_ms) < grace {
+                    continue;
+                }
+                if consent_ms > 0 {
+                    if *ts_ms > consent_ms {
+                        return (true, false);
+                    }
+                } else {
+                    let hit_s = *ts_ms / 1000;
+                    if hit_s > consent_s {
+                        return (true, false);
+                    }
+                    if hit_s == consent_s {
+                        ambiguous = true;
+                    }
+                }
             }
-            if consent_ms > 0 {
-                if *ts_ms > consent_ms {
-                    return (true, false);
-                }
-            } else {
-                let hit_s = *ts_ms / 1000;
-                if hit_s > consent_s {
-                    return (true, false);
-                }
-                if hit_s == consent_s {
-                    ambiguous = true;
-                }
-            }
-        }
-        (false, ambiguous)
+            (false, ambiguous)
+        })
     }
 
     pub fn action_for(&self, score: u32, sid: &str) -> &'static str {
@@ -1909,10 +1918,11 @@ impl GuardCore {
             return ("paywall", None);
         }
         if s >= th.challenge {
-            if let Some(st) = self.lock().sessions.get(sid) {
-                if st.passed_until > now_s() {
-                    return ("warn", Some("pow_grace_downgrade"));
-                }
+            let graced = self
+                .sessions
+                .with_session(sid, |opt| opt.is_some_and(|st| st.passed_until > now_s()));
+            if graced {
+                return ("warn", Some("pow_grace_downgrade"));
             }
             return ("challenge", None);
         }
@@ -2158,9 +2168,11 @@ mod tests {
         let core = GuardCore::new(Some(cfg));
         core.touch_ts("old-sid");
         let tok = core.pow_issue("old-sid", "/");
+        core.sessions.with_existing_mut("old-sid", |s| {
+            s.last_seen_s = now_s().saturating_sub(100);
+        });
         {
             let mut g = core.lock();
-            g.sessions.get_mut("old-sid").unwrap().last_seen_s = now_s().saturating_sub(100);
             g.challenges.get_mut(&tok).unwrap().created_s = now_s().saturating_sub(100);
         }
         core.cleanup_expired();
@@ -2458,10 +2470,9 @@ mod tests {
         assert_eq!(v_during.action, "warn");
 
         // 3) After grace expires, identical score produces challenge
-        {
-            let mut g = core.lock();
-            g.sessions.get_mut("ck:grace1").unwrap().passed_until = 1;
-        }
+        core.sessions.with_existing_mut("ck:grace1", |s| {
+            s.passed_until = 1;
+        });
         let v_after = core.inspect(Ctx {
             headers: &empty_h,
             method: "GET",
