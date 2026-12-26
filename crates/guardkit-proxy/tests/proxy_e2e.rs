@@ -3201,3 +3201,85 @@ async fn llm_gateway_blocks_llmjacking_redacts_dlp_and_streams_upstream() {
     assert_eq!(snap.llm_requests_blocked, 2);
     assert_eq!(snap.llm_dlp_triggered, 1);
 }
+
+#[tokio::test]
+async fn rsl_license_xml_and_compliance_evidence_report_work_e2e() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config::default();
+    cfg.consent.mode = "notice".into();
+    cfg.consent.terms_version = "v2".into();
+    cfg.consent.terms_url = "https://example.com/terms".into();
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.002".into();
+    cfg.paywall.asset = "USDC".into();
+    cfg.paywall.network = "base".into();
+
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    tokio::spawn(proxy::serve_admin_listener(admin_listener, core.clone()));
+    let client = http_client();
+
+    // 1) GET /.well-known/rsl.xml returns valid RSL XML with pay-per-inference x402 terms
+    let r_rsl = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/.well-known/rsl.xml"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rsl.status(), StatusCode::OK);
+    assert!(r_rsl
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("application/rsl+xml"));
+    let xml = String::from_utf8_lossy(&r_rsl.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(xml.contains("https://rslstandard.org/rsl"));
+    assert!(xml.contains("<prohibits type=\"usage\">ai-train</prohibits>"));
+    assert!(xml.contains("<payment type=\"pay-per-inference\">"));
+    assert!(xml.contains("<standard>x402</standard>"));
+
+    // 2) Record a consent + a subsequent labyrinth violation -> GET /compliance/report
+    core.record_consent("ck:comp1", "203.0.113.9", None, "Mozilla/5.0", "en");
+    core.note_labyrinth_hit("ck:comp1", "idx-comp");
+    let _ = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(
+                    header::COOKIE,
+                    format!("guard_sid={}", core.sign_session_id("comp1")),
+                )
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let r_rep = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/compliance/report?max_violations=50"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rep.status(), StatusCode::OK);
+    let rep: serde_json::Value =
+        serde_json::from_slice(&r_rep.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rep["schema"], "guardkit.compliance.v1");
+    assert_eq!(rep["policy"]["terms_version"], "v2");
+    assert_eq!(rep["consents"]["raw_ip_stored"], false);
+    assert_eq!(rep["consents"]["active_records"], 1);
+    assert_eq!(rep["audit_integrity"]["chain_verified"], true);
+    assert!(rep["violations_count"].as_u64().unwrap() >= 1);
+}

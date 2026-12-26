@@ -1,0 +1,23 @@
+# Caddy in front of AI GuardKit (automatic ACME HTTPS + streaming proxy)
+#
+# Traffic flow:
+#   Internet :443 -> Caddy (ACME TLS) -> GuardKit (127.0.0.1:8080, --trust-proxy) -> App (127.0.0.1:3000)
+#
+# Start GuardKit with:
+#   guardkit --listen 127.0.0.1:8080 --upstream http://127.0.0.1:3000 \
+#     --trust-proxy --config /etc/guardkit/guard.json
+# And scope trusted proxy CIDRs in guard.json:
+#   "proxy": { "trusted_proxy_cidrs": ["127.0.0.1/32"] }
+#
+# Note: For full Layer-0 TLS JA4 fingerprinting, place GuardKit on :443 in front of Caddy on 127.0.0.1:8080
+# and require the `X-Guard-Origin-Token` header inside Caddy.
+
+example.com {
+    reverse_proxy 127.0.0.1:8080 {
+        # Disable response buffering so streaming HTML trap injection and LLM/MCP SSE work at O(1) latency
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

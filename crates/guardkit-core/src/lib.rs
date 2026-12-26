@@ -1236,6 +1236,117 @@ impl GuardCore {
         })
     }
 
+    /// Generate a verifiable compliance & enforcement evidence report (`GET /compliance/report`)
+    /// covering EU AI Act Art. 53(1)(c) / EU DSM Directive 2019/790 Art. 4 TDM opt-out notices,
+    /// privacy-minimized consent totals, and Ed25519 hash-chained violation records.
+    pub fn compliance_report(&self, max_violations: usize) -> serde_json::Value {
+        let cfg = self.config();
+        let snap = self.stats_snapshot();
+        let bundle = self.audit_bundle();
+        let (consents_total, consents_by_lang) = {
+            let g = self.lock();
+            let mut by_lang: HashMap<String, usize> = HashMap::new();
+            for rec in g.consents.values() {
+                *by_lang.entry(rec.lang.clone()).or_insert(0) += 1;
+            }
+            (g.consents.len(), by_lang)
+        };
+        let cap = max_violations.clamp(1, 2000);
+        let violations: Vec<serde_json::Value> = bundle
+            .rows
+            .iter()
+            .rev()
+            .filter(|r| {
+                r.action == "block"
+                    || r.kind == "mcp_poisoning"
+                    || r.signals.iter().any(|s| {
+                        matches!(
+                            s.as_str(),
+                            "consent_misrepresentation"
+                                | "labyrinth_hit"
+                                | "threat_feed_hit"
+                                | "dlp_secret_detected"
+                                | "prompt_injection_detected"
+                                | "web_bot_auth_rejected"
+                        )
+                    })
+            })
+            .take(cap)
+            .map(|r| {
+                serde_json::json!({
+                    "seq": r.seq,
+                    "ts_s": r.ts_s,
+                    "kind": r.kind,
+                    "method": r.method,
+                    "path": r.path,
+                    "action": r.action,
+                    "score": r.score,
+                    "signals": r.signals,
+                    "reason": r.reason,
+                    "row_hash": r.row_hash,
+                })
+            })
+            .collect();
+
+        let headers_enforced: Vec<serde_json::Value> = consent::machine_headers(&cfg.consent)
+            .into_iter()
+            .map(|(k, v)| serde_json::json!({ "header": k, "value": v }))
+            .collect();
+
+        serde_json::json!({
+            "schema": "guardkit.compliance.v1",
+            "generated_s": now_s(),
+            "policy": {
+                "enforcement_mode": cfg.mode,
+                "consent_mode": cfg.consent.mode,
+                "terms_version": cfg.consent.terms_version,
+                "terms_hash": cfg.consent.terms_hash(),
+                "terms_url": cfg.consent.terms_url,
+                "ai_usage_policy": cfg.consent.ai_usage_policy,
+                "tdm_reservation": cfg.consent.tdm_reservation,
+                "content_signals_robots": cfg.consent.content_signals_robots,
+                "rsl_license_url": cfg.consent.rsl_license_url,
+                "purpose_policies": {
+                    "train": cfg.consent.purpose_policies.train,
+                    "ai_input": cfg.consent.purpose_policies.ai_input,
+                    "search": cfg.consent.purpose_policies.search,
+                    "user_triggered": cfg.consent.user_triggered_policy,
+                }
+            },
+            "machine_headers_enforced": headers_enforced,
+            "totals": {
+                "requests_total": snap.requests_total,
+                "consent_granted": snap.consent_granted,
+                "consent_misrepresented": snap.consent_misrepresented,
+                "labyrinth_pages_served": snap.labyrinth_pages_served,
+                "watermarks_issued": snap.watermarks_issued,
+                "web_bot_verified": snap.web_bot_verified,
+                "web_bot_rejected": snap.web_bot_rejected,
+                "paywall_challenged": snap.paywall_challenged,
+                "paywall_paid": snap.paywall_paid,
+                "mcp_calls_allowed": snap.mcp_calls_allowed,
+                "mcp_calls_blocked": snap.mcp_calls_blocked,
+                "mcp_poisoning_detected": snap.mcp_poisoning_detected,
+                "llm_requests_allowed": snap.llm_requests_allowed,
+                "llm_requests_blocked": snap.llm_requests_blocked,
+                "llm_dlp_triggered": snap.llm_dlp_triggered,
+            },
+            "consents": {
+                "active_records": consents_total,
+                "by_lang": consents_by_lang,
+                "raw_ip_stored": false,
+            },
+            "audit_integrity": {
+                "gate_pk": bundle.gate_pk,
+                "total_rows": bundle.count,
+                "chain_verified": bundle.verified,
+            },
+            "violations_count": violations.len(),
+            "violations": violations,
+            "disclaimer": "Technical evidence bundle for operational and compliance documentation (e.g. EU AI Act Art. 53 / TDM opt-out); does not constitute legal advice.",
+        })
+    }
+
     /// Parse a raw TLS `ClientHello` record and classify it against `cfg.tls` + active threat feed.
     pub fn classify_client_hello(
         &self,

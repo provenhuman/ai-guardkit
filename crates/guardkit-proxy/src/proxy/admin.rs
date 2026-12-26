@@ -395,6 +395,25 @@ async fn handle_admin(
                 .body(full_body(json))
                 .unwrap()
         }
+        ("GET", "/compliance/report") => {
+            let query = req.uri().query().unwrap_or("");
+            let max_v = query
+                .split('&')
+                .find_map(|pair| {
+                    pair.split_once('=')
+                        .filter(|(k, _)| *k == "max_violations")
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                })
+                .unwrap_or(200);
+            let report = core.compliance_report(max_v);
+            let json = serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
+        }
         ("GET", "/consent/evidence") => {
             let query = req.uri().query().unwrap_or("");
             let sid = query

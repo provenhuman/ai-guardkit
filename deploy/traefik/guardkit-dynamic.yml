@@ -1,0 +1,25 @@
+# Traefik v3 dynamic configuration routing traffic through AI GuardKit
+#
+# Traffic flow:
+#   Internet :443 -> Traefik (TLS) -> GuardKit (guardkit:8080, --trust-proxy) -> App
+#
+# Set `proxy.trusted_proxy_cidrs` in guard.json to your Traefik pod/container CIDR.
+
+http:
+  routers:
+    app-via-guardkit:
+      rule: "Host(`example.com`)"
+      entryPoints:
+        - websecure
+      tls:
+        certResolver: letsencrypt
+      service: guardkit-svc
+
+  services:
+    guardkit-svc:
+      loadBalancer:
+        responseForwarding:
+          # Preserve streaming HTML trap injection & LLM/MCP SSE streams
+          flushInterval: "-1"
+        servers:
+          - url: "http://guardkit:8080"

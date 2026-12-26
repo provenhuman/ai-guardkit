@@ -109,6 +109,6 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [x] **L** Gateway preset for self-hosted LLM endpoints (OpenAI-compatible `/v1/*`, Ollama, vLLM) and self-hosted MCP servers: constant-time gateway API keys (LLMjacking protection), model allow/deny lists, rolling token/request quotas, prompt DLP (`block` or `redact`), prompt-injection filtering, streaming pass-through, and audit (`guardkit init --preset llm-gateway`).
 - [ ] **L** Optional local behavioral classifier (ONNX / `candle`) behind a feature flag. Keep the default build a single static binary.
 - [ ] **L** Policy as data (CEL or WASM plugins) instead of hard-coded rules.
-- [ ] **M** Integrations: Envoy `ext_authz`, Caddy / Traefik middleware, Kubernetes ingress examples. _(NGINX front/back templates shipped in `deploy/nginx/`.)_
-- [ ] **M** RSL license serving and pay-per-inference terms.
-- [ ] **M** Compliance evidence reports (EU AI Act Art. 53 / TDM opt-out notice + consent + violations).
+- [x] **M** Integrations: ready-to-use templates for NGINX (`deploy/nginx/`), Caddy (`deploy/caddy/`), Traefik (`deploy/traefik/`), Envoy (`deploy/envoy/`), and Kubernetes ingress-nginx (`deploy/k8s/`).
+- [x] **M** RSL license serving (`GET /.well-known/rsl.xml`) with automatic `ai-train` prohibition and optional `x402` pay-per-inference terms.
+- [x] **M** Compliance evidence reports (`GET /compliance/report`) bundling active TDM/AIPREF opt-out policy, privacy-minimized consent totals, and Ed25519 hash-chained violation proofs.

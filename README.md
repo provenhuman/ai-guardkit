@@ -162,6 +162,7 @@ curl -X POST http://127.0.0.1:9090/decode --data-binary @leaked.txt
 
 Ready-to-use deployment assets are included under [`deploy/`](deploy/):
 - **NGINX Integration:** [`deploy/nginx/guardkit-front.conf`](deploy/nginx/guardkit-front.conf) (recommended: GuardKit terminates TLS `:443` with full FoxIO `JA4`/`JA4H` and proxies to NGINX on loopback verified by `X-Guard-Origin-Token`) and [`deploy/nginx/nginx-front.conf`](deploy/nginx/nginx-front.conf) (NGINX terminates TLS and forwards to GuardKit with `--trust-proxy` + `proxy.trusted_proxy_cidrs` and `proxy_buffering off` for streaming HTML/SSE)
+- **Caddy / Traefik / Envoy / K8s Ingress:** [`deploy/caddy/Caddyfile`](deploy/caddy/Caddyfile), [`deploy/traefik/guardkit-dynamic.yml`](deploy/traefik/guardkit-dynamic.yml), [`deploy/envoy/envoy-guardkit.yaml`](deploy/envoy/envoy-guardkit.yaml), and [`deploy/k8s/ingress-nginx-guardkit.yaml`](deploy/k8s/ingress-nginx-guardkit.yaml) (all configured for unbuffered streaming HTML & LLM/MCP SSE)
 - **Kubernetes Helm Chart:** [`deploy/helm/guardkit/`](deploy/helm/guardkit/) (non-root, read-only rootfs, `/healthz` + `/readyz` probes, Prometheus annotations, Secret-backed `GUARDKIT_ADMIN_TOKEN`)
 - **Hardened systemd Unit:** [`deploy/systemd/guardkit.service`](deploy/systemd/guardkit.service)
 - **Grafana Dashboard:** [`deploy/grafana/guardkit-dashboard.json`](deploy/grafana/guardkit-dashboard.json)
@@ -240,6 +241,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 - `POST /paywall/credits` / `POST /paywall/receipt` — grant prepaid operator crawl credits or mint signed x402 `PAYMENT-SIGNATURE` receipts
 - `GET /mcp/pins` / `POST /mcp/pins` — inspect, pre-pin, or reset canonical SHA-256 hashes of MCP `tools/list` definitions
 - `GET /audit` — export the Ed25519-signed hash-chained audit log (verifiable offline via `--verify-audit`)
+- `GET /compliance/report` — export a verifiable compliance evidence report (active AIPREF/TDM/RSL opt-out policy, privacy-minimized consent totals, and Ed25519-chained violations; supports `?max_violations=200`)
 - `GET /consent/evidence?sid=...` — export a verifiable evidence bundle (consent record with hashed IP, audit rows, and watermark attributions)
 - `POST /replay` — run a side-effect-free what-if policy replay of recorded audit rows against a candidate `Config` JSON
 

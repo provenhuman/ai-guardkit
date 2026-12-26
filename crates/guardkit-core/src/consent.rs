@@ -388,6 +388,34 @@ pub fn render_tdmrep_json(cfg: &ConsentCfg) -> String {
     .to_string()
 }
 
+/// Render an RSL (Really Simple Licensing) XML document (`/.well-known/rsl.xml`) declaring
+/// AI training prohibition, search permission, and optional x402 pay-per-inference terms.
+pub fn render_rsl_xml(cfg: &ConsentCfg, paywall: &crate::paywall::PaywallCfg) -> String {
+    let safe_terms = html_escape(&cfg.terms_url);
+    let safe_ver = html_escape(&cfg.terms_version);
+    let mut rules = String::new();
+    if cfg.purpose_policies.train.eq_ignore_ascii_case("block") || cfg.tdm_reservation {
+        rules.push_str("      <prohibits type=\"usage\">ai-train</prohibits>\n");
+    }
+    if !cfg.purpose_policies.search.eq_ignore_ascii_case("block") {
+        rules.push_str("      <permits type=\"usage\">search</permits>\n");
+    }
+    if paywall.enabled && cfg.purpose_policies.ai_input.eq_ignore_ascii_case("paywall") {
+        let safe_price = html_escape(&paywall.price_usd);
+        let safe_asset = html_escape(&paywall.asset);
+        let safe_net = html_escape(&paywall.network);
+        rules.push_str("      <permits type=\"usage\">ai-input</permits>\n");
+        rules.push_str(&format!(
+            "      <payment type=\"pay-per-inference\">\n        <standard>x402</standard>\n        <amount currency=\"{safe_asset}\" network=\"{safe_net}\">{safe_price}</amount>\n      </payment>\n"
+        ));
+    } else if cfg.purpose_policies.ai_input.eq_ignore_ascii_case("block") || cfg.tdm_reservation {
+        rules.push_str("      <prohibits type=\"usage\">ai-input</prohibits>\n");
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rsl xmlns=\"https://rslstandard.org/rsl\">\n  <content url=\"/\">\n    <license version=\"{safe_ver}\">\n{rules}      <legal type=\"terms\">{safe_terms}</legal>\n    </license>\n  </content>\n</rsl>\n"
+    )
+}
+
 /// Merge Cloudflare Content Signals into an existing (or empty) `robots.txt` body.
 pub fn merge_robots_txt(existing: Option<&str>, cfg: &ConsentCfg) -> String {
     let base = existing.unwrap_or("").trim_end();

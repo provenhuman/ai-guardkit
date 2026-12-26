@@ -1,0 +1,51 @@
+# Envoy Proxy forwarding traffic through AI GuardKit (sidecar / edge integration)
+#
+# Traffic flow:
+#   Internet -> Envoy -> GuardKit (127.0.0.1:8080, --trust-proxy) -> Upstream App
+#
+# Set `proxy.trusted_proxy_cidrs: ["127.0.0.1/32"]` in guard.json.
+# For full Layer-0 TLS JA4, terminate TLS directly at GuardKit (:443) and forward to Envoy on loopback
+# verifying `X-Guard-Origin-Token`.
+
+static_resources:
+  listeners:
+    - name: ingress_http
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8000
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                use_remote_address: true
+                route_config:
+                  name: guardkit_route
+                  virtual_hosts:
+                    - name: protected_app
+                      domains: ["*"]
+                      routes:
+                        - match: { prefix: "/" }
+                          route:
+                            cluster: guardkit_cluster
+                            timeout: 0s # Allow long-lived LLM/MCP SSE & WebSocket streams
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+    - name: guardkit_cluster
+      type: STATIC
+      connect_timeout: 5s
+      load_assignment:
+        cluster_name: guardkit_cluster
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 8080

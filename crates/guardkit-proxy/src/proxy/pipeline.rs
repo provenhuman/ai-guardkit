@@ -148,6 +148,18 @@ pub(crate) async fn handle(
                 .unwrap();
             return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
         }
+        if norm_path == "/.well-known/rsl.xml" {
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/rsl+xml; charset=utf-8")
+                .header(header::CACHE_CONTROL, "public, max-age=300")
+                .body(full_body(guardkit_core::consent::render_rsl_xml(
+                    &cfg.consent,
+                    &cfg.paywall,
+                )))
+                .unwrap();
+            return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
+        }
         if norm_path == "/robots.txt" && cfg.consent.content_signals_robots {
             let up_timeout =
                 Duration::from_millis(cfg.proxy.upstream_response_timeout_ms.max(100));

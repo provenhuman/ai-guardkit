@@ -1,0 +1,33 @@
+# Kubernetes ingress-nginx manifest routing to the AI GuardKit Helm Service
+#
+# Traffic flow:
+#   Internet :443 -> ingress-nginx -> Service `guardkit:8080` (--trust-proxy) -> Upstream App Service
+#
+# Set `proxy.trusted_proxy_cidrs` in guard.json to your cluster's ingress-nginx pod CIDR.
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app-via-guardkit
+  annotations:
+    # Keep O(1) streaming HTML trap injection and LLM/MCP SSE unbuffered
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - example.com
+      secretName: example-com-tls
+  rules:
+    - host: example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: guardkit
+                port:
+                  number: 8080
