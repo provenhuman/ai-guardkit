@@ -24,6 +24,10 @@ pub struct Stats {
     pub mcp_calls_allowed: u64,
     pub mcp_calls_blocked: u64,
     pub mcp_poisoning_detected: u64,
+    pub llm_requests_allowed: u64,
+    pub llm_requests_blocked: u64,
+    pub llm_dlp_triggered: u64,
+    pub llm_tokens_estimated: u64,
     pub consent_granted: u64,
     pub consent_misrepresented: u64,
     pub rate_limited_total: u64,
@@ -51,6 +55,10 @@ pub struct StatsSnapshot {
     pub mcp_calls_allowed: u64,
     pub mcp_calls_blocked: u64,
     pub mcp_poisoning_detected: u64,
+    pub llm_requests_allowed: u64,
+    pub llm_requests_blocked: u64,
+    pub llm_dlp_triggered: u64,
+    pub llm_tokens_estimated: u64,
     pub consent_granted: u64,
     pub consent_misrepresented: u64,
     pub rate_limited_total: u64,
@@ -123,6 +131,16 @@ impl StatsSnapshot {
         let _ = writeln!(out, "guardkit_mcp_total{{result=\"allowed\"}} {}", self.mcp_calls_allowed);
         let _ = writeln!(out, "guardkit_mcp_total{{result=\"blocked\"}} {}", self.mcp_calls_blocked);
         let _ = writeln!(out, "guardkit_mcp_total{{result=\"poisoning_detected\"}} {}", self.mcp_poisoning_detected);
+
+        let _ = writeln!(out, "# HELP guardkit_llm_total Self-hosted LLM Gateway inspection counters.");
+        let _ = writeln!(out, "# TYPE guardkit_llm_total counter");
+        let _ = writeln!(out, "guardkit_llm_total{{result=\"allowed\"}} {}", self.llm_requests_allowed);
+        let _ = writeln!(out, "guardkit_llm_total{{result=\"blocked\"}} {}", self.llm_requests_blocked);
+        let _ = writeln!(out, "guardkit_llm_total{{result=\"dlp_triggered\"}} {}", self.llm_dlp_triggered);
+
+        let _ = writeln!(out, "# HELP guardkit_llm_tokens_estimated_total Estimated LLM tokens processed through gateway.");
+        let _ = writeln!(out, "# TYPE guardkit_llm_tokens_estimated_total counter");
+        let _ = writeln!(out, "guardkit_llm_tokens_estimated_total {}", self.llm_tokens_estimated);
 
         let _ = writeln!(out, "# HELP guardkit_consent_total Explicit human consent & misrepresentation counters.");
         let _ = writeln!(out, "# TYPE guardkit_consent_total counter");

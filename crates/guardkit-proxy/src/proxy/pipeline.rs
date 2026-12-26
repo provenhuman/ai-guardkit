@@ -14,6 +14,7 @@ use super::forward::{
     build_upstream_request, is_injectable_html, is_websocket_upgrade, strip_hop_by_hop,
     strip_protected_upstream_cookies, validate_ingress_framing,
 };
+use super::llm_flow::handle_llm_request;
 use super::mcp_flow::handle_mcp_request;
 use super::paywall_flow::{evaluate_paywall, PaywallDecision};
 use super::routes::{challenge_response, consent_interstitial_response, try_guard_route};
@@ -735,6 +736,51 @@ pub(crate) async fn handle(
             unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
         });
         return attach_trace_headers(mcp_resp, &trace_id, &traceparent);
+    }
+
+    // --- 2.6) Self-Hosted LLM Gateway inspection (OpenAI /v1/*, Ollama /api/*, vLLM) ---
+    if method == hyper::Method::POST
+        && guardkit_core::llm::LlmInspector::matches_path(&cfg.llm, &norm_path)
+    {
+        let (llm_resp, llm_model, llm_blocked) = handle_llm_request(
+            req,
+            peer,
+            &ip,
+            tls_meta,
+            &verdict,
+            verified_agent_header.as_deref(),
+            &traceparent,
+            shadow_mode,
+            h,
+        )
+        .await;
+        let status = llm_resp.status().as_u16();
+        h.core.record_trace(guardkit_core::obs::TraceRecord {
+            trace_id: trace_id.clone(),
+            span_id,
+            ts_ms: started_ms,
+            duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+            method: method.to_string(),
+            path: norm_path,
+            status,
+            client_ip: ip,
+            sid,
+            proto: proto_label.to_string(),
+            ja4: verdict.ja4.clone(),
+            ja4h: verdict.ja4h.clone(),
+            score: verdict.score,
+            action: if llm_blocked || status >= 400 {
+                "block".to_string()
+            } else {
+                effective_action.to_string()
+            },
+            signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
+            agent: verified_agent_header,
+            payment: paid_payer_header.map(|p| format!("paid:{p}")),
+            mcp_tool: llm_model,
+            unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+        });
+        return attach_trace_headers(llm_resp, &trace_id, &traceparent);
     }
 
     // --- 3) forward upstream via hyper-util client (including WebSocket Upgrade pass-through) ---

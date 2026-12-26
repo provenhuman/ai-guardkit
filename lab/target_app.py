@@ -45,9 +45,11 @@ class DemoHandler(BaseHTTPRequestHandler):
         elif path == "/whoami":
             payload = {
                 "ja4": self.headers.get("X-Guard-JA4"),
+                "ja4h": self.headers.get("X-Guard-JA4H"),
                 "tls_browser": self.headers.get("X-Guard-TLS-Browser"),
                 "score": self.headers.get("X-Guard-Score"),
                 "action": self.headers.get("X-Guard-Action"),
+                "unknowns": self.headers.get("X-Guard-Unknowns"),
                 "xff": self.headers.get("X-Forwarded-For"),
             }
             self._send(200, "application/json", json.dumps(payload).encode("utf-8"))

@@ -106,9 +106,9 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 ---
 
 ## P2: later / exploratory
-- [ ] **L** Gateway preset for self-hosted LLM endpoints (OpenAI-compatible `/v1/*`, Ollama, vLLM) and self-hosted MCP servers: auth, LLMjacking protection, token-based quotas, cost limits, DLP / prompt-injection filtering, audit.
+- [x] **L** Gateway preset for self-hosted LLM endpoints (OpenAI-compatible `/v1/*`, Ollama, vLLM) and self-hosted MCP servers: constant-time gateway API keys (LLMjacking protection), model allow/deny lists, rolling token/request quotas, prompt DLP (`block` or `redact`), prompt-injection filtering, streaming pass-through, and audit (`guardkit init --preset llm-gateway`).
 - [ ] **L** Optional local behavioral classifier (ONNX / `candle`) behind a feature flag. Keep the default build a single static binary.
 - [ ] **L** Policy as data (CEL or WASM plugins) instead of hard-coded rules.
-- [ ] **M** Integrations: Envoy `ext_authz`, Nginx `auth_request`, Caddy / Traefik middleware, Kubernetes ingress examples.
+- [ ] **M** Integrations: Envoy `ext_authz`, Caddy / Traefik middleware, Kubernetes ingress examples. _(NGINX front/back templates shipped in `deploy/nginx/`.)_
 - [ ] **M** RSL license serving and pay-per-inference terms.
 - [ ] **M** Compliance evidence reports (EU AI Act Art. 53 / TDM opt-out notice + consent + violations).

@@ -3,7 +3,7 @@
 use serde::Deserialize;
 
 use crate::{
-    allowlist, consent, ja4, labyrinth, mandate, mcp, obs, paywall, random_hex, ratelimit,
+    allowlist, consent, ja4, labyrinth, llm, mandate, mcp, obs, paywall, random_hex, ratelimit,
     threat_feed, web_bot_auth,
 };
 
@@ -45,6 +45,7 @@ pub struct Config {
     pub web_bot_auth: web_bot_auth::WebBotAuthCfg,
     pub paywall: paywall::PaywallCfg,
     pub mcp: mcp::McpCfg,
+    pub llm: llm::LlmCfg,
     pub obs: obs::ObsCfg,
     pub proxy: ProxyCfg,
     pub consent: consent::ConsentCfg,
@@ -363,6 +364,7 @@ impl Default for Config {
             web_bot_auth: web_bot_auth::WebBotAuthCfg::default(),
             paywall: paywall::PaywallCfg::default(),
             mcp: mcp::McpCfg::default(),
+            llm: llm::LlmCfg::default(),
             obs: obs::ObsCfg::default(),
             proxy: ProxyCfg::default(),
             consent: consent::ConsentCfg::default(),
@@ -468,9 +470,40 @@ impl Config {
                 "web_bot_auth": { "enabled": true, "trusted_keys": [] },
                 "obs": { "json_logs": true, "max_traces": 1024 }
             }),
+            "llm-gateway" => {
+                let gw_key = format!("gk_llm_{}", random_hex(20));
+                serde_json::json!({
+                    "mode": "enforce",
+                    "store": { "session_secret": session_secret, "trust_session_header": false },
+                    "traps": { "prompt_injection": false, "watermark": false, "watermark_secret": watermark_secret },
+                    "allowlist": { "ips": [], "paths": ["/healthz", "/v1/*", "/api/*"], "user_agents": [] },
+                    "llm": {
+                        "enabled": true,
+                        "paths": ["/v1/*", "/api/generate", "/api/chat", "/api/embeddings", "/api/embed"],
+                        "require_api_key": true,
+                        "api_keys": [{
+                            "id": "default-client",
+                            "key": gw_key,
+                            "allowed_models": [],
+                            "max_tokens_per_window": 250000,
+                            "max_requests_per_window": 1000
+                        }],
+                        "allowed_models": [],
+                        "denied_models": [],
+                        "max_prompt_tokens": 16384,
+                        "max_completion_tokens": 4096,
+                        "window_s": 3600,
+                        "dlp_scan_prompts": true,
+                        "dlp_action": "block",
+                        "scan_prompt_injection": true,
+                        "strip_client_auth_header": true
+                    },
+                    "obs": { "json_logs": true, "max_traces": 1024 }
+                })
+            }
             other => {
                 return Err(format!(
-                    "unknown preset '{other}' (expected: anti-scraper, publisher, mcp-gateway, agent-gateway)"
+                    "unknown preset '{other}' (expected: anti-scraper, publisher, mcp-gateway, agent-gateway, llm-gateway)"
                 ))
             }
         };

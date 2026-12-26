@@ -3,6 +3,7 @@
 
 mod admin;
 mod forward;
+mod llm_flow;
 mod mcp_flow;
 mod paywall_flow;
 mod pipeline;

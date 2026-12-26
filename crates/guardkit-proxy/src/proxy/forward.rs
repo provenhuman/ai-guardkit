@@ -175,6 +175,9 @@ pub(crate) fn build_upstream_request(
     parts.headers.remove("x-guard-oauth-client");
     parts.headers.remove("x-guard-oauth-scopes");
     parts.headers.remove("x-guard-oauth-issuer");
+    parts.headers.remove("x-guard-llm-key");
+    parts.headers.remove("x-guard-llm-model");
+    parts.headers.remove("x-guard-llm-tokens");
     for hname in &proxy_cfg.strip_untrusted_headers {
         let trimmed = hname.trim();
         if !trimmed.is_empty() {

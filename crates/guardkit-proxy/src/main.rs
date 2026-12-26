@@ -64,7 +64,7 @@ fn main() {
                     }));
                 }
                 "-h" | "--help" => {
-                    println!("Usage: guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]");
+                    println!("Usage: guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway|llm-gateway> [--output PATH]");
                     return;
                 }
                 other => {

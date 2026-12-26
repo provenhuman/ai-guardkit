@@ -94,7 +94,7 @@ cargo build -p guardkit-proxy --release
 ```bash
 # Generate a production-ready config with fresh random secrets for your scenario
 ./target/release/guardkit init --preset anti-scraper --output guard.json
-# Available presets: anti-scraper | publisher | mcp-gateway | agent-gateway
+# Available presets: anti-scraper | publisher | mcp-gateway | agent-gateway | llm-gateway
 
 # HTTP mode with authenticated admin observability, JSON logs, shadow dry-run, and state persistence
 ./target/release/guardkit \
@@ -161,6 +161,7 @@ curl -X POST http://127.0.0.1:9090/decode --data-binary @leaked.txt
 ### 7. Production Deployment Templates (`deploy/`)
 
 Ready-to-use deployment assets are included under [`deploy/`](deploy/):
+- **NGINX Integration:** [`deploy/nginx/guardkit-front.conf`](deploy/nginx/guardkit-front.conf) (recommended: GuardKit terminates TLS `:443` with full FoxIO `JA4`/`JA4H` and proxies to NGINX on loopback verified by `X-Guard-Origin-Token`) and [`deploy/nginx/nginx-front.conf`](deploy/nginx/nginx-front.conf) (NGINX terminates TLS and forwards to GuardKit with `--trust-proxy` + `proxy.trusted_proxy_cidrs` and `proxy_buffering off` for streaming HTML/SSE)
 - **Kubernetes Helm Chart:** [`deploy/helm/guardkit/`](deploy/helm/guardkit/) (non-root, read-only rootfs, `/healthz` + `/readyz` probes, Prometheus annotations, Secret-backed `GUARDKIT_ADMIN_TOKEN`)
 - **Hardened systemd Unit:** [`deploy/systemd/guardkit.service`](deploy/systemd/guardkit.service)
 - **Grafana Dashboard:** [`deploy/grafana/guardkit-dashboard.json`](deploy/grafana/guardkit-dashboard.json)
@@ -210,7 +211,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
                 [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH] [--audit-file PATH]
                 [--redis-url URL] [--otlp-endpoint URL]
                 [--log-json] [--shadow] [--trust-proxy] [--strict-secrets] [--strict]
-       guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]
+       guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway|llm-gateway> [--output PATH]
        guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]
                        [--tls-cert PEM --tls-key PEM] [--trust-proxy]
        guardkit --decode-watermark TEXT [--config PATH]
@@ -220,7 +221,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 ```
 
 **Upstream & response telemetry headers** (client-supplied `X-Guard-*` headers are stripped on ingress across both HTTP and MCP routes so clients cannot spoof them; paths are canonically normalized before routing and forwarding):
-- `X-Guard-Origin-Token` (when `proxy.origin_token` is set), `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-JA4H`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Purpose`, `X-Guard-Mcp-Tool`, `X-Guard-OAuth-Sub`, `X-Guard-OAuth-Client`, `X-Guard-OAuth-Scopes`, `X-Guard-OAuth-Issuer`, `X-Guard-Shadow`, `X-Guard-Unknowns`, `X-Forwarded-For`
+- `X-Guard-Origin-Token` (when `proxy.origin_token` is set), `X-Guard-Score`, `X-Guard-Action`, `X-Guard-JA4`, `X-Guard-JA4H`, `X-Guard-TLS-Browser`, `X-Guard-Proto`, `X-Guard-Agent`, `X-Guard-Payment`, `X-Guard-Purpose`, `X-Guard-Mcp-Tool`, `X-Guard-OAuth-Sub`, `X-Guard-OAuth-Client`, `X-Guard-OAuth-Scopes`, `X-Guard-OAuth-Issuer`, `X-Guard-Llm-Key`, `X-Guard-Llm-Model`, `X-Guard-Llm-Tokens`, `X-Guard-Shadow`, `X-Guard-Unknowns`, `X-Forwarded-For`
 - `traceparent` (W3C Trace Context propagated/minted) and `X-Request-Id` on every request and response
 
 **Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network; protect with `--admin-token` or `GUARDKIT_ADMIN_TOKEN` via `Authorization: Bearer <token>` or `X-Admin-Token: <token>`):

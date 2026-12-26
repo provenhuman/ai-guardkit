@@ -64,10 +64,14 @@ MOBILE_ANDROID_UA = (
 class ScenarioResult:
     name: str
     category: str  # "adversarial" | "benign"
+    group: str     # balanced evaluation group for equal-weight by-group reporting
     status: str    # "PASS" | "FAIL" | "SKIP"
     expected: str
     observed: str
     latency_ms: float
+    attempts: int = 1
+    flagged: int = 0
+    unknowns_observed: int = 0
     notes: str = ""
 
 
@@ -153,21 +157,28 @@ def solve_pow(token: str, target: str, mem_kib: int = 0) -> str:
     raise RuntimeError("failed to solve PoW")
 
 
-def parse_whoami(code: int, data: bytes) -> tuple[str, int]:
+def parse_whoami(code: int, data: bytes) -> tuple[str, int, list[str]]:
     text = data.decode("utf-8", errors="replace")
     if code == 403:
-        return "block", 100
+        return "block", 100, []
     if "data-gk-challenge" in text:
-        return "challenge", 60
+        return "challenge", 60, []
     if "data-gk-consent-interstitial" in text:
-        return "interstitial", 60
+        return "interstitial", 60, []
     if "data-gk-trap" in text:
-        return "trap", 75
+        return "trap", 75, []
     try:
         j = json.loads(text)
-        return str(j.get("action", "allow")), int(j.get("score", 0))
+        unk_raw = j.get("unknowns") or ""
+        if isinstance(unk_raw, str):
+            unks = [u.strip() for u in unk_raw.split(",") if u.strip()]
+        elif isinstance(unk_raw, list):
+            unks = [str(u) for u in unk_raw if str(u).strip()]
+        else:
+            unks = []
+        return str(j.get("action", "allow")), int(j.get("score", 0)), unks
     except Exception:
-        return ("allow" if code == 200 else f"http_{code}"), 0
+        return ("allow" if code == 200 else f"http_{code}"), 0, []
 
 
 def run_eval_suite(
@@ -227,10 +238,14 @@ def run_eval_suite(
             ScenarioResult(
                 name="minimal_script_pow_and_relay_block",
                 category="adversarial",
+                group="adv_pow_script",
                 status="PASS" if passed else "FAIL",
                 expected="challenge + relay=403 + own=200",
                 observed=f"mem={mem_kib}KiB relay={relay_code} own={ok_code}",
                 latency_ms=round(ms, 2),
+                attempts=1,
+                flagged=1 if passed else 0,
+                unknowns_observed=0 if target.startswith("https://") else 1,
                 notes="Memory-hard PoW + signed session binding",
             )
         )
@@ -239,10 +254,14 @@ def run_eval_suite(
             ScenarioResult(
                 name="minimal_script_pow_and_relay_block",
                 category="adversarial",
+                group="adv_pow_script",
                 status="FAIL",
                 expected="PoW challenge page",
                 observed=f"HTTP {code}",
                 latency_ms=round(ms, 2),
+                attempts=1,
+                flagged=0,
+                unknowns_observed=0 if target.startswith("https://") else 1,
             )
         )
 
@@ -265,15 +284,20 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    act, score = parse_whoami(code, data)
+    act, score, unks = parse_whoami(code, data)
+    det_wd = act in ("tarpit", "challenge", "trap", "block", "interstitial")
     results.append(
         ScenarioResult(
             name="playwright_stealth_webdriver",
             category="adversarial",
-            status="PASS" if act in ("tarpit", "challenge", "trap", "block", "interstitial") else "FAIL",
+            group="adv_headless",
+            status="PASS" if det_wd else "FAIL",
             expected="tarpit|challenge|trap|block",
             observed=f"{act} (score={score})",
             latency_ms=round(ms, 2),
+            attempts=1,
+            flagged=1 if det_wd else 0,
+            unknowns_observed=1 if unks else 0,
         )
     )
 
@@ -296,15 +320,20 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    act, score = parse_whoami(code, data)
+    act, score, unks = parse_whoami(code, data)
+    det_clk = score >= 35 or act != "allow"
     results.append(
         ScenarioResult(
             name="clock_raf_spoof_visible",
             category="adversarial",
-            status="PASS" if score >= 35 or act != "allow" else "FAIL",
+            group="adv_headless",
+            status="PASS" if det_clk else "FAIL",
             expected="score>=35 (clock_skew_js)",
             observed=f"{act} (score={score})",
             latency_ms=round(ms, 2),
+            attempts=1,
+            flagged=1 if det_clk else 0,
+            unknowns_observed=1 if unks else 0,
         )
     )
 
@@ -343,15 +372,20 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    nav_act, nav_score = parse_whoami(code, data)
+    nav_act, nav_score, nav_unks = parse_whoami(code, data)
+    det_nav = nav_score >= 30 or nav_act != "allow"
     results.append(
         ScenarioResult(
             name="agentic_linear_crawler",
             category="adversarial",
-            status="PASS" if nav_score >= 30 or nav_act != "allow" else "FAIL",
+            group="adv_agentic",
+            status="PASS" if det_nav else "FAIL",
             expected="score>=30 (nav_velocity_linear)",
             observed=f"{nav_act} (score={nav_score})",
             latency_ms=round(nav_ms, 2),
+            attempts=1,
+            flagged=1 if det_nav else 0,
+            unknowns_observed=1 if nav_unks else 0,
         )
     )
 
@@ -384,15 +418,20 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    act, score = parse_whoami(code, data)
+    act, score, unks = parse_whoami(code, data)
+    det_lie = code == 403 or act == "block"
     results.append(
         ScenarioResult(
             name="labyrinth_and_consent_lie",
             category="adversarial",
-            status="PASS" if code == 403 or act == "block" else "FAIL",
+            group="adv_agentic",
+            status="PASS" if det_lie else "FAIL",
             expected="403 block",
             observed=f"HTTP {code} ({act})",
             latency_ms=round(ms, 2),
+            attempts=1,
+            flagged=1 if det_lie else 0,
+            unknowns_observed=1 if unks else 0,
         )
     )
 
@@ -408,16 +447,21 @@ def run_eval_suite(
         },
         ctx=ctx,
     )
-    act, score = parse_whoami(code, data)
+    act, score, unks = parse_whoami(code, data)
+    det_recon = act != "allow" or ms >= 100.0 or code in (403, 429)
     # Score is at least 50 (tarpit) even with full Chrome headers -> latency >= tarpit.min_ms or escalated
     results.append(
         ScenarioResult(
             name="recon_fuzzer_probe",
             category="adversarial",
-            status="PASS" if (act != "allow" or ms >= 100.0 or code in (403, 429)) else "FAIL",
+            group="adv_recon",
+            status="PASS" if det_recon else "FAIL",
             expected="tarpit/challenge/block (recon_probe)",
             observed=f"HTTP {code} ({act}, {ms:.1f}ms)",
             latency_ms=round(ms, 2),
+            attempts=1,
+            flagged=1 if det_recon else 0,
+            unknowns_observed=1 if (unks or not target.startswith("https://")) else 0,
         )
     )
 
@@ -433,15 +477,20 @@ def run_eval_suite(
             headers={"Accept-Language": "en-US,en;q=0.9", "Sec-Fetch-Mode": "navigate"},
         )
         cffi_ms = (time.perf_counter() - t0) * 1000.0
-        cffi_act, cffi_score = parse_whoami(r.status_code, r.content)
+        cffi_act, cffi_score, cffi_unks = parse_whoami(r.status_code, r.content)
+        det_cffi = cffi_act in ("tarpit", "challenge", "trap", "block") or cffi_score >= 70
         results.append(
             ScenarioResult(
                 name="curl_cffi_chrome_impersonate",
                 category="adversarial",
-                status="PASS" if cffi_act in ("tarpit", "challenge", "trap", "block") or cffi_score >= 70 else "FAIL",
+                group="adv_tls_impersonator",
+                status="PASS" if det_cffi else "FAIL",
                 expected="caught by behavioral layer despite Chrome TLS",
                 observed=f"HTTP {r.status_code} ({cffi_act}, score={cffi_score})",
                 latency_ms=round(cffi_ms, 2),
+                attempts=1,
+                flagged=1 if det_cffi else 0,
+                unknowns_observed=1 if cffi_unks else 0,
             )
         )
     except ImportError:
@@ -449,10 +498,13 @@ def run_eval_suite(
             ScenarioResult(
                 name="curl_cffi_chrome_impersonate",
                 category="adversarial",
+                group="adv_tls_impersonator",
                 status="SKIP",
                 expected="live curl_cffi run",
                 observed="skipped",
                 latency_ms=0.0,
+                attempts=0,
+                flagged=0,
                 notes="pip install curl_cffi to enable live TLS impersonation test",
             )
         )
@@ -473,10 +525,13 @@ def run_eval_suite(
             ScenarioResult(
                 name="playwright_chromium_live",
                 category="adversarial",
+                group="adv_live_browser",
                 status="PASS" if st in (200, 403) else "FAIL",
                 expected="live headless Chromium exercised",
                 observed=f"HTTP {st}",
                 latency_ms=round(pw_ms, 2),
+                attempts=1,
+                flagged=1 if st in (200, 403) else 0,
             )
         )
     except ImportError:
@@ -484,10 +539,13 @@ def run_eval_suite(
             ScenarioResult(
                 name="playwright_chromium_live",
                 category="adversarial",
+                group="adv_live_browser",
                 status="SKIP",
                 expected="live Playwright Chromium run",
                 observed="skipped",
                 latency_ms=0.0,
+                attempts=0,
+                flagged=0,
                 notes="pip install playwright && playwright install chromium to enable",
             )
         )
@@ -496,9 +554,9 @@ def run_eval_suite(
     # BENIGN / FALSE-POSITIVE SAFETY SUITE (TARGET: 0% FP)
     # =========================================================================
 
-    def check_benign(name: str, path: str, headers: dict[str, str], notes: str = ""):
+    def check_benign(name: str, group: str, path: str, headers: dict[str, str], notes: str = ""):
         code, _, data, ms = http_req(f"{target}{path}", headers=headers, ctx=ctx)
-        act, score = parse_whoami(code, data)
+        act, score, unks = parse_whoami(code, data)
         # Allow or warn (< tarpit) is non-blocking for real users (note: over HTTPS from Python stdlib,
         # JA4 adds +15 which still stays score=15 < warn(20) = allow!).
         ok = code == 200 and act in ("allow", "warn") and score < 40
@@ -506,16 +564,21 @@ def run_eval_suite(
             ScenarioResult(
                 name=name,
                 category="benign",
+                group=group,
                 status="PASS" if ok else "FAIL",
                 expected="200 allow/warn (score<40)",
-                observed=f"HTTP {code} ({act}, score={score})",
+                observed=f"HTTP {code} ({act}, score={score}, unknowns={len(unks)})",
                 latency_ms=round(ms, 2),
+                attempts=1,
+                flagged=0 if ok else 1,
+                unknowns_observed=1 if unks else 0,
                 notes=notes,
             )
         )
 
     check_benign(
         "desktop_chrome_human",
+        "benign_desktop",
         "/whoami",
         {
             "User-Agent": DESKTOP_CHROME_UA,
@@ -528,6 +591,7 @@ def run_eval_suite(
 
     check_benign(
         "mobile_safari_ios",
+        "benign_mobile",
         "/whoami",
         {
             "User-Agent": MOBILE_SAFARI_UA,
@@ -540,6 +604,7 @@ def run_eval_suite(
 
     check_benign(
         "mobile_android_chrome",
+        "benign_mobile",
         "/whoami",
         {
             "User-Agent": MOBILE_ANDROID_UA,
@@ -552,6 +617,7 @@ def run_eval_suite(
 
     check_benign(
         "screen_reader_nojs_human",
+        "benign_a11y",
         "/whoami",
         {
             "User-Agent": DESKTOP_CHROME_UA,
@@ -574,6 +640,7 @@ def run_eval_suite(
     )
     check_benign(
         "background_tab_hidden",
+        "benign_a11y",
         "/whoami",
         {
             "User-Agent": DESKTOP_CHROME_UA,
@@ -600,6 +667,7 @@ def run_eval_suite(
         )
     check_benign(
         "spa_xhr_burst",
+        "benign_spa",
         "/whoami",
         {
             "User-Agent": DESKTOP_CHROME_UA,
@@ -614,6 +682,7 @@ def run_eval_suite(
     # Corporate NAT shared IP: another human with a clean signed guard_sid must NOT inherit ev-lie's block!
     check_benign(
         "corporate_nat_shared_ip",
+        "benign_nat_proxy",
         "/whoami",
         {
             "User-Agent": DESKTOP_CHROME_UA,
@@ -632,35 +701,86 @@ def run_eval_suite(
         ScenarioResult(
             name="allowlisted_health_probe",
             category="benign",
+            group="benign_allowlist",
             status="PASS" if code == 200 else "FAIL",
             expected="200 allowlisted",
             observed=f"HTTP {code}",
             latency_ms=round(ms, 2),
+            attempts=1,
+            flagged=0 if code == 200 else 1,
+            unknowns_observed=0,
         )
     )
 
     return results
 
 
-def print_report(results: list[ScenarioResult]) -> int:
+def summarize_category(rows: list[ScenarioResult]) -> dict:
+    total_attempts = sum(r.attempts for r in rows)
+    flagged_attempts = sum(r.flagged for r in rows)
+    unknown_attempts = sum(r.unknowns_observed for r in rows)
+    by_attempt_pct = (flagged_attempts / total_attempts * 100.0) if total_attempts else 0.0
+    unknown_pct = (unknown_attempts / total_attempts * 100.0) if total_attempts else 0.0
+
+    groups: dict[str, list[ScenarioResult]] = {}
+    for r in rows:
+        groups.setdefault(r.group, []).append(r)
+    group_rates = []
+    for g_rows in groups.values():
+        ga = sum(r.attempts for r in g_rows)
+        gf = sum(r.flagged for r in g_rows)
+        if ga > 0:
+            group_rates.append(gf / ga)
+    by_group_pct = (sum(group_rates) / len(group_rates) * 100.0) if group_rates else 0.0
+    return {
+        "flagged_attempts": flagged_attempts,
+        "total_attempts": total_attempts,
+        "by_attempt_pct": round(by_attempt_pct, 2),
+        "groups": len(group_rates),
+        "by_group_equal_weight_pct": round(by_group_pct, 2),
+        "unknown_attempts": unknown_attempts,
+        "unknowns_pct": round(unknown_pct, 2),
+    }
+
+
+def build_summary(results: list[ScenarioResult]) -> dict:
     adv = [r for r in results if r.category == "adversarial" and r.status != "SKIP"]
     ben = [r for r in results if r.category == "benign" and r.status != "SKIP"]
-    tpr = (sum(1 for r in adv if r.status == "PASS") / len(adv) * 100.0) if adv else 0.0
-    fpr = (sum(1 for r in ben if r.status == "FAIL") / len(ben) * 100.0) if ben else 0.0
+    return {
+        "adversarial": summarize_category(adv),
+        "benign": summarize_category(ben),
+        "skipped": sum(1 for r in results if r.status == "SKIP"),
+        "failed": sum(1 for r in results if r.status == "FAIL"),
+    }
 
-    print("\n| Scenario | Category | Status | Expected | Observed | Latency |")
-    print("|---|---|---|---|---|---:|")
+
+def print_report(results: list[ScenarioResult]) -> int:
+    summary = build_summary(results)
+    adv_s = summary["adversarial"]
+    ben_s = summary["benign"]
+
+    print("\n| Scenario | Category | Group | Status | Expected | Observed | Latency |")
+    print("|---|---|---|---|---|---|---:|")
     for r in results:
         lat = f"{r.latency_ms:.1f} ms" if r.status != "SKIP" else "-"
-        print(f"| `{r.name}` | {r.category} | **{r.status}** | {r.expected} | {r.observed} | {lat} |")
+        print(f"| `{r.name}` | {r.category} | `{r.group}` | **{r.status}** | {r.expected} | {r.observed} | {lat} |")
 
-    print(f"\nSummary: TPR = {tpr:.1f}% ({sum(1 for r in adv if r.status == 'PASS')}/{len(adv)}), "
-          f"FPR = {fpr:.1f}% ({sum(1 for r in ben if r.status == 'FAIL')}/{len(ben)}), "
-          f"Skipped = {sum(1 for r in results if r.status == 'SKIP')}")
+    print(
+        f"\nAdversarial (TPR): by-attempt = {adv_s['by_attempt_pct']:.1f}% "
+        f"({adv_s['flagged_attempts']}/{adv_s['total_attempts']}), "
+        f"by-group (equal weight) = {adv_s['by_group_equal_weight_pct']:.1f}% ({adv_s['groups']} groups), "
+        f"unknowns = {adv_s['unknowns_pct']:.1f}% ({adv_s['unknown_attempts']}/{adv_s['total_attempts']})"
+    )
+    print(
+        f"Benign (FPR):      by-attempt = {ben_s['by_attempt_pct']:.1f}% "
+        f"({ben_s['flagged_attempts']}/{ben_s['total_attempts']}), "
+        f"by-group (equal weight) = {ben_s['by_group_equal_weight_pct']:.1f}% ({ben_s['groups']} groups), "
+        f"unknowns = {ben_s['unknowns_pct']:.1f}% ({ben_s['unknown_attempts']}/{ben_s['total_attempts']})"
+    )
+    print(f"Skipped = {summary['skipped']}")
     print("Note: Programmatic HTTP profiles complement — and do not replace — real-browser field telemetry.")
 
-    failed = sum(1 for r in results if r.status == "FAIL")
-    return 0 if failed == 0 else 1
+    return 0 if summary["failed"] == 0 else 1
 
 
 def main() -> int:
@@ -675,7 +795,11 @@ def main() -> int:
     results = run_eval_suite(args.target, args.admin, args.session_secret, args.admin_token)
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as f:
-            json.dump([asdict(r) for r in results], f, indent=2)
+            json.dump(
+                {"summary": build_summary(results), "scenarios": [asdict(r) for r in results]},
+                f,
+                indent=2,
+            )
     return print_report(results)
 
 

@@ -8,6 +8,7 @@ pub mod consent;
 pub mod ja4;
 pub mod ja4h;
 pub mod labyrinth;
+pub mod llm;
 pub mod mandate;
 pub mod mcp;
 pub mod mcp_oauth;
@@ -375,6 +376,7 @@ pub struct GuardCore {
     pub web_bot_auth: Arc<Mutex<web_bot_auth::WebBotRegistry>>,
     pub paywall: Arc<Mutex<paywall::PaywallEngine>>,
     pub mcp: Arc<Mutex<mcp::McpInspector>>,
+    pub llm: Arc<Mutex<llm::LlmInspector>>,
     pub traces: Arc<Mutex<obs::TraceBuffer>>,
     pub rate_limiter: Arc<ratelimit::RateLimiter>,
     pub threat_feed: Arc<RwLock<threat_feed::ThreatFeedStore>>,
@@ -407,6 +409,7 @@ impl GuardCore {
             web_bot_auth: Arc::new(Mutex::new(wba)),
             paywall: Arc::new(Mutex::new(paywall::PaywallEngine::new())),
             mcp: Arc::new(Mutex::new(mcp::McpInspector::new())),
+            llm: Arc::new(Mutex::new(llm::LlmInspector::new())),
             traces: Arc::new(Mutex::new(obs::TraceBuffer::new(max_traces))),
             rate_limiter: Arc::new(ratelimit::RateLimiter::new()),
             threat_feed: Arc::new(RwLock::new(tf_store)),
@@ -596,6 +599,91 @@ impl GuardCore {
 
     pub fn lock_mcp(&self) -> std::sync::MutexGuard<'_, mcp::McpInspector> {
         self.mcp.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn lock_llm(&self) -> std::sync::MutexGuard<'_, llm::LlmInspector> {
+        self.llm.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Inspect an inbound Self-Hosted LLM Gateway request (`/v1/*`, Ollama `/api/*`, vLLM),
+    /// updating metrics and Ed25519 hash-chained audit log.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_llm_request(
+        &self,
+        path: &str,
+        body: &[u8],
+        sid: &str,
+        auth_header: Option<&str>,
+        x_api_key_header: Option<&str>,
+        verified_agent: Option<&str>,
+        client_ip: &str,
+    ) -> llm::LlmOutcome {
+        let cfg = self.config();
+        let out = self.lock_llm().inspect_request(
+            &cfg.llm,
+            body,
+            auth_header,
+            x_api_key_header,
+            verified_agent,
+            client_ip,
+        );
+        match &out {
+            llm::LlmOutcome::Allow {
+                key_id,
+                model,
+                estimated_tokens,
+                dlp_findings,
+                ..
+            } => {
+                {
+                    let mut g = self.lock();
+                    g.stats.llm_requests_allowed += 1;
+                    g.stats.llm_tokens_estimated =
+                        g.stats.llm_tokens_estimated.saturating_add(*estimated_tokens);
+                    if !dlp_findings.is_empty() {
+                        g.stats.llm_dlp_triggered += 1;
+                    }
+                }
+                self.enqueue_audit(
+                    "llm",
+                    sid,
+                    "POST",
+                    path,
+                    0,
+                    "allow",
+                    dlp_findings.iter().map(|s| (*s).to_string()).collect(),
+                    Some(format!("llm:{key_id}")),
+                    model.clone(),
+                );
+            }
+            llm::LlmOutcome::Block {
+                code,
+                key_id,
+                model,
+                dlp_hit,
+                ..
+            } => {
+                {
+                    let mut g = self.lock();
+                    g.stats.llm_requests_blocked += 1;
+                    if *dlp_hit {
+                        g.stats.llm_dlp_triggered += 1;
+                    }
+                }
+                self.enqueue_audit(
+                    "llm",
+                    sid,
+                    "POST",
+                    path,
+                    100,
+                    "block",
+                    vec![(*code).to_string()],
+                    key_id.as_ref().map(|k| format!("llm:{k}")),
+                    model.clone().or_else(|| Some((*code).to_string())),
+                );
+            }
+        }
+        out
     }
 
     /// Inspect an inbound MCP JSON-RPC 2.0 request, updating metrics & audit chain.
@@ -1020,6 +1108,10 @@ impl GuardCore {
             mcp_calls_allowed: g.stats.mcp_calls_allowed,
             mcp_calls_blocked: g.stats.mcp_calls_blocked,
             mcp_poisoning_detected: g.stats.mcp_poisoning_detected,
+            llm_requests_allowed: g.stats.llm_requests_allowed,
+            llm_requests_blocked: g.stats.llm_requests_blocked,
+            llm_dlp_triggered: g.stats.llm_dlp_triggered,
+            llm_tokens_estimated: g.stats.llm_tokens_estimated,
             consent_granted: g.stats.consent_granted,
             consent_misrepresented: g.stats.consent_misrepresented,
             rate_limited_total: g.stats.rate_limited_total,
@@ -2294,7 +2386,7 @@ mod tests {
 
     #[test]
     fn presets_generate_valid_configs_with_unique_secrets() {
-        for preset in ["anti-scraper", "publisher", "mcp-gateway", "agent-gateway"] {
+        for preset in ["anti-scraper", "publisher", "mcp-gateway", "agent-gateway", "llm-gateway"] {
             let json = Config::preset_json(preset).expect("valid preset");
             let cfg = Config::try_from_json(&json).expect("preset parses cleanly");
             assert!(
