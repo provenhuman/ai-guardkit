@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+### Added
+- **64-Way Sharded Store & Off-Hot-Path Async Audit Pipeline:** sharded both `ShardedSessions` and `RateLimiter` across 64 independent lock shards and moved Ed25519 hash-chain signing + append-only NDJSON writing (`--audit-file` / `mandates.audit_file`, mode `0600`) onto a bounded background worker (`sync_channel(4096)`), keeping request hot paths lock-free and crash-safe (`--verify-audit`).
+- **Zero-Dep OpenTelemetry OTLP/HTTP Exporter (`otlp.rs`):** native `/v1/traces` and `/v1/metrics` JSON export compatible with OpenTelemetry Collector, Jaeger, Grafana Tempo, Datadog, and Honeycomb (`--otlp-endpoint` / `GUARDKIT_OTLP_ENDPOINT` / `obs.otlp_*`).
+- **Zero-Dep Redis / Valkey RESP2 State Backend (`redis_sync.rs`):** async multi-node CRDT state synchronization (`AUTH`/`SELECT`/`GET`/`SET EX` with graceful fallback) via `--redis-url` / `GUARDKIT_REDIS_URL` / `store.redis_*`.
+- **FoxIO `JA4H` HTTP Header-Order Fingerprinting (`ja4h.rs`):** computes FoxIO `JA4H` from raw wire header order before normalization, strips client-spoofed `X-Guard-JA4H` on ingress, forwards authoritative `X-Guard-JA4H` to HTTP/MCP/LLM upstreams, and emits `ja4h` in JSON logs, `/traces`, and OTLP spans.
+- **Ed25519-Signed Hot-Reloadable Threat Feed (`threat_feed.rs`, `GET/POST /feed`):** runtime updates for `blocked_ja4`, `browser_ja4`, `blocked_ja4h`, `blocked_ua_substrings`, and `blocked_cidrs` with strict Ed25519 signature verification, expiration enforcement, and anti-rollback protection (`threat_feed_hit` signal, supported in `/replay`).
+- **Memory-Hard TLS/Session-Bound Proof-of-Work:** added `pow_memory_kib` (default `64` KiB, `128` KiB in `anti-scraper`, configurable up to `4096` KiB; bit-exact across Rust, Browser JS, and Python) and `pow_bind_tls` (default `true`), binding PoW challenges to client TLS `JA4` and signed `guard_sid` cookies to block cross-client/solver-farm relay.
+- **MCP OAuth 2.1 Resource Server (`mcp_oauth.rs`):** RFC 9728 `/.well-known/oauth-protected-resource` discovery, strict `EdDSA` (Ed25519) & `HS256` JWT validation enforcing RFC 8707 `aud`, `iss`, `exp`/`nbf`, global and per-tool `scope`/`scp` (with compliant `401`/`403` `WWW-Authenticate` challenges), and default-on anti-token-passthrough (`Authorization` stripped before forwarding upstream; verified `X-Guard-OAuth-*` injected).
+- **Self-Hosted LLM Gateway Preset (`llm.rs`, `llm_flow.rs`, `guardkit init --preset llm-gateway`):** protects OpenAI-compatible `/v1/*`, Ollama `/api/*`, and vLLM endpoints with constant-time gateway API keys (stopping LLMjacking), model allow/deny lists, prompt & completion token caps, rolling per-principal token/request quotas (`429 + Retry-After`), prompt DLP (`block` or `redact` for cloud/API/PEM secrets), prompt-injection filtering, unbuffered SSE token streaming, Prometheus `guardkit_llm_*` metrics, and Ed25519 audit logging.
+- **RSL License Serving & Compliance Evidence Report:** serves `GET /.well-known/rsl.xml` (`application/rsl+xml`) with AI training prohibition and optional `x402` pay-per-inference terms, plus authenticated `GET /compliance/report` (`schema: "guardkit.compliance.v1"`) with explicit `events_matched_total` / `events_returned` / `events_limit` / `events_truncated` and Ed25519 audit-chain verification.
+- **Evasion & False-Positive Evaluation Lab (`lab/eval_suite.py` + `lab/test_eval_suite.py`):** reproducible adversarial and benign evaluation harness separating infrastructure health probes from user profiles, reporting both by-attempt and equal-weight by-group rates, tri-state telemetry availability, and explicit measurement errors, with optional live `curl_cffi` and Playwright plugins.
+- **Proxy, Ingress & Platform Integration Guide (`docs/INTEGRATIONS.md` + `deploy/`):** ready-to-use deployment templates for NGINX (`guardkit-front.conf`, `nginx-front.conf`), Caddy (`deploy/caddy/Caddyfile`), Traefik v3 (`deploy/traefik/guardkit-dynamic.yml`), Envoy (`deploy/envoy/envoy-guardkit.yaml`), and Kubernetes `ingress-nginx` (`deploy/k8s/ingress-nginx-guardkit.yaml`).
+
+### Security
+- **HTTP/2 Hardening (`CVE-2026-49975` & `CVE-2026-71554` classes):** added strict HTTP/2 `max_header_list_size(32 KiB)` and `max_send_buf_size(256 KiB)` bounds and duplicate `Host` header rejection (`400 smuggling_multiple_host`) in ingress framing validation.
+
 ## [0.2.1] - 2026-12-26
 
 ### Added

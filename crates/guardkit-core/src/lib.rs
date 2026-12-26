@@ -1252,25 +1252,26 @@ impl GuardCore {
             (g.consents.len(), by_lang)
         };
         let cap = max_violations.clamp(1, 2000);
-        let violations: Vec<serde_json::Value> = bundle
-            .rows
-            .iter()
-            .rev()
-            .filter(|r| {
-                r.action == "block"
-                    || r.kind == "mcp_poisoning"
-                    || r.signals.iter().any(|s| {
-                        matches!(
-                            s.as_str(),
-                            "consent_misrepresentation"
-                                | "labyrinth_hit"
-                                | "threat_feed_hit"
-                                | "dlp_secret_detected"
-                                | "prompt_injection_detected"
-                                | "web_bot_auth_rejected"
-                        )
-                    })
-            })
+        let matching_iter = bundle.rows.iter().rev().filter(|r| {
+            r.action == "block"
+                || r.kind == "mcp_poisoning"
+                || r.signals.iter().any(|s| {
+                    matches!(
+                        s.as_str(),
+                        "consent_misrepresentation"
+                            | "labyrinth_hit"
+                            | "threat_feed_hit"
+                            | "dlp_secret_detected"
+                            | "prompt_injection_detected"
+                            | "web_bot_auth_rejected"
+                    )
+                })
+        });
+        let matched_rows: Vec<&mandate::AuditRow> = matching_iter.collect();
+        let matched_total = matched_rows.len();
+        let truncated = matched_total > cap;
+        let violations: Vec<serde_json::Value> = matched_rows
+            .into_iter()
             .take(cap)
             .map(|r| {
                 serde_json::json!({
@@ -1287,6 +1288,7 @@ impl GuardCore {
                 })
             })
             .collect();
+        let returned_count = violations.len();
 
         let headers_enforced: Vec<serde_json::Value> = consent::machine_headers(&cfg.consent)
             .into_iter()
@@ -1341,9 +1343,13 @@ impl GuardCore {
                 "total_rows": bundle.count,
                 "chain_verified": bundle.verified,
             },
-            "violations_count": violations.len(),
+            "events_matched_total": matched_total,
+            "events_returned": returned_count,
+            "events_limit": cap,
+            "events_truncated": truncated,
+            "violations_count": returned_count,
             "violations": violations,
-            "disclaimer": "Technical evidence bundle for operational and compliance documentation (e.g. EU AI Act Art. 53 / TDM opt-out); does not constitute legal advice.",
+            "disclaimer": "Technical evidence bundle of automated policy/signal events for operational and compliance documentation (e.g. EU AI Act Art. 53 / TDM opt-out); automated signals are not human-verified legal violations and this report does not constitute legal advice.",
         })
     }
 
@@ -3154,5 +3160,42 @@ mod tests {
         assert_eq!(zero_tel.raf_frames, Some(0));
         assert!(zero_tel.has_measurements());
         assert!(zero_tel.has_clock_contradiction(Some(250)));
+    }
+
+    #[test]
+    fn compliance_report_distinguishes_matched_returned_limit_and_truncation() {
+        let core = GuardCore::new(None);
+        let h = HashMap::new();
+        core.note_labyrinth_hit("ck:cr1", "s1");
+        // Emit 5 blocked inspect rows into the audit log
+        for i in 0..5 {
+            let p = format!("/doc/{i}");
+            let v = core.inspect(Ctx {
+                headers: &h,
+                method: "GET",
+                ua: "curl/8.4.0",
+                ip: "10.9.0.1",
+                session: Some("ck:cr1"),
+                ja3_browser: Some(false),
+                ja4: None,
+                ja4h: None,
+                path: Some(&p),
+            });
+            assert_eq!(v.action, "block");
+        }
+        // Request with limit=2 -> matched=5, returned=2, truncated=true
+        let rep_trunc = core.compliance_report(2);
+        assert_eq!(rep_trunc["audit_integrity"]["total_rows"], 5);
+        assert_eq!(rep_trunc["events_matched_total"], 5);
+        assert_eq!(rep_trunc["events_returned"], 2);
+        assert_eq!(rep_trunc["events_limit"], 2);
+        assert_eq!(rep_trunc["events_truncated"], true);
+        assert_eq!(rep_trunc["violations"].as_array().unwrap().len(), 2);
+
+        // Request with limit=10 -> matched=5, returned=5, truncated=false
+        let rep_full = core.compliance_report(10);
+        assert_eq!(rep_full["events_matched_total"], 5);
+        assert_eq!(rep_full["events_returned"], 5);
+        assert_eq!(rep_full["events_truncated"], false);
     }
 }
