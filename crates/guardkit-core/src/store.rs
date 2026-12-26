@@ -26,10 +26,14 @@ pub struct Session {
     pub last_ja4: Option<String>,   // last observed JA4 fingerprint on this session
     pub cross_surface_hits: u32,    // probe/beacon/labyrinth token used from a different session/IP (G6)
     pub consent_granted_s: u64,     // unix seconds when visitor explicitly confirmed human consent
+    pub consent_granted_ms: u64,    // unix milliseconds when visitor explicitly confirmed human consent
+    pub event_seq: u64,             // monotonic per-session sequence counter for exact same-second ordering
+    pub consent_granted_seq: u64,   // event_seq when consent was recorded in-memory
     pub recent_paths: Vec<(u64, String)>, // (ts_ms, content path) for agentic navigation velocity detection
     pub js_beacon_seen: bool,       // true when any /__ghp/beacon request arrived for this session
     pub js_telemetry_seen: bool,    // true only when structured JS BeaconTelemetry measurements were received
     pub last_bot_evidence_s: u64,   // unix seconds of latest hard bot-only evidence (labyrinth/webdriver/cross-surface)
+    pub last_bot_evidence_seq: u64, // event_seq of latest hard bot-only evidence
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

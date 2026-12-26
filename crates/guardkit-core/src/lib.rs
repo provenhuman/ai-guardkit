@@ -197,6 +197,17 @@ pub struct BeaconTelemetry {
 }
 
 impl BeaconTelemetry {
+    /// Returns true when the telemetry payload carries at least one concrete measurement
+    /// (distinguishing real JS observations from an empty `{}` JSON object).
+    pub fn has_measurements(&self) -> bool {
+        self.client_elapsed_ms.is_some()
+            || self.raf_frames.is_some()
+            || self.webdriver
+            || self.headless_env
+            || self.empty_plugins
+            || self.zero_screen
+    }
+
     /// Returns true when the JS environment exhibits strong headless/automation signals.
     pub fn is_automated(&self) -> bool {
         self.webdriver || self.zero_screen || (self.headless_env && self.empty_plugins)
@@ -844,7 +855,11 @@ impl GuardCore {
         };
         {
             let mut g = self.lock();
-            Self::touch3(&mut g, sid).consent_granted_s = ts_s;
+            let st = Self::touch3(&mut g, sid);
+            let seq = next_event_seq(st);
+            st.consent_granted_s = ts_s;
+            st.consent_granted_ms = now_ms();
+            st.consent_granted_seq = seq;
             g.consents.insert(sid.to_string(), rec.clone());
             g.stats.consent_granted += 1;
             g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, ts_s);
@@ -1084,7 +1099,9 @@ impl GuardCore {
             record_hit_bounded(st, tok, ts_ms);
             if is_cross {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                let seq = next_event_seq(st);
                 st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                st.last_bot_evidence_seq = seq;
             }
         }
         if is_cross {
@@ -1092,7 +1109,9 @@ impl GuardCore {
                 let st = Self::touch3(&mut s, &orig);
                 record_hit_bounded(st, tok, ts_ms);
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                let seq = next_event_seq(st);
                 st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                st.last_bot_evidence_seq = seq;
             }
         }
         s.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
@@ -1132,10 +1151,11 @@ impl GuardCore {
             .map(|t| t.has_clock_contradiction(server_elapsed_ms))
             .unwrap_or(false);
 
+        let has_measured_telemetry = telemetry.is_some_and(BeaconTelemetry::has_measurements);
         {
             let st = Self::touch3(&mut g, sid);
             st.js_beacon_seen = true;
-            if telemetry.is_some() {
+            if has_measured_telemetry {
                 st.js_telemetry_seen = true;
             }
             for t in tokens {
@@ -1143,23 +1163,29 @@ impl GuardCore {
                     push_bounded(&mut st.beacons, t.clone(), MAX_TOKENS_PER_SESSION);
                 }
             }
+            let mut record_bot_ev = false;
             if automated {
                 st.automated_js = true;
-                st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                record_bot_ev = true;
             }
             if clock_contradiction {
                 st.clock_skew_js = true;
             }
             if !cross_origins.is_empty() {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                record_bot_ev = true;
+            }
+            if record_bot_ev {
+                let seq = next_event_seq(st);
                 st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                st.last_bot_evidence_seq = seq;
             }
         }
 
         for (orig, tok) in cross_origins {
             let st = Self::touch3(&mut g, &orig);
             st.js_beacon_seen = true;
-            if telemetry.is_some() {
+            if has_measured_telemetry {
                 st.js_telemetry_seen = true;
             }
             if !st.beacons.iter().any(|b| b == &tok) {
@@ -1172,7 +1198,9 @@ impl GuardCore {
                 st.clock_skew_js = true;
             }
             st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+            let seq = next_event_seq(st);
             st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+            st.last_bot_evidence_seq = seq;
         }
 
         g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
@@ -1190,7 +1218,9 @@ impl GuardCore {
         let hits = {
             let st = Self::touch3(&mut g, sid);
             st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
+            let seq = next_event_seq(st);
             st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+            st.last_bot_evidence_seq = seq;
             if is_cross {
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
             }
@@ -1201,7 +1231,9 @@ impl GuardCore {
                 let st = Self::touch3(&mut g, &orig);
                 st.labyrinth_hits = st.labyrinth_hits.saturating_add(1);
                 st.cross_surface_hits = st.cross_surface_hits.saturating_add(1);
+                let seq = next_event_seq(st);
                 st.last_bot_evidence_s = st.last_bot_evidence_s.max(now);
+                st.last_bot_evidence_seq = seq;
             }
         }
         g.maybe_cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
@@ -1249,6 +1281,9 @@ impl GuardCore {
                         cur.passed_until = cur.passed_until.max(inc.passed_until);
                         cur.last_seen_s = cur.last_seen_s.max(inc.last_seen_s);
                         cur.consent_granted_s = cur.consent_granted_s.max(inc.consent_granted_s);
+                        cur.consent_granted_ms = cur.consent_granted_ms.max(inc.consent_granted_ms);
+                        cur.event_seq = cur.event_seq.max(inc.event_seq);
+                        cur.consent_granted_seq = cur.consent_granted_seq.max(inc.consent_granted_seq);
                         cur.labyrinth_hits = cur.labyrinth_hits.max(inc.labyrinth_hits);
                         cur.cross_surface_hits = cur.cross_surface_hits.max(inc.cross_surface_hits);
                         cur.automated_js |= inc.automated_js;
@@ -1256,6 +1291,7 @@ impl GuardCore {
                         cur.js_beacon_seen |= inc.js_beacon_seen;
                         cur.js_telemetry_seen |= inc.js_telemetry_seen;
                         cur.last_bot_evidence_s = cur.last_bot_evidence_s.max(inc.last_bot_evidence_s);
+                        cur.last_bot_evidence_seq = cur.last_bot_evidence_seq.max(inc.last_bot_evidence_seq);
                         if cur.last_ja4.is_none() {
                             cur.last_ja4 = inc.last_ja4;
                         }
@@ -1568,7 +1604,10 @@ impl GuardCore {
             clock_skew_js,
             cross_surface_tripped,
             consent_granted_s,
+            consent_granted_ms,
+            consent_granted_seq,
             last_bot_evidence_s,
+            last_bot_evidence_seq,
             nav_velocity_tripped,
             ts_len,
             js_observed,
@@ -1579,7 +1618,10 @@ impl GuardCore {
             let mut clk_skew = false;
             let mut cross_tripped = false;
             let mut consented_s = 0u64;
+            let mut consented_ms = 0u64;
+            let mut consented_seq = 0u64;
             let mut bot_ev_s = 0u64;
+            let mut bot_ev_seq = 0u64;
             let mut prev_ts_len = 0usize;
             let mut has_js_obs = false;
             if let Some(st) = g.sessions.get(&sid) {
@@ -1588,10 +1630,13 @@ impl GuardCore {
                 clk_skew = st.clock_skew_js;
                 cross_tripped = st.cross_surface_hits > 0;
                 consented_s = st.consent_granted_s;
+                consented_ms = st.consent_granted_ms;
+                consented_seq = st.consent_granted_seq;
                 bot_ev_s = st.last_bot_evidence_s;
+                bot_ev_seq = st.last_bot_evidence_seq;
                 prev_ts_len = st.ts.len();
-                // Only structured JS telemetry counts as JS observation; image probe fetches or
-                // empty beacons without measurements must leave `js_unobserved` visible.
+                // Only structured JS telemetry with concrete measurements counts as JS observation;
+                // image probe fetches, empty beacons, or empty `{}` objects leave `js_unobserved` set.
                 has_js_obs = st.js_telemetry_seen;
                 if st.ts.len() >= 6 {
                     let recent = &st.ts[st.ts.len().saturating_sub(10)..];
@@ -1638,7 +1683,10 @@ impl GuardCore {
                 clk_skew,
                 cross_tripped,
                 consented_s,
+                consented_ms,
+                consented_seq,
                 bot_ev_s,
+                bot_ev_seq,
                 nav_tripped,
                 prev_ts_len,
                 has_js_obs,
@@ -1685,8 +1733,10 @@ impl GuardCore {
         }
 
         // Session explicitly confirmed "I am human" consent, then triggered hard bot-only evidence
-        // AFTER consent was granted. Soft timing anomalies (`clock_skew_js`) are intentionally
-        // excluded so a single noisy rAF/clock frame never double-counts into an immediate block.
+        // strictly AFTER consent was granted. Uses per-session monotonic sequence numbers when both
+        // events occurred in-memory (disambiguating same-second order), and strict `>` on seconds for
+        // cookie-only fallback (emitting `consent_order_ambiguous` in `unknowns` on equal seconds).
+        let mut consent_order_ambiguous = false;
         let effective_consent_s = if consent_granted_s > 0 {
             Some(consent_granted_s)
         } else {
@@ -1701,19 +1751,35 @@ impl GuardCore {
             })
         };
         if let Some(c_ts) = effective_consent_s {
-            let probe_after_consent = probe_tripped && self.probe_evidence_since(&sid, c_ts);
-            let hard_bot_after_consent = (labyrinth_tripped || automated_js || cross_surface_tripped)
-                && last_bot_evidence_s >= c_ts;
-            if probe_after_consent || hard_bot_after_consent {
+            let (probe_after, probe_ambig) = if probe_tripped {
+                self.probe_evidence_after_consent(&sid, c_ts, consent_granted_ms)
+            } else {
+                (false, false)
+            };
+            let has_hard_bot = labyrinth_tripped || automated_js || cross_surface_tripped;
+            let (hard_after, hard_ambig) = if !has_hard_bot {
+                (false, false)
+            } else if consent_granted_seq > 0 && last_bot_evidence_seq > 0 {
+                (last_bot_evidence_seq > consent_granted_seq, false)
+            } else if last_bot_evidence_s > c_ts {
+                (true, false)
+            } else if last_bot_evidence_s == c_ts {
+                (false, true)
+            } else {
+                (false, false)
+            };
+            if probe_after || hard_after {
                 sig.push(Signal {
                     name: "consent_misrepresentation",
                     weight: w.consent_misrepresentation,
                 });
                 self.lock().stats.consent_misrepresented += 1;
+            } else if probe_ambig || hard_ambig {
+                consent_order_ambiguous = true;
             }
         }
 
-        // Honest uncertainty tracking: explicitly note unobserved channels
+        // Honest uncertainty tracking: explicitly note unobserved or ambiguous channels
         let mut unknowns = Vec::new();
         if ctx.ja4.is_none() {
             unknowns.push("tls_unterminated");
@@ -1723,6 +1789,9 @@ impl GuardCore {
         }
         if ts_len < 6 {
             unknowns.push("timing_insufficient");
+        }
+        if consent_order_ambiguous {
+            unknowns.push("consent_order_ambiguous");
         }
 
         let score = sig.iter().map(|s| s.weight).sum::<u32>().min(100);
@@ -1767,24 +1836,35 @@ impl GuardCore {
         }
     }
 
-    /// True if an un-beaconed probe hit occurred at or after `since_s` (unix seconds) and past grace.
-    fn probe_evidence_since(&self, sid: &str, since_s: u64) -> bool {
+    /// Returns `(strictly_after, same_second_ambiguous)` for un-beaconed probe hits relative to consent.
+    fn probe_evidence_after_consent(&self, sid: &str, consent_s: u64, consent_ms: u64) -> (bool, bool) {
         let cfg = self.config();
         let now = now_ms();
         let grace = cfg.evidence_grace_ms;
         let g = self.lock();
         let Some(st) = g.sessions.get(sid) else {
-            return false;
+            return (false, false);
         };
+        let mut ambiguous = false;
         for (tok, ts_ms) in &st.hits {
-            if !st.beacons.iter().any(|b| b == tok)
-                && now.saturating_sub(*ts_ms) >= grace
-                && (*ts_ms / 1000) >= since_s
-            {
-                return true;
+            if st.beacons.iter().any(|b| b == tok) || now.saturating_sub(*ts_ms) < grace {
+                continue;
+            }
+            if consent_ms > 0 {
+                if *ts_ms > consent_ms {
+                    return (true, false);
+                }
+            } else {
+                let hit_s = *ts_ms / 1000;
+                if hit_s > consent_s {
+                    return (true, false);
+                }
+                if hit_s == consent_s {
+                    ambiguous = true;
+                }
             }
         }
-        false
+        (false, ambiguous)
     }
 
     pub fn action_for(&self, score: u32, sid: &str) -> &'static str {
@@ -1820,6 +1900,11 @@ impl GuardCore {
         }
         ("allow", None)
     }
+}
+
+fn next_event_seq(st: &mut Session) -> u64 {
+    st.event_seq = st.event_seq.saturating_add(1);
+    st.event_seq
 }
 
 fn header_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
@@ -2403,13 +2488,9 @@ mod tests {
         assert_eq!(v_clk.action, "warn");
         assert!(!v_clk.signals.iter().any(|s| s.name == "consent_misrepresentation"));
 
-        // 2) Pre-consent bot evidence followed by later consent does NOT fire consent_misrepresentation
+        // 2) Same-second pre-consent bot evidence followed by consent does NOT fire consent_misrepresentation
         core.note_labyrinth_hit("ck:c_ord", "seed1");
-        {
-            let mut g = core.lock();
-            g.sessions.get_mut("ck:c_ord").unwrap().last_bot_evidence_s = 1000;
-            g.sessions.get_mut("ck:c_ord").unwrap().consent_granted_s = 2000;
-        }
+        core.record_consent("ck:c_ord", "10.2.0.2", None, "Mozilla/5.0 Chrome/131.0", "en");
         let v_pre = core.inspect(Ctx {
             headers: &h,
             method: "GET",
@@ -2422,7 +2503,7 @@ mod tests {
         });
         assert!(!v_pre.signals.iter().any(|s| s.name == "consent_misrepresentation"));
 
-        // 3) Hard bot evidence AFTER consent DOES fire consent_misrepresentation
+        // 3) Same-second hard bot evidence AFTER consent DOES fire consent_misrepresentation
         core.note_labyrinth_hit("ck:c_ord", "seed2");
         let v_post = core.inspect(Ctx {
             headers: &h,
@@ -2436,6 +2517,31 @@ mod tests {
         });
         assert!(v_post.signals.iter().any(|s| s.name == "consent_misrepresentation"));
         assert_eq!(v_post.action, "block");
+
+        // 4) Cookie-only same-second ambiguity (no in-memory consent_seq) -> does NOT fire and marks unknown
+        core.note_labyrinth_hit("ck:c_ambig", "seed3");
+        let ts_s = core.peek_session("ck:c_ambig").unwrap().last_bot_evidence_s;
+        let cfg = core.config();
+        let ck = consent::sign_consent_cookie(
+            &cfg.consent.terms_hash(),
+            ts_s,
+            "ck:c_ambig",
+            &cfg.store.session_secret,
+        );
+        let mut h_ck = h.clone();
+        h_ck.insert("cookie".into(), format!("guard_consent={ck}"));
+        let v_ambig = core.inspect(Ctx {
+            headers: &h_ck,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "10.2.0.3",
+            session: Some("ck:c_ambig"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            path: Some("/"),
+        });
+        assert!(!v_ambig.signals.iter().any(|s| s.name == "consent_misrepresentation"));
+        assert!(v_ambig.unknowns.contains(&"consent_order_ambiguous"));
     }
 
     #[test]
@@ -2473,13 +2579,30 @@ mod tests {
         });
         assert!(v2.unknowns.contains(&"js_unobserved"));
 
-        // 3) Beacon with structured telemetry measurements -> js_unobserved clears
+        // 3) Empty JSON object `{}` deserialized into BeaconTelemetry -> js_unobserved STILL set
+        let empty_json_tel: BeaconTelemetry = serde_json::from_str("{}").unwrap();
+        assert!(!empty_json_tel.has_measurements());
+        core.mark_beacon_with_telemetry("ck:js1", &["tok1".into()], Some(&empty_json_tel));
+        let v2b = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "10.3.0.1",
+            session: Some("ck:js1"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+            path: Some("/"),
+        });
+        assert!(v2b.unknowns.contains(&"js_unobserved"));
+
+        // 4) Beacon with structured telemetry measurements -> js_unobserved clears
         let ok_tel = BeaconTelemetry {
             client_elapsed_ms: Some(120),
             raf_frames: Some(7),
             tab_hidden: false,
             ..Default::default()
         };
+        assert!(ok_tel.has_measurements());
         core.mark_beacon_with_telemetry("ck:js1", &["tok1".into()], Some(&ok_tel));
         let v3 = core.inspect(Ctx {
             headers: &h,
