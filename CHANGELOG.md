@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-26
+
+### Fixed
+- Release workflow (`release.yml`): filter `actions/download-artifact` with `pattern: guardkit-*` so internal Docker build-record artifacts never collide with release assets, and decouple `publish-release` from the hosted `macos-latest` runner queue so Linux/Windows binaries, SBOM, SLSA provenance, and Docker images publish reliably.
+
+### Documentation
+- Added structured Table of Contents and Documentation Map to `README.md`.
+- Added dedicated companion guides for Node.js (`adapters/node/README.md`) and Python (`adapters/python/README.md`).
+
 ## [0.3.1] - 2026-12-26
 
 ### Fixed
