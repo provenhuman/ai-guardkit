@@ -158,10 +158,10 @@ curl -X POST http://127.0.0.1:9090/decode --data-binary @leaked.txt
 - **Python (WSGI / Django / ASGI):** [`adapters/python/`](adapters/python/)
 - **Node.js (Express / Fastify):** [`adapters/node/`](adapters/node/)
 
-### 7. Production Deployment Templates (`deploy/`)
+### 7. Production Deployment & Proxy Integrations (`deploy/`, [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md))
 
-Ready-to-use deployment assets are included under [`deploy/`](deploy/):
-- **NGINX Integration:** [`deploy/nginx/guardkit-front.conf`](deploy/nginx/guardkit-front.conf) (recommended: GuardKit terminates TLS `:443` with full FoxIO `JA4`/`JA4H` and proxies to NGINX on loopback verified by `X-Guard-Origin-Token`) and [`deploy/nginx/nginx-front.conf`](deploy/nginx/nginx-front.conf) (NGINX terminates TLS and forwards to GuardKit with `--trust-proxy` + `proxy.trusted_proxy_cidrs` and `proxy_buffering off` for streaming HTML/SSE)
+See the full **[Integration Guide (`docs/INTEGRATIONS.md`)](docs/INTEGRATIONS.md)** for topology trade-offs (Pattern A with full Layer-0 `JA4` vs. Pattern B behind an existing TLS terminator), streaming flags, and verification steps. Ready-to-use templates under [`deploy/`](deploy/):
+- **NGINX:** [`deploy/nginx/guardkit-front.conf`](deploy/nginx/guardkit-front.conf) (recommended: GuardKit on `:443` with full `JA4`/`JA4H` + `X-Guard-Origin-Token`) and [`deploy/nginx/nginx-front.conf`](deploy/nginx/nginx-front.conf) (NGINX on `:443` + `--trust-proxy`, `trusted_proxy_cidrs`, `proxy_buffering off`)
 - **Caddy / Traefik / Envoy / K8s Ingress:** [`deploy/caddy/Caddyfile`](deploy/caddy/Caddyfile), [`deploy/traefik/guardkit-dynamic.yml`](deploy/traefik/guardkit-dynamic.yml), [`deploy/envoy/envoy-guardkit.yaml`](deploy/envoy/envoy-guardkit.yaml), and [`deploy/k8s/ingress-nginx-guardkit.yaml`](deploy/k8s/ingress-nginx-guardkit.yaml) (all configured for unbuffered streaming HTML & LLM/MCP SSE)
 - **Kubernetes Helm Chart:** [`deploy/helm/guardkit/`](deploy/helm/guardkit/) (non-root, read-only rootfs, `/healthz` + `/readyz` probes, Prometheus annotations, Secret-backed `GUARDKIT_ADMIN_TOKEN`)
 - **Hardened systemd Unit:** [`deploy/systemd/guardkit.service`](deploy/systemd/guardkit.service)
