@@ -41,7 +41,7 @@ pub struct Session {
     pub last_js_env_measurement_s: u64,   // server unix seconds when the latest JS environment telemetry delivery was received
     pub last_js_clock_measurement_s: u64, // server unix seconds when the latest JS clock/rAF telemetry delivery was received
     pub js_measurement_count: u32,        // accepted JS telemetry deliveries bound to this session (per token delivery; a page with 2 tokens may deliver the same script run twice)
-    pub history_epoch: u64,         // monotonic history generation (starts at 1 for fresh in-memory session; increments on sync/reset)
+    pub history_epoch: u64,               // initialized to 1 in local memory and merged by max(); does not distinguish a cold-started instance without state import from a prior instance
     pub last_bot_evidence_s: u64,   // unix seconds of latest hard bot-only evidence (labyrinth/webdriver/cross-surface)
     pub last_bot_evidence_seq: u64, // event_seq of latest hard bot-only evidence
 }

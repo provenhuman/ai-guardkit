@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
 ### Security & Hardening
 - **`#![forbid(unsafe_code)]` & Threat Model:** enabled `#![forbid(unsafe_code)]` across `guardkit-core`, `guardkit-proxy`, and `guardkit-axum`, and published `THREAT_MODEL.md` documenting hard security boundaries vs. defense-in-depth heuristics and opt-in module isolation.
 - **Fail-closed startup defaults:** default `--listen` changed to `127.0.0.1:8080`; binding any non-loopback address with built-in default secrets now fails closed by default (use `guardkit init --preset ...` or explicit `--allow-insecure-defaults` for local labs).

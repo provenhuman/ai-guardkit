@@ -284,6 +284,11 @@ impl GuardCore {
 
     /// Verify a `guard_sid` cookie value (`<raw>.<mac24>`). Returns `Some(raw)` only on valid HMAC.
     pub fn verify_session_cookie(&self, cookie_val: &str) -> Option<String> {
+        let secret = self.config().store.session_secret.clone();
+        Self::verify_session_cookie_with_secret(cookie_val, &secret)
+    }
+
+    fn verify_session_cookie_with_secret(cookie_val: &str, secret: &str) -> Option<String> {
         let (raw, mac) = cookie_val.rsplit_once('.')?;
         if raw.is_empty()
             || raw.len() > 64
@@ -294,7 +299,6 @@ impl GuardCore {
         {
             return None;
         }
-        let secret = self.config().store.session_secret.clone();
         let expected = hmac_sha256_hex(secret.as_bytes(), format!("gk-sid|{raw}").as_bytes());
         if obs::constant_time_eq(mac.as_bytes(), &expected.as_bytes()[..24]) {
             Some(raw.to_string())
@@ -311,6 +315,11 @@ impl GuardCore {
     }
 
     pub fn resolve_sid(&self, ctx: &Ctx<'_>) -> String {
+        let cfg = self.config();
+        Self::resolve_sid_cfg(ctx, &cfg)
+    }
+
+    fn resolve_sid_cfg(ctx: &Ctx<'_>, cfg: &crate::Config) -> String {
         if let Some(s) = ctx.session {
             return s.to_string();
         }
@@ -321,12 +330,14 @@ impl GuardCore {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
             {
-                if let Some(verified_id) = self.verify_session_cookie(raw_val) {
+                if let Some(verified_id) =
+                    Self::verify_session_cookie_with_secret(raw_val, &cfg.store.session_secret)
+                {
                     return format!("ck:{verified_id}");
                 }
             }
         }
-        if self.config().store.trust_session_header {
+        if cfg.store.trust_session_header {
             if let Some(x) = header_ci(ctx.headers, "x-guard-session") {
                 let trimmed = x.trim();
                 if !trimmed.is_empty() {
@@ -772,6 +783,10 @@ impl GuardCore {
 
     pub fn agent_evidence(&self, sid: &str) -> bool {
         let grace = self.config().evidence_grace_ms;
+        self.agent_evidence_with_grace(sid, grace)
+    }
+
+    fn agent_evidence_with_grace(&self, sid: &str, grace: u64) -> bool {
         let now = now_ms();
         self.sessions.with_session(sid, |opt| {
             let Some(st) = opt else {
@@ -912,7 +927,7 @@ impl GuardCore {
     /// across the entire request lifecycle.
     pub fn inspect_with_bundle(&self, ctx: Ctx<'_>, rt: &crate::RuntimeBundle) -> Verdict {
         let cfg = &rt.cfg;
-        let sid = self.resolve_sid(&ctx);
+        let sid = Self::resolve_sid_cfg(&ctx, cfg);
 
         // Allowlist short-circuit (IP/CIDR, normalized path, or trusted UA) to avoid false positives (G3)
         if cfg.allowlist.is_allowed(ctx.ip, ctx.path, ctx.ua) {
@@ -1125,7 +1140,8 @@ impl GuardCore {
             });
         }
 
-        let probe_tripped = verified_session && self.agent_evidence(&sid);
+        let probe_tripped =
+            verified_session && self.agent_evidence_with_grace(&sid, cfg.evidence_grace_ms);
         if probe_tripped {
             sig.push(Signal {
                 name: "probe_hit_no_beacon",
