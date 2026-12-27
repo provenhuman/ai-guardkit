@@ -56,6 +56,6 @@ Operators should generate a focused config via `guardkit init --preset <anti-scr
 ## 4. State Durability, NAT Boundaries & Operational Caveats
 
 - **Shared NAT / CGNAT isolation:** cookie-less requests (`session_unverified`) never share behavioral history across visitors on the same IP. Network-level capacity limits (`max_connections_per_ip`, per-IP `rate_limit`) are intentionally per-IP.
-- **Prepaid x402 credits durability:** in-memory `paywall_credits` flush periodically to `--state-file` (every 30s and on graceful shutdown) and can sync via `--redis-url`. For high-value commercial metering where crash-loss of local credit counters is unacceptable, use an external on-chain x402 facilitator (`/verify` + `/settle`) or external ledger.
+- **Prepaid x402 credits durability:** when `--state-file` is configured, credit grants (`POST /__ghp/topup` and `POST /paywall/credits`) synchronously `fsync` + atomic-rename the state file before returning `200 OK`, and credit consumption triggers a prompt background flush (`<= 1s`, vs `30s` for routine session metadata). For multi-node high-value billing, pair with an external on-chain x402 facilitator (`/verify` + `/settle`) and `--redis-url`.
 - **Admin API isolation:** bind `--admin-listen` to `127.0.0.1` or a private VPC interface and require `GUARDKIT_ADMIN_TOKEN` (verified by `guardkit doctor` and enforced by `--strict`).
 - **Reporting vulnerabilities:** see [SECURITY.md](SECURITY.md).

@@ -552,6 +552,7 @@ fn main() {
 
     if let Some(ref path_str) = state_file {
         let p = std::path::Path::new(path_str);
+        core.set_state_file(Some(p.to_path_buf()));
         if p.exists() {
             match core.load_state_file(p) {
                 Ok(n) => eprintln!("loaded {n} persisted sessions from {path_str}"),
@@ -613,12 +614,22 @@ fn main() {
         let save_core = core.clone();
         let save_path = path_str.clone();
         rt.spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             interval.tick().await;
+            let mut ticks_since_full = 0u64;
+            let mut last_billing_rev = save_core.billing_dirty_rev();
             loop {
                 interval.tick().await;
-                if let Err(e) = save_core.save_state_file(std::path::Path::new(&save_path)) {
-                    eprintln!("warning: failed to save state file '{save_path}': {e}");
+                ticks_since_full += 1;
+                let cur_billing_rev = save_core.billing_dirty_rev();
+                let billing_changed = cur_billing_rev != last_billing_rev;
+                if billing_changed || ticks_since_full >= 30 {
+                    if let Err(e) = save_core.save_state_file(std::path::Path::new(&save_path)) {
+                        eprintln!("warning: failed to save state file '{save_path}': {e}");
+                    } else {
+                        last_billing_rev = cur_billing_rev;
+                        ticks_since_full = 0;
+                    }
                 }
             }
         });

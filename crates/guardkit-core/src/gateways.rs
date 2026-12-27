@@ -261,6 +261,7 @@ impl GuardCore {
             ..
         } = outcome
         {
+            self.mark_billing_dirty();
             self.lock().stats.paywall_paid += 1;
             self.enqueue_audit(
                 "paywall",
@@ -322,6 +323,7 @@ impl GuardCore {
             paywall::PaywallOutcome::Paid {
                 payer, settled_via, ..
             } => {
+                self.mark_billing_dirty();
                 self.lock().stats.paywall_paid += 1;
                 self.enqueue_audit(
                     "paywall",
@@ -351,6 +353,7 @@ impl GuardCore {
         payer: &str,
         tx_hash: Option<&str>,
     ) {
+        self.mark_billing_dirty();
         self.lock().stats.paywall_paid += 1;
         self.enqueue_audit(
             "paywall",

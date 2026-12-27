@@ -689,13 +689,23 @@ impl GuardCore {
         merged_sessions
     }
 
-    /// Atomically persist current state to a JSON file on disk (writes `.tmp` then renames).
+    /// Atomically persist current state to a JSON file on disk (serialized via `state_save_lock`,
+    /// written to `.tmp`, `sync_all()` fsynced, then renamed for crash durability).
     pub fn save_state_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let _guard = self
+            .state_save_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let snap = self.export_state();
         let data = serde_json::to_vec(&snap)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data)?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, path)?;
         Ok(())
     }

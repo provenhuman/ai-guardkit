@@ -134,7 +134,7 @@ impl StatsSnapshot {
 
         let _ = writeln!(
             out,
-            "# HELP guardkit_js_measurements_total Accepted JS telemetry measurements by session binding (bound measurements persist on the verified session and are reused on subsequent requests within TTL; guardkit_signals_total counts per-request decisions, not distinct measurements)."
+            "# HELP guardkit_js_measurements_total Accepted server-side JS telemetry deliveries by session binding (unit: per-token beacon delivery, not unique page script runs — a trap page with tokens_per_page=2 sends two deliveries for one measurement; bound state persists within session TTL and guardkit_signals_total counts per-request decisions)."
         );
         let _ = writeln!(out, "# TYPE guardkit_js_measurements_total counter");
         let _ = writeln!(

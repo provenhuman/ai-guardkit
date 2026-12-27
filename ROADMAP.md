@@ -11,7 +11,7 @@ Forward-looking roadmap for `ai-guardkit`. Completed milestones (`v0.1.0` throug
 - [ ] **Empirical FP/FN field study:** collect anonymized, independently labeled real-traffic benchmarks across diverse desktop/mobile browsers, corporate VPNs, and carrier NATs (with strict temporal splits and per-segment upper bounds) to replace purely synthetic lab numbers.
 - [ ] **Continuous fuzzing (`cargo-fuzz`):** add fuzz targets for untrusted ingress parsers (`ja4.rs` multi-record `ClientHello`, `ja4h.rs`, `stream_inject.rs`, `mcp.rs` JSON-RPC/SSE, `policy_dsl.rs`, `obs::normalize_path`).
 - [ ] **Third-party security review:** publish a public adversarial audit checklist and solicit external code review on TLS peek, HTTP/2 framing, MCP OAuth 2.1, and x402 settlement flows.
-- [ ] **Durable credit ledger / WAL option:** immediate append/flush or Redis-backed atomic increment for prepaid `paywall_credits` so process crashes cannot lose recently credited balances.
+- [ ] **Multi-node atomic credit ledger:** Redis Lua/atomic `DECRBY` backend for distributed `paywall_credits` across horizontally scaled nodes (single-node `--state-file` already fsyncs synchronously on credit grants).
 
 ---
 

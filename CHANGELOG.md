@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Multi-record fragmented TLS `ClientHello` JA4 reassembly:** `ja4.rs` and `tls.rs` now reassemble fragmented `ClientHello` handshakes across consecutive TLS Handshake records (`<= 16 KiB`, `<= 16` records) before forwarding raw bytes untouched to `rustls`.
 - **Atomic `RuntimeBundle` reload (`POST /reload`):** pairs `Config`, `config_version`, and loaded classifier model in a single immutable snapshot; invalid policies or missing/corrupt `model_path` are rejected with HTTP `400` without mutating active state.
 - **Capacity protection in shadow mode:** added `rate_limit.enforce_in_shadow` (default `true`) so per-IP rate limiting stays active even in `--shadow` or `fp_guard.auto_shadow`.
+- **Crash-safe prepaid credits persistence:** `save_state_file` now serializes writes under a lock and calls `sync_all()` (`fsync`) before atomic `rename`; `POST /__ghp/topup` and `POST /paywall/credits` synchronously flush `--state-file` before returning `200 OK`, and credit deductions trigger a `<= 1s` background flush.
 - **SEO & machine-endpoint hygiene:** `/robots.txt`, `/.well-known/tdmrep.json`, and `/.well-known/rsl.xml` now emit `X-Robots-Tag: noindex, nofollow` (preserving upstream `X-Robots-Tag` on `/robots.txt` when set).
 
 ### Fixed & Improved

@@ -199,6 +199,9 @@ pub(crate) async fn try_guard_route(
                     &payer,
                     tx_hash.as_deref(),
                 );
+                if let Err(e) = core.flush_state_if_configured() {
+                    eprintln!("warning: immediate state flush after topup failed: {e}");
+                }
                 let body = serde_json::json!({
                     "settled": true,
                     "payer": payer,

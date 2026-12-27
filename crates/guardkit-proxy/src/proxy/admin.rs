@@ -590,6 +590,10 @@ async fn handle_admin(
                 return plain_response(StatusCode::BAD_REQUEST, "payer is required");
             }
             let bal = core.lock_paywall().add_credits(payer, amount);
+            core.mark_billing_dirty();
+            if let Err(e) = core.flush_state_if_configured() {
+                eprintln!("warning: immediate state flush after credit grant failed: {e}");
+            }
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")

@@ -1279,3 +1279,25 @@ fn replay_policy_segregates_unreproducible_policy_rule_and_preserves_reason() {
     assert_eq!(diff.unreproducible, 1);
     assert_eq!(diff.changed, 0);
 }
+
+#[test]
+fn paywall_credit_flush_fsyncs_immediately_and_survives_restart() {
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("guardkit-state-test-{}.json", random_hex(6)));
+    let _ = std::fs::remove_file(&path);
+
+    let core1 = GuardCore::new(None);
+    core1.set_state_file(Some(path.clone()));
+    let bal = core1.lock_paywall().add_credits("partner-bot", 42);
+    assert_eq!(bal, 42);
+    core1.mark_billing_dirty();
+    assert!(core1.billing_dirty_rev() >= 1);
+    assert!(core1.flush_state_if_configured().unwrap());
+
+    // Simulate hard crash & restart into a brand-new GuardCore instance
+    let core2 = GuardCore::new(None);
+    core2.load_state_file(&path).unwrap();
+    assert_eq!(core2.lock_paywall().credits_of("partner-bot"), 42);
+
+    let _ = std::fs::remove_file(&path);
+}

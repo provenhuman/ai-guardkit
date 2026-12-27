@@ -38,6 +38,8 @@ pub use inspect::{is_recon_probe_path, BeaconTelemetry};
 pub use store::*;
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -298,6 +300,9 @@ pub struct GuardCore {
     pub rate_limiter: Arc<ratelimit::RateLimiter>,
     pub threat_feed: Arc<RwLock<threat_feed::ThreatFeedStore>>,
     fp_guard_state: Arc<Mutex<FpGuardState>>,
+    state_file: Arc<RwLock<Option<PathBuf>>>,
+    state_save_lock: Arc<Mutex<()>>,
+    billing_dirty_rev: Arc<AtomicU64>,
 }
 
 impl GuardCore {
@@ -353,6 +358,9 @@ impl GuardCore {
             rate_limiter: Arc::new(ratelimit::RateLimiter::new()),
             threat_feed: Arc::new(RwLock::new(tf_store)),
             fp_guard_state: Arc::new(Mutex::new(FpGuardState::default())),
+            state_file: Arc::new(RwLock::new(None)),
+            state_save_lock: Arc::new(Mutex::new(())),
+            billing_dirty_rev: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -478,6 +486,38 @@ impl GuardCore {
 
     pub fn record_upstream_error(&self) {
         self.lock().stats.upstream_errors_total += 1;
+    }
+
+    /// Configure the `--state-file` path so billing credit grants can synchronously fsync
+    /// state to disk before returning HTTP 200.
+    pub fn set_state_file(&self, path: Option<PathBuf>) {
+        *self.state_file.write().unwrap_or_else(|e| e.into_inner()) = path;
+    }
+
+    /// Monotonic counter bumped whenever prepaid paywall credit balances change.
+    pub fn billing_dirty_rev(&self) -> u64 {
+        self.billing_dirty_rev.load(Ordering::Relaxed)
+    }
+
+    /// Mark prepaid billing state dirty so background persistence flushes promptly.
+    pub fn mark_billing_dirty(&self) {
+        self.billing_dirty_rev.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Synchronously fsync & rename the configured `--state-file` (if any), returning `Ok(true)`
+    /// when a file was written and `Ok(false)` when no state file is configured.
+    pub fn flush_state_if_configured(&self) -> std::io::Result<bool> {
+        let path_opt = self
+            .state_file
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(p) = path_opt {
+            self.save_state_file(&p)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Validate and atomically hot-reload `Config` + classifier model as a single immutable bundle.
