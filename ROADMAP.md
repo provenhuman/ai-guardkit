@@ -112,3 +112,12 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [x] **M** Integrations: ready-to-use templates for NGINX (`deploy/nginx/`), Caddy (`deploy/caddy/`), Traefik (`deploy/traefik/`), Envoy (`deploy/envoy/`), and Kubernetes ingress-nginx (`deploy/k8s/`).
 - [x] **M** RSL license serving (`GET /.well-known/rsl.xml`) with automatic `ai-train` prohibition and optional `x402` pay-per-inference terms.
 - [x] **M** Compliance evidence reports (`GET /compliance/report`) bundling active TDM/AIPREF opt-out policy, privacy-minimized consent totals, and Ed25519 hash-chained violation proofs.
+
+---
+
+## P1.5: Production Tuning & Operator Loop (shipped)
+Tools that let an operator safely tune thresholds, diagnose false positives/negatives, guard against bad config rollouts, and calibrate optional classifier weights on real production logs:
+- [x] **M** `guardkit replay-logs --logs <ndjson> --config <candidate.json>`: offline what-if replay over full `--log-json` traffic (including `allow`/`score=0` rows, declarative `policies`, `allowlist`, and optional `--features ml-classifier`), printing an action transition matrix and FP/FN delta before rollout.
+- [x] **S** `guardkit explain --logs <ndjson> [--trace-id <id>] [--only-flagged]`: human-readable incident breakdown of triggered signals, `unknowns`, policy matches, and actionable tuning hints.
+- [x] **M** FP Circuit-Breaker (`fp_guard` config + Prometheus `guardkit_fp_guard_tripped` / `guardkit_fp_guard_active`): rolling-window monitor tracking enforcement spike rate among browser-classified TLS traffic (`tls_browser=true`) with optional `auto_shadow: true` fail-safe downgrade and audit event.
+- [x] **M** `tools/train_classifier.py`: zero-dependency Python calibration/training script consuming labeled production `--log-json` logs, enforcing benign-group FPR caps and missingness masks, and exporting validated `model.json` weights for `classifier.model_path`.

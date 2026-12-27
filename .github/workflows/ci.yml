@@ -39,6 +39,8 @@ jobs:
       - name: Run Python, Node.js, and Java companion adapter tests
         run: |
           python3 -m unittest discover -s adapters/python -p "test_*.py" -v
+          python3 -m unittest discover -s lab -t lab -p "test_*.py" -v
+          python3 -m unittest discover -s tools -t tools -p "test_*.py" -v
           node --test adapters/node/test.js
           mvn -B -f adapters/java/pom.xml test
 

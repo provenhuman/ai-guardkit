@@ -1,4 +1,5 @@
 pub mod doctor;
+pub mod ops_cli;
 pub mod otlp;
 pub mod proxy;
 pub mod redis_sync;

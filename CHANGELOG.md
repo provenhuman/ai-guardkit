@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Declarative Policy-as-Data engine (`policy_dsl.rs`):** zero-dependency, depth-bounded `"policies"` rule list in `guard.json` supporting `all`/`any`/`not` predicates over `path`, `method`, `ua`, `ip` (CIDR), `ja4`, `ja4h`, `tls_browser`, `score`, `action`, `session_verified`, `signal`, `unknown`, and `header:<name>`, hot-reloadable via `POST /reload` and validated by `guardkit doctor`.
 - **Optional local behavioral classifier (`--features ml-classifier`, `classifier.rs`):** zero-dependency logistic & 2-layer MLP JSON model inference with explicit feature missingness mask, `min_observed_features` guard (emitting `classifier_insufficient_features` in `unknowns` without raising risk), and bounded score contribution. Default builds remain minimal.
 - **Observability:** separate `allow_unverified_session_total` and JS beacon delivery vs. session-binding counters (`js_beacons_received`, `js_measurements_received`, `js_measurements_bound`, `js_measurements_unbound`).
+- **Production Tuning & Operator Loop:**
+  - `guardkit replay-logs --logs <file> --config <candidate.json> [--json]` for offline what-if replay across full `--log-json` / `/traces` logs (including `allow`/`score=0`, `allowlist`, signal weights, thresholds, and declarative `policies`).
+  - `guardkit explain --logs <file> [--trace-id <id>] [--only-flagged]` for human-readable signal/`unknowns` diagnosis and tuning hints.
+  - Rolling-window FP Circuit-Breaker (`fp_guard` config, Prometheus `guardkit_fp_guard_trips_total` + `guardkit_fp_guard_active`, optional `auto_shadow: true` fail-safe downgrade + Ed25519 audit event).
+  - `tools/train_classifier.py` zero-dependency calibration/training script for `classifier.model_path` with FPR cap enforcement and pinned-zero missingness mask weights.
 
 ## [0.3.3] - 2026-12-27
 

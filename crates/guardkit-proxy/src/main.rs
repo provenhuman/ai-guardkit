@@ -12,6 +12,8 @@ fn usage_text() -> &'static str {
      \x20      guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]\n\
      \x20      guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]\n\
      \x20                      [--tls-cert PEM --tls-key PEM] [--trust-proxy]\n\
+     \x20      guardkit replay-logs --logs FILE --config CANDIDATE.json [--json]\n\
+     \x20      guardkit explain --logs FILE [--trace-id ID] [--only-flagged] [--limit N]\n\
      \x20      guardkit --decode-watermark TEXT [--config PATH]\n\
      \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
      \x20      guardkit --keygen\n\
@@ -106,6 +108,118 @@ fn main() {
             println!("{json}");
         }
         eprintln!("tip: export GUARDKIT_ADMIN_TOKEN={suggested_admin_token}");
+        return;
+    }
+
+    // Subcommand: `guardkit replay-logs --logs FILE --config CANDIDATE.json [--json]`
+    if args.get(1).map(String::as_str) == Some("replay-logs") {
+        let mut logs_path: Option<String> = None;
+        let mut cfg_path: Option<String> = None;
+        let mut as_json = false;
+        let mut it = args.into_iter().skip(2);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--logs" => logs_path = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--config" => cfg_path = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--json" => as_json = true,
+                "-h" | "--help" => {
+                    println!("Usage: guardkit replay-logs --logs <ndjson-or-traces.json> --config <candidate.json> [--json]");
+                    return;
+                }
+                other => {
+                    eprintln!("error: unknown replay-logs argument: {other}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let logs_p = logs_path.unwrap_or_else(|| {
+            eprintln!("error: --logs <file> is required");
+            std::process::exit(2);
+        });
+        let cfg_p = cfg_path.unwrap_or_else(|| {
+            eprintln!("error: --config <candidate.json> is required");
+            std::process::exit(2);
+        });
+        let raw_logs = std::fs::read_to_string(&logs_p).unwrap_or_else(|e| {
+            eprintln!("error: failed to read logs '{logs_p}': {e}");
+            std::process::exit(1);
+        });
+        let raw_cfg = std::fs::read_to_string(&cfg_p).unwrap_or_else(|e| {
+            eprintln!("error: failed to read config '{cfg_p}': {e}");
+            std::process::exit(1);
+        });
+        let candidate = guardkit_core::Config::try_from_json(&raw_cfg).unwrap_or_else(|e| {
+            eprintln!("error: invalid candidate JSON '{cfg_p}': {e}");
+            std::process::exit(2);
+        });
+        let (rows, errs) = guardkit_proxy::ops_cli::parse_log_rows(&raw_logs);
+        let rep = guardkit_proxy::ops_cli::replay_log_rows(&rows, errs, &candidate);
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&rep.to_json()).unwrap());
+        } else {
+            print!("{}", guardkit_proxy::ops_cli::format_replay_report(&rep));
+        }
+        return;
+    }
+
+    // Subcommand: `guardkit explain --logs FILE [--trace-id ID] [--only-flagged] [--limit N]`
+    if args.get(1).map(String::as_str) == Some("explain") {
+        let mut logs_path: Option<String> = None;
+        let mut trace_id: Option<String> = None;
+        let mut only_flagged = false;
+        let mut limit: usize = 10;
+        let mut it = args.into_iter().skip(2);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--logs" => logs_path = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--trace-id" => trace_id = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--only-flagged" => only_flagged = true,
+                "--limit" => {
+                    limit = it
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(10);
+                }
+                "-h" | "--help" => {
+                    println!("Usage: guardkit explain --logs <ndjson-or-traces.json> [--trace-id ID] [--only-flagged] [--limit N]");
+                    return;
+                }
+                other => {
+                    eprintln!("error: unknown explain argument: {other}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let logs_p = logs_path.unwrap_or_else(|| {
+            eprintln!("error: --logs <file> is required");
+            std::process::exit(2);
+        });
+        let raw_logs = std::fs::read_to_string(&logs_p).unwrap_or_else(|e| {
+            eprintln!("error: failed to read logs '{logs_p}': {e}");
+            std::process::exit(1);
+        });
+        let (rows, _) = guardkit_proxy::ops_cli::parse_log_rows(&raw_logs);
+        let matched: Vec<_> = rows
+            .iter()
+            .rev()
+            .filter(|r| {
+                if let Some(ref tid) = trace_id {
+                    r.trace_id == *tid
+                } else if only_flagged {
+                    r.action != "allow" && r.action != "allow_with_notice"
+                } else {
+                    true
+                }
+            })
+            .take(limit)
+            .collect();
+        if matched.is_empty() {
+            println!("No matching traces found in '{logs_p}'.");
+        } else {
+            for r in matched {
+                println!("{}", guardkit_proxy::ops_cli::explain_trace_row(r));
+            }
+        }
         return;
     }
 

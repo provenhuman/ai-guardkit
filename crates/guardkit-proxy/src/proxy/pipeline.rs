@@ -55,7 +55,7 @@ pub(crate) async fn handle(
         _ => "http/1.1",
     };
     let cfg = h.core.config();
-    let shadow_mode = cfg.is_shadow();
+    let shadow_mode = cfg.is_shadow() || h.core.is_fp_guard_shadow_active();
     let prefix = cfg.honeypot_prefix();
     let ja4h = guardkit_core::ja4h::compute_ja4h(
         method.as_str(),

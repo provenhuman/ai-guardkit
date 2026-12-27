@@ -31,7 +31,7 @@ pub use store::*;
 
 use rand::Rng;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -380,6 +380,13 @@ fn load_classifier_model(cfg: &classifier::ClassifierCfg) -> classifier::Behavio
     classifier::BehavioralModel::builtin_default()
 }
 
+#[derive(Default)]
+struct FpGuardState {
+    window: VecDeque<bool>,
+    enforced_count: usize,
+    tripped_until_s: u64,
+}
+
 /// Shared guard core. Internally holds `Arc<RwLock<Arc<Config>>>` (for live hot-reload)
 /// plus synchronized stores, so `GuardCore` itself is cheaply `Clone + Send + Sync`.
 #[derive(Clone)]
@@ -396,6 +403,7 @@ pub struct GuardCore {
     pub traces: Arc<Mutex<obs::TraceBuffer>>,
     pub rate_limiter: Arc<ratelimit::RateLimiter>,
     pub threat_feed: Arc<RwLock<threat_feed::ThreatFeedStore>>,
+    fp_guard_state: Arc<Mutex<FpGuardState>>,
     #[cfg(feature = "ml-classifier")]
     classifier_model: Arc<RwLock<classifier::BehavioralModel>>,
 }
@@ -433,9 +441,26 @@ impl GuardCore {
             traces: Arc::new(Mutex::new(obs::TraceBuffer::new(max_traces))),
             rate_limiter: Arc::new(ratelimit::RateLimiter::new()),
             threat_feed: Arc::new(RwLock::new(tf_store)),
+            fp_guard_state: Arc::new(Mutex::new(FpGuardState::default())),
             #[cfg(feature = "ml-classifier")]
             classifier_model: Arc::new(RwLock::new(ml_model)),
         }
+    }
+
+    /// Returns `true` when the FP circuit-breaker is currently tripped within its cooldown window.
+    pub fn is_fp_guard_tripped(&self) -> bool {
+        let now = now_s();
+        self.fp_guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tripped_until_s
+            > now
+    }
+
+    /// Returns `true` when `fp_guard.auto_shadow` is enabled and the circuit-breaker is actively tripped.
+    pub fn is_fp_guard_shadow_active(&self) -> bool {
+        let cfg = self.config();
+        cfg.fp_guard.enabled && cfg.fp_guard.auto_shadow && self.is_fp_guard_tripped()
     }
 
     /// Submit an audit row to the off-hot-path Ed25519 signing & append-only file worker.
@@ -1176,6 +1201,8 @@ impl GuardCore {
             consent_granted: g.stats.consent_granted,
             consent_misrepresented: g.stats.consent_misrepresented,
             rate_limited_total: g.stats.rate_limited_total,
+            fp_guard_trips: g.stats.fp_guard_trips,
+            fp_guard_active: self.is_fp_guard_tripped(),
             active_sessions,
             active_challenges: g.challenges.len(),
             stored_attributions: g.attributions.len(),
@@ -2518,6 +2545,54 @@ impl GuardCore {
             );
         }
 
+        // Rolling-window FP circuit-breaker on browser-classified TLS traffic
+        if cfg.fp_guard.enabled && ctx.ja3_browser == Some(true) {
+            let enforced = matches!(action, "challenge" | "trap" | "block");
+            let win_cap = cfg.fp_guard.window_size.clamp(10, 2000);
+            let min_samples = cfg.fp_guard.min_browser_samples.clamp(5, win_cap);
+            let now = now_s();
+            let newly_tripped = {
+                let mut fp = self
+                    .fp_guard_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while fp.window.len() >= win_cap {
+                    if fp.window.pop_front() == Some(true) {
+                        fp.enforced_count = fp.enforced_count.saturating_sub(1);
+                    }
+                }
+                fp.window.push_back(enforced);
+                if enforced {
+                    fp.enforced_count += 1;
+                }
+                if fp.window.len() >= min_samples && fp.tripped_until_s <= now {
+                    let ratio = (fp.enforced_count as f64) / (fp.window.len() as f64);
+                    if ratio > cfg.fp_guard.max_browser_enforced_ratio {
+                        fp.tripped_until_s = now.saturating_add(cfg.fp_guard.cooldown_s.max(10));
+                        Some((fp.enforced_count, fp.window.len()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((enf, total)) = newly_tripped {
+                self.lock().stats.fp_guard_trips += 1;
+                self.enqueue_audit(
+                    "fp_guard_tripped",
+                    &sid,
+                    ctx.method,
+                    ctx.path.unwrap_or("/"),
+                    score,
+                    if cfg.fp_guard.auto_shadow { "shadow" } else { "alert" },
+                    vec!["fp_guard_tripped".to_string()],
+                    None,
+                    Some(format!("browser_enforced={enf}/{total}")),
+                );
+            }
+        }
+
         Verdict {
             score,
             action,
@@ -3676,6 +3751,69 @@ mod tests {
             path: Some("/staging/app"),
         });
         assert_eq!(v2.action, "allow");
+    }
+
+    #[test]
+    fn fp_guard_trips_on_browser_enforcement_spike_and_enables_auto_shadow() {
+        let cfg = Config {
+            fp_guard: FpGuardCfg {
+                enabled: true,
+                min_browser_samples: 10,
+                window_size: 20,
+                max_browser_enforced_ratio: 0.30,
+                auto_shadow: true,
+                cooldown_s: 120,
+            },
+            policies: vec![serde_json::from_str(
+                r#"{"id":"bad-block-all","priority":1,"when":{"field":"path","op":"prefix","value":"/bad-rule"},"then":{"action":"block","stop":true}}"#,
+            )
+            .unwrap()],
+            ..Default::default()
+        };
+        let core = GuardCore::new(Some(cfg));
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+
+        // First 6 clean browser requests -> not tripped
+        for _ in 0..6 {
+            let _ = core.inspect(Ctx {
+                headers: &h,
+                method: "GET",
+                ua: "Mozilla/5.0 Chrome/131.0",
+                ip: "198.51.100.1",
+                session: None,
+                ja3_browser: Some(true),
+                ja4: Some("t13d_browser"),
+                ja4h: None,
+                path: Some("/ok"),
+            });
+        }
+        assert!(!core.is_fp_guard_tripped());
+        assert!(!core.is_fp_guard_shadow_active());
+
+        // Next 4 browser requests hit bad rule -> 4/10 = 40% > 30% -> trips FP guard & activates auto_shadow!
+        for _ in 0..4 {
+            let _ = core.inspect(Ctx {
+                headers: &h,
+                method: "GET",
+                ua: "Mozilla/5.0 Chrome/131.0",
+                ip: "198.51.100.1",
+                session: None,
+                ja3_browser: Some(true),
+                ja4: Some("t13d_browser"),
+                ja4h: None,
+                path: Some("/bad-rule"),
+            });
+        }
+        assert!(core.is_fp_guard_tripped());
+        assert!(core.is_fp_guard_shadow_active());
+        let snap = core.stats_snapshot();
+        assert_eq!(snap.fp_guard_trips, 1);
+        assert!(snap.fp_guard_active);
+        let prom = snap.to_prometheus();
+        assert!(prom.contains("guardkit_fp_guard_trips_total 1"));
+        assert!(prom.contains("guardkit_fp_guard_active 1"));
     }
 
     #[cfg(feature = "ml-classifier")]

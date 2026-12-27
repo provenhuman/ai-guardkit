@@ -36,6 +36,7 @@ pub struct Stats {
     pub consent_granted: u64,
     pub consent_misrepresented: u64,
     pub rate_limited_total: u64,
+    pub fp_guard_trips: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
@@ -72,6 +73,8 @@ pub struct StatsSnapshot {
     pub consent_granted: u64,
     pub consent_misrepresented: u64,
     pub rate_limited_total: u64,
+    pub fp_guard_trips: u64,
+    pub fp_guard_active: bool,
     pub active_sessions: usize,
     pub active_challenges: usize,
     pub stored_attributions: usize,
@@ -211,6 +214,24 @@ impl StatsSnapshot {
         let _ = writeln!(out, "# HELP guardkit_active_challenges Active pending PoW challenges.");
         let _ = writeln!(out, "# TYPE guardkit_active_challenges gauge");
         let _ = writeln!(out, "guardkit_active_challenges {}", self.active_challenges);
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_fp_guard_trips_total Total false-positive spike circuit-breaker trips."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_fp_guard_trips_total counter");
+        let _ = writeln!(out, "guardkit_fp_guard_trips_total {}", self.fp_guard_trips);
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_fp_guard_active Whether FP circuit-breaker cooldown is currently active (1=tripped, 0=normal)."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_fp_guard_active gauge");
+        let _ = writeln!(
+            out,
+            "guardkit_fp_guard_active {}",
+            if self.fp_guard_active { 1 } else { 0 }
+        );
 
         out
     }

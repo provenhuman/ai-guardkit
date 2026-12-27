@@ -57,6 +57,41 @@ pub struct Config {
     /// Optional local behavioral classifier config (active when compiled with `--features ml-classifier`).
     #[serde(default)]
     pub classifier: classifier::ClassifierCfg,
+    /// Optional rolling-window false-positive spike guard (circuit-breaker with optional auto-shadow).
+    #[serde(default)]
+    pub fp_guard: FpGuardCfg,
+}
+
+/// Rolling-window false-positive spike guard (circuit-breaker).
+/// Tracks the fraction of browser-classified TLS traffic (`tls_browser=true`) hitting enforcement
+/// actions (`challenge`, `trap`, `block`) and can alert or temporarily fail-safe into shadow mode.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct FpGuardCfg {
+    pub enabled: bool,
+    /// Minimum browser-TLS requests in the rolling window before evaluating (default: 50).
+    pub min_browser_samples: usize,
+    /// Rolling window capacity in browser-TLS requests (default: 200, capped at 2000).
+    pub window_size: usize,
+    /// Maximum enforced fraction among browser-TLS traffic before tripping (default: 0.25 = 25%).
+    pub max_browser_enforced_ratio: f64,
+    /// Automatically downgrade enforcement to temporary observe-only shadow mode while tripped (default: false).
+    pub auto_shadow: bool,
+    /// Cooldown duration in seconds after tripping (default: 300s).
+    pub cooldown_s: u64,
+}
+
+impl Default for FpGuardCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_browser_samples: 50,
+            window_size: 200,
+            max_browser_enforced_ratio: 0.25,
+            auto_shadow: false,
+            cooldown_s: 300,
+        }
+    }
 }
 fn default_mode() -> String {
     "enforce".into()
@@ -378,6 +413,7 @@ impl Default for Config {
             threat_feed: threat_feed::ThreatFeedCfg::default(),
             policies: Vec::new(),
             classifier: classifier::ClassifierCfg::default(),
+            fp_guard: FpGuardCfg::default(),
         }
     }
 }
