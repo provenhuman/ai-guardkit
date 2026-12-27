@@ -144,6 +144,7 @@ pub(crate) async fn handle(
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::CACHE_CONTROL, "public, max-age=300")
+                .header("x-robots-tag", "noindex, nofollow")
                 .body(full_body(guardkit_core::consent::render_tdmrep_json(
                     &cfg.consent,
                 )))
@@ -155,6 +156,7 @@ pub(crate) async fn handle(
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/rsl+xml; charset=utf-8")
                 .header(header::CACHE_CONTROL, "public, max-age=300")
+                .header("x-robots-tag", "noindex, nofollow")
                 .body(full_body(guardkit_core::consent::render_rsl_xml(
                     &cfg.consent,
                     &cfg.paywall,
@@ -165,6 +167,7 @@ pub(crate) async fn handle(
         if norm_path == "/robots.txt" && cfg.consent.content_signals_robots {
             let up_timeout =
                 Duration::from_millis(cfg.proxy.upstream_response_timeout_ms.max(100));
+            let mut upstream_robots_tag: Option<String> = None;
             let existing_txt =
                 if let Ok(up_uri) = format!("{}/robots.txt", h.upstream).parse::<Uri>() {
                     let mut rb = Request::builder().method("GET").uri(up_uri.clone());
@@ -176,6 +179,11 @@ pub(crate) async fn handle(
                             .await
                         {
                             Ok(Ok(res)) if res.status().is_success() => {
+                                upstream_robots_tag = res
+                                    .headers()
+                                    .get("x-robots-tag")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_string);
                                 collect_limited(res.into_body(), 64 * 1024)
                                     .await
                                     .ok()
@@ -191,9 +199,13 @@ pub(crate) async fn handle(
                 };
             let merged =
                 guardkit_core::consent::merge_robots_txt(existing_txt.as_deref(), &cfg.consent);
+            let robots_tag = upstream_robots_tag
+                .as_deref()
+                .unwrap_or("noindex, nofollow");
             let resp = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header("x-robots-tag", robots_tag)
                 .body(full_body(merged))
                 .unwrap();
             return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);

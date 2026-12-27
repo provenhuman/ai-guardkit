@@ -1433,6 +1433,10 @@ async fn proxy_consent_dual_channel_interstitial_misrepresentation_and_evidence(
         tdm.headers().get("tdm-reservation").unwrap().to_str().unwrap(),
         "1"
     );
+    assert_eq!(
+        tdm.headers().get("x-robots-tag").unwrap().to_str().unwrap(),
+        "noindex, nofollow"
+    );
     let tdm_body =
         String::from_utf8_lossy(&tdm.into_body().collect().await.unwrap().to_bytes()).into_owned();
     assert!(tdm_body.contains("\"tdm-reservation\":1"));
@@ -1448,6 +1452,10 @@ async fn proxy_consent_dual_channel_interstitial_misrepresentation_and_evidence(
         .await
         .unwrap();
     assert_eq!(robots.status(), StatusCode::OK);
+    assert_eq!(
+        robots.headers().get("x-robots-tag").unwrap().to_str().unwrap(),
+        "noindex, nofollow"
+    );
     let robots_txt =
         String::from_utf8_lossy(&robots.into_body().collect().await.unwrap().to_bytes())
             .into_owned();
@@ -3238,6 +3246,10 @@ async fn rsl_license_xml_and_compliance_evidence_report_work_e2e() {
         .to_str()
         .unwrap()
         .contains("application/rsl+xml"));
+    assert_eq!(
+        r_rsl.headers().get("x-robots-tag").unwrap().to_str().unwrap(),
+        "noindex, nofollow"
+    );
     let xml = String::from_utf8_lossy(&r_rsl.into_body().collect().await.unwrap().to_bytes()).into_owned();
     assert!(xml.contains("https://rslstandard.org/rsl"));
     assert!(xml.contains("<prohibits type=\"usage\">ai-train</prohibits>"));
