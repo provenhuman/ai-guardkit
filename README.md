@@ -24,6 +24,7 @@
 
 - [Documentation Map](#documentation-map)
 - [Why ai-guardkit?](#why-ai-guardkit)
+- [What GuardKit Catches vs. Honest Boundaries](#what-guardkit-catches-vs-honest-boundaries)
 - [Architecture & Workspace](#architecture)
 - [Quick Start](#quick-start)
   - [1. Install or Build](#1-build--test)
@@ -34,6 +35,7 @@
   - [6. Language Companions (Java, Node.js, Python)](#6-language-companion-adapters-adapters)
   - [7. Reverse Proxy & K8s Integrations](#7-production-deployment--proxy-integrations-deploy-docsintegrationsmd)
 - [Detection Signals & Action Matrix](#detection-signals--action-matrix)
+- [Production Tuning, Policy-as-Data & Local Classifier](#production-tuning-policy-as-data--local-classifier)
 - [CLI Reference & Admin Endpoints](#cli-reference--admin-endpoints)
 - [DoS & Connection-Exhaustion Resilience](#dos--connection-exhaustion-resilience)
 - [Synthetic Lab Benchmarks](#synthetic-lab-benchmarks-labbenchpy)
@@ -77,7 +79,28 @@ Most anti-scraper tools cover only a single layer:
 | Two-channel JS clock/rAF + headless telemetry | Partial | No | Yes | **Yes** |
 | Signed visible-prose watermarking + leak attribution | No | No | No | **Yes** |
 | Cross-surface IP-rotation correlation + multi-node `/sync` | No | No | Global | **Yes** |
-| Offline what-if policy replay (`/replay`) | No | No | No | **Yes** |
+| Offline what-if policy replay (`/replay` & `replay-logs`) | No | No | No | **Yes** |
+
+---
+
+## What GuardKit Catches vs. Honest Boundaries
+
+No perimeter proxy can stop every possible threat without trade-offs. GuardKit is engineered around deterministic, verifiable controls and explicit `X-Guard-Unknowns` instead of black-box marketing claims:
+
+### Reliably caught & enforced
+- **Scripted & headless scrapers / recon scanners:** `curl`, Python (`requests`/`httpx`/`aiohttp`), Go/Rust HTTP clients, `Scrapy`, default Playwright/Puppeteer, credential/path probes (`.env`, `.git/config`, `wp-login.php`, etc.) — caught via Layer-0 FoxIO `JA4`, `JA4H`, header coherence, `recon_probe`, memory-hard TLS/session-bound PoW, and Ed25519-signed Threat Feeds.
+- **Self-hosted LLM abuse & LLMjacking (Ollama / vLLM):** unauthenticated exposure, unauthorized models, token/RPM exhaustion, secret leaks in prompts (AWS/GitHub/OpenAI/Anthropic/Slack/PEM via `block` or `redact` Prompt DLP), and prompt-injection patterns — enforced deterministically before tokens hit your GPU.
+- **MCP security threats (OWASP MCP Top 10):** unauthorized `tools/call`, missing/wrong-audience OAuth 2.1 tokens (RFC 9728 / 8707), token passthrough to upstream MCP servers, silent `tools/list` rug-pull mutations (SHA-256 pinning), Tool Poisoning / BiDi / Unicode-Tag payloads, and unapproved MCP protocol versions.
+- **Verified bot delegation, opt-out & monetization:** cryptographic partner verification (IETF RFC 9421 Web Bot Auth + Ed25519 agent mandates), machine-readable AI opt-out (AIPREF, TDMRep, RSL XML, robots.txt Content Signals), no-JS Consent, and HTTP 402 / x402 v2 pay-per-crawl.
+- **Content leak attribution & aggressive crawlers:** O(1)-memory streaming signed zero-width watermarks + `gk-ref-*` canaries that survive HTML stripping, plus a deterministic zero-RAM AI labyrinth for non-compliant crawlers.
+- **L7 connection exhaustion & HTTP smuggling:** per-IP connection caps, Slow-TLS/Slowloris/idle timeouts, HTTP/2 Rapid Reset limits, HPACK bounds, and strict `400` framing validation.
+
+### Honest boundaries (what GuardKit does NOT promise)
+- **Stealth real-browser agents at human cadence (first hit):** an automated agent driving a genuine Chrome/Firefox binary over a residential IP at human speed looks identical to a human on the first request (`session_unverified` in `X-Guard-Unknowns`). GuardKit does not claim "100% undetectable bot stoppage" here — it raises attack cost with memory-hard PoW, linear-navigation checks, watermarks, and opt-in `requireVerifiedSession` / verified-agent policies.
+- **Volumetric L3/L4 DDoS (multi-Gbps SYN/UDP/ICMP floods):** a single-host L7 reverse proxy cannot saturate-proof an upstream network pipe. Pair GuardKit with provider BGP/L3-L4 scrubbing (preserving TLS so real `JA4` stays intact) or L4 TCP load balancing.
+- **Pattern B behind an external TLS terminator (CDN / NGINX / Ingress on `:443`):** GuardKit cannot inspect the client's raw TLS `ClientHello` (`tls_unterminated` in `X-Guard-Unknowns`). `JA4H`, behavioral signals, PoW, LLM/MCP gateways, Web Bot Auth, and x402 remain fully active.
+- **Shared NAT / corporate IP history pooling:** cookie-less traffic (`session_unverified`) is deliberately isolated from cross-request behavioral state so one scraper behind a mobile carrier or office NAT never degrades access for real users sharing that IP.
+- **Not a generic SQLi / XSS application WAF:** GuardKit hardens HTTP/2 framing, smuggling, and AI/MCP/LLM surfaces; keep parameterized queries, output escaping, and application authorization in your backend.
 
 ---
 
@@ -242,7 +265,82 @@ Requests accumulate a bounded risk score (`0..=100`) from independent signals (a
 | `75–89` | `trap` | Stream HTML through `StreamingTrapBody`, splicing `<meta name="generator-ref">`, signed zero-width watermark into visible prose, probe `<img>`, telemetry JS beacon, and hidden AI labyrinth link |
 | `90–100` | `block` | Return `403 Forbidden` |
 
-Requests matching `allowlist` (`ips` / IPv4 & IPv6 CIDRs, `paths` / prefix globs like `/healthz` or `/static/*`, or trusted `user_agents`) bypass scoring with `score = 0` and `action = allow`.
+Requests matching `allowlist` (`ips` / IPv4 & IPv6 CIDRs, `paths` / prefix globs like `/healthz` or `/static/*`, or trusted `user_agents`) bypass scoring with `score = 0` and `action = allow`. For search engines (Googlebot, Bingbot, YandexBot), prefer allowlisting their official published IP/CIDR prefixes rather than spoofable `User-Agent` strings.
+
+---
+
+## Production Tuning, Policy-as-Data & Local Classifier
+
+Tuning a security gateway in production should be repeatable, auditable, and safe against accidental lockouts:
+
+### 1. Offline Operator Loop (`replay-logs` & `explain`)
+Capture real traffic logs (`--log-json` NDJSON or `GET /traces`), test config or policy edits offline before touching production, and inspect exact per-request verdicts:
+
+```bash
+# What-if replay: see exact allow→enforced and enforced→allow diffs before hot-reloading
+guardkit replay-logs --logs access.ndjson --config candidate-guard.json
+guardkit replay-logs --logs access.ndjson --config candidate-guard.json --json
+
+# Diagnose why a specific request (or flagged requests) received its score/action
+guardkit explain --logs access.ndjson --trace-id 4bf92f3577b34da6a3ce929d0e0e4736
+guardkit explain --logs access.ndjson --only-flagged --limit 20
+```
+
+### 2. Rolling-Window FP Circuit-Breaker (`fp_guard`)
+Protect real users if a misconfigured threshold or new browser release causes a spike in enforcement on browser-TLS traffic:
+
+```json
+"fp_guard": {
+  "enabled": true,
+  "min_browser_samples": 50,
+  "window_size": 200,
+  "max_browser_enforced_ratio": 0.25,
+  "auto_shadow": true,
+  "cooldown_s": 300
+}
+```
+
+When tripped, GuardKit exports `guardkit_fp_guard_trips_total` and `guardkit_fp_guard_active 1` on `/metrics` and, with `"auto_shadow": true`, automatically downgrades enforcement to observe-only shadow mode for `cooldown_s` seconds instead of locking out human visitors.
+
+### 3. Declarative Policy-as-Data (`"policies"`)
+Define deterministic, depth-bounded (`max depth 8`, zero regex/ReDoS) rules directly in `guard.json` — validated by `guardkit doctor`, hot-reloaded via `POST /reload`, and simulated by `guardkit replay-logs` / `POST /replay`:
+
+```json
+"policies": [
+  {
+    "id": "strict-export-api",
+    "priority": 10,
+    "when": {
+      "all": [
+        { "field": "path", "op": "prefix", "value": "/api/export/" },
+        { "field": "session_verified", "op": "eq", "value": false }
+      ]
+    },
+    "then": { "action": "challenge", "reason": "require verified session on export API" }
+  }
+]
+```
+
+Supported fields: `path`, `method`, `ua`, `ip`, `ja4`, `ja4h`, `tls_browser`, `score`, `action`, `session_verified`, `signal`, `unknown`, `header:<lowercase-name>`. Supported operators: `eq`, `neq`, `prefix`, `contains`, `glob`, `cidr`, `in`, `gte`, `lte`, `gt`, `lt`, `exists`.
+
+### 4. Versioned Protocol Adapters & Conformance Vectors
+Pin accepted protocol revisions explicitly in `guard.json` as specs evolve:
+- **MCP:** `mcp.allowed_protocol_versions` (supports `2025-03-26`, `2025-06-18`, `2025-11-25`, `2026-07-28`; rejects unknown `MCP-Protocol-Version` headers when configured).
+- **Web Bot Auth:** `web_bot_auth.min_revision` (`rfc9421-core`, `web-bot-auth-v1`, `web-bot-auth-v2`).
+- Verified in CI against official conformance test vectors (`crates/guardkit-core/tests/conformance_vectors.rs`, including RFC 8037 / RFC 7638 JWK thumbprints, RFC 9421 signatures, JA4H, MCP, and AIPREF/TDMRep/RSL).
+
+### 5. Optional Local Behavioral Classifier (`--features ml-classifier`)
+For operators who want calibrated numeric scoring on top of deterministic rules, GuardKit includes an opt-in, zero-dependency local classifier (logistic regression or 2-layer MLP JSON weights):
+
+```bash
+# Build with optional local classifier enabled (default build stays 100% rule-based)
+cargo build -p guardkit-proxy --release --locked --features ml-classifier
+
+# Calibrate weights offline from your own labeled NDJSON traffic logs (zero external Python deps)
+python3 tools/train_classifier.py --input labeled-traffic.ndjson --output model.json
+```
+
+Design invariants: missing telemetry channels remain explicit `None` with an observation mask (never coerced to `0.0`), inference is skipped with `classifier_insufficient_features` in `X-Guard-Unknowns` when fewer than `min_observed_features` (default `3`) are observed, and score contribution is capped by `max_weight` (default `25`, hard cap `50`) so ML never unilaterally overrides deterministic perimeter rules.
 
 ---
 
@@ -257,6 +355,8 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
        guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway|llm-gateway> [--output PATH]
        guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]
                        [--tls-cert PEM --tls-key PEM] [--trust-proxy]
+       guardkit replay-logs --logs PATH --config PATH [--json]
+       guardkit explain --logs PATH [--trace-id ID] [--only-flagged] [--limit N]
        guardkit --decode-watermark TEXT [--config PATH]
        guardkit --decode-watermark-file PATH [--config PATH]
        guardkit --keygen
@@ -271,7 +371,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 - `GET /healthz` — liveness check (`{"status":"ok"}`, exempt from auth by default for k8s probes)
 - `GET /readyz` — readiness check with active session, audit, and request counters (exempt from auth by default; configurable via `obs.auth_health_endpoints`)
 - `GET /stats` — JSON snapshot of request, action, signal, `allow_unverified_session_total`, JS beacon/measurement binding (`js_beacons_received`, `js_measurements_received`, `js_measurements_bound`, `js_measurements_unbound`), PoW, mandate, Web Bot Auth, paywall, MCP, labyrinth, watermark, audit, and top-20 JA4 counters. *(Note: a bound JS measurement persists on its verified `guard_sid` session and is reused by subsequent requests within session TTL, so `signals.headless_js` counts per-request decisions rather than distinct beacon deliveries; unbound measurements from cookie-less clients are accepted with `204` without raising risk or pooling across shared IPs.)*
-- `GET /metrics` — Prometheus text exposition format (`guardkit_*`)
+- `GET /metrics` — Prometheus text exposition format (`guardkit_*`, including `guardkit_fp_guard_trips_total` and `guardkit_fp_guard_active`)
 - `GET /traces` — recent structured request traces with filters (`?limit=50&action=block&min_score=60&trace_id=...`)
 - `POST /reload` — hot-reload `Config` JSON live from request body or `--config PATH` without restarting
 - `POST /reload-tls` — atomically hot-reload TLS certificate/key PEMs (cert-manager / Let's Encrypt) without dropping active connections
@@ -328,7 +428,7 @@ Measured locally against `target_app.py` + `guardkit` (`lab/guard.json`) using *
 
 ## Roadmap
 
-Upcoming work (consent & AI usage notice layer, HTTPS upstream, MCP `2026-07-28` support, realistic evasion lab, and more) is tracked in [ROADMAP.md](ROADMAP.md). Completed milestones:
+Full milestone history and architecture decisions are tracked in [ROADMAP.md](ROADMAP.md). Completed milestones:
 
 - [x] **G1:** Layer-0 TLS termination (`rustls` + pre-handshake `ClientHello` capture) and FoxIO JA4 fingerprinting
 - [x] **G2:** O(1)-memory streaming HTML trap injection (`HtmlStreamInjector` + `StreamingTrapBody`)
@@ -347,6 +447,7 @@ Upcoming work (consent & AI usage notice layer, HTTPS upstream, MCP `2026-07-28`
 - [x] **Publisher Opt-Out, Consent & Compliance:** AIPREF `Content-Usage`, W3C TDMRep, RSL (`/.well-known/rsl.xml`), robots.txt Content Signals, accessible no-JS Dual-Channel Consent, and verifiable `/compliance/report` + `/consent/evidence`
 - [x] **Self-Hosted LLM Gateway & MCP OAuth 2.1:** `llm-gateway` preset for Ollama/vLLM (API keys, model allowlists, token quotas, prompt DLP `block`/`redact`, injection filter, SSE streaming) + MCP OAuth 2.1 Resource Server (RFC 9728/8707 + strict anti-token-passthrough)
 - [x] **JA4H, Memory-Hard PoW & Signed Threat Feeds:** FoxIO `JA4H` header-order fingerprinting, TLS/session-bound memory-hard PoW (`pow_memory_kib` + `pow_bind_tls`), Ed25519-signed hot-reloadable Threat Feeds (`POST /feed`), and `lab/eval_suite.py` adversarial/benign evaluation harness
+- [x] **Versioned Protocols, Policy-as-Data & Operator Tuning Loop:** explicit MCP (`2025-03-26`..`2026-07-28`) & RFC 9421 WBA revision adapters with official conformance test vectors, declarative `"policies"` rule engine (`policy_dsl.rs`), `guardkit replay-logs` & `guardkit explain`, rolling-window `fp_guard` circuit-breaker (`auto_shadow`), and optional zero-dep `--features ml-classifier` + `tools/train_classifier.py`
 
 ---
 
