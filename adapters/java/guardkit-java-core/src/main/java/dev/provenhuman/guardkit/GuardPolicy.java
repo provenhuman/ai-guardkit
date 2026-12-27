@@ -96,6 +96,9 @@ public final class GuardPolicy {
         if (rule.requireTlsBrowser() && !Boolean.TRUE.equals(ctx.tlsBrowser().orElse(null))) {
             return Decision.deny(403, "browser_tls_required");
         }
+        if (rule.requireVerifiedSession() && ctx.hasUnknown("session_unverified")) {
+            return Decision.deny(403, "verified_session_required");
+        }
         return Decision.allow();
     }
 

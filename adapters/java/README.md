@@ -102,6 +102,17 @@ public class ArticleController {
 }
 ```
 
+### Understanding `@RequireHuman` and `X-Guard-Unknowns`
+
+`@RequireHuman` is a **risk-threshold policy**, not a cryptographic proof of personhood. A proxy verdict of `allow` with `score = 0` means that no risk signals fired across the channels observed for that request. Inspect `guard.unknowns()` (`X-Guard-Unknowns`) when you need to distinguish observed low-risk sessions from unobserved channels:
+
+- `session_unverified`: no signed `guard_sid` cookie was present (network-only attribution; per-visitor behavioral history is not pooled across shared NAT IPs).
+- `js_unobserved`: no client JS telemetry beacon was observed for the session.
+- `timing_insufficient`: fewer than 6 request timestamps were observed for jitter analysis.
+- `tls_unterminated`: TLS was terminated upstream of GuardKit (no Layer-0 JA4).
+
+Missing observations never automatically raise the risk score. By default `requireVerifiedSession = false` so first-visit or cookie-less browsers are not falsely blocked; set `@RequireHuman(requireVerifiedSession = true)` on endpoints that explicitly require a verified session cookie.
+
 ---
 
 ## Authoritative Upstream Headers Contract

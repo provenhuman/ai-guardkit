@@ -251,6 +251,25 @@ public final class CoreTestSuite {
                 .build();
         check(!GuardPolicy.evaluateRequireHuman(localOnly, humanRule, cfg).isAllowed(),
                 "LOCAL source must never satisfy RequireHuman");
+
+        // Missing session cookie (session_unverified) must NOT be penalized by default
+        GuardContext unverifiedSession = GuardContext.builder()
+                .source(GuardContext.Source.PROXY)
+                .action("allow")
+                .score(0)
+                .tlsBrowser(true)
+                .unknowns(List.of("session_unverified", "js_unobserved", "timing_insufficient"))
+                .build();
+        check(GuardPolicy.evaluateRequireHuman(unverifiedSession, humanRule, cfg).isAllowed(),
+                "default RequireHuman allows low-risk request with session_unverified");
+
+        // Opt-in requireVerifiedSession=true rejects session_unverified explicitly
+        RequireHuman strictSessionRule = getAnnotation("strictSessionHumanEndpoint", RequireHuman.class);
+        GuardPolicy.Decision dUnver = GuardPolicy.evaluateRequireHuman(unverifiedSession, strictSessionRule, cfg);
+        check(!dUnver.isAllowed() && "verified_session_required".equals(dUnver.reason()),
+                "requireVerifiedSession=true must reject session_unverified");
+        check(GuardPolicy.evaluateRequireHuman(realHuman, strictSessionRule, cfg).isAllowed(),
+                "requireVerifiedSession=true allows verified session without session_unverified");
     }
 
     public static void testShadowModeRespectsObserveOnlyContract() {
@@ -375,6 +394,10 @@ public final class CoreTestSuite {
 
         @RequireHuman(maxScore = 35, requireTlsBrowser = true)
         void humanEndpoint() {
+        }
+
+        @RequireHuman(maxScore = 35, requireTlsBrowser = true, requireVerifiedSession = true)
+        void strictSessionHumanEndpoint() {
         }
     }
 }

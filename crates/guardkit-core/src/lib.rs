@@ -1092,6 +1092,7 @@ impl GuardCore {
         StatsSnapshot {
             requests_total: g.stats.requests_total,
             allowlisted_total: g.stats.allowlisted_total,
+            allow_unverified_session_total: g.stats.allow_unverified_session_total,
             actions: g.stats.actions.clone(),
             signals: g.stats.signals.clone(),
             pow_issued: g.stats.pow_issued,
@@ -1321,6 +1322,7 @@ impl GuardCore {
             "machine_headers_enforced": headers_enforced,
             "totals": {
                 "requests_total": snap.requests_total,
+                "allow_unverified_session_total": snap.allow_unverified_session_total,
                 "consent_granted": snap.consent_granted,
                 "consent_misrepresented": snap.consent_misrepresented,
                 "labyrinth_pages_served": snap.labyrinth_pages_served,
@@ -2307,6 +2309,9 @@ impl GuardCore {
             let mut g = self.lock();
             g.stats.requests_total += 1;
             *g.stats.actions.entry(action.to_string()).or_insert(0) += 1;
+            if !verified_session && (action == "allow" || action == "allow_with_notice") {
+                g.stats.allow_unverified_session_total += 1;
+            }
             for s in &sig {
                 *g.stats.signals.entry(s.name.to_string()).or_insert(0) += 1;
             }
@@ -3323,6 +3328,15 @@ mod tests {
             assert!(v.unknowns.contains(&"js_unobserved"));
         }
         assert!(core.peek_session(&ip_sid).is_none());
+        let snap_unver = core.stats_snapshot();
+        assert_eq!(snap_unver.allow_unverified_session_total, 8);
+        assert!(snap_unver
+            .to_prometheus()
+            .contains("guardkit_allow_unverified_session_total 8"));
+        assert_eq!(
+            core.compliance_report(10)["totals"]["allow_unverified_session_total"],
+            8
+        );
 
         // 2) Positive control: one profile WITH a valid signed `guard_sid` cookie DOES retain
         //    its own individual history and emits no `session_unverified` unknown.
@@ -3350,5 +3364,7 @@ mod tests {
         assert!(v_pos.session_id.starts_with("ck:"));
         assert!(v_pos.signals.iter().any(|s| s.name == "nav_velocity_linear"));
         assert!(!v_pos.unknowns.contains(&"session_unverified"));
+        // Verified session requests must NOT increment allow_unverified_session_total
+        assert_eq!(core.stats_snapshot().allow_unverified_session_total, 8);
     }
 }

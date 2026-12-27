@@ -8,6 +8,7 @@ use serde::Serialize;
 pub struct Stats {
     pub requests_total: u64,
     pub allowlisted_total: u64,
+    pub allow_unverified_session_total: u64,
     pub actions: HashMap<String, u64>,
     pub signals: HashMap<String, u64>,
     pub pow_issued: u64,
@@ -39,6 +40,7 @@ pub struct Stats {
 pub struct StatsSnapshot {
     pub requests_total: u64,
     pub allowlisted_total: u64,
+    pub allow_unverified_session_total: u64,
     pub actions: HashMap<String, u64>,
     pub signals: HashMap<String, u64>,
     pub pow_issued: u64,
@@ -81,6 +83,17 @@ impl StatsSnapshot {
         let _ = writeln!(out, "# HELP guardkit_allowlisted_total Requests bypassed via allowlist.");
         let _ = writeln!(out, "# TYPE guardkit_allowlisted_total counter");
         let _ = writeln!(out, "guardkit_allowlisted_total {}", self.allowlisted_total);
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_allow_unverified_session_total Requests allowed with no triggered risk signals while session_unverified (no verified session cookie)."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_allow_unverified_session_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_allow_unverified_session_total {}",
+            self.allow_unverified_session_total
+        );
 
         let _ = writeln!(out, "# HELP guardkit_actions_total Verdicts by action.");
         let _ = writeln!(out, "# TYPE guardkit_actions_total counter");
