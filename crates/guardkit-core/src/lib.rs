@@ -1093,6 +1093,10 @@ impl GuardCore {
             requests_total: g.stats.requests_total,
             allowlisted_total: g.stats.allowlisted_total,
             allow_unverified_session_total: g.stats.allow_unverified_session_total,
+            js_beacons_received: g.stats.js_beacons_received,
+            js_measurements_received: g.stats.js_measurements_received,
+            js_measurements_bound: g.stats.js_measurements_bound,
+            js_measurements_unbound: g.stats.js_measurements_unbound,
             actions: g.stats.actions.clone(),
             signals: g.stats.signals.clone(),
             pow_issued: g.stats.pow_issued,
@@ -1615,7 +1619,24 @@ impl GuardCore {
             .unwrap_or(false);
 
         let has_measured_telemetry = telemetry.is_some_and(BeaconTelemetry::has_measurements);
-        if Self::is_verified_session(sid) {
+        let sid_verified = Self::is_verified_session(sid);
+        let has_verified_cross_origin = cross_origins
+            .iter()
+            .any(|(orig, _)| Self::is_verified_session(orig));
+        let bound_to_verified_session = sid_verified || has_verified_cross_origin;
+        {
+            let mut g = self.lock();
+            g.stats.js_beacons_received += 1;
+            if has_measured_telemetry {
+                g.stats.js_measurements_received += 1;
+                if bound_to_verified_session {
+                    g.stats.js_measurements_bound += 1;
+                } else {
+                    g.stats.js_measurements_unbound += 1;
+                }
+            }
+        }
+        if sid_verified {
             self.sessions.with_session_mut(sid, now, &cfg.store, |st| {
                 st.js_beacon_seen = true;
                 if has_measured_telemetry {
@@ -3366,5 +3387,77 @@ mod tests {
         assert!(!v_pos.unknowns.contains(&"session_unverified"));
         // Verified session requests must NOT increment allow_unverified_session_total
         assert_eq!(core.stats_snapshot().allow_unverified_session_total, 8);
+    }
+
+    #[test]
+    fn js_beacon_metrics_separate_delivery_session_binding_and_signal_reuse() {
+        let core = GuardCore::new(None);
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US,en;q=0.9".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+
+        let wd = BeaconTelemetry {
+            webdriver: true,
+            client_elapsed_ms: Some(150),
+            raf_frames: Some(5),
+            ..Default::default()
+        };
+
+        // 1) Measured beacon without a verified session cookie (`ip:...`):
+        //    accepted & counted as received+unbound; subsequent requests remain js_unobserved
+        //    with score=0 (no risk escalation from missing session binding).
+        core.mark_beacon_with_telemetry("ip:deadbeef0001", &["tok-u".into()], Some(&wd));
+        for _ in 0..3 {
+            let v = core.inspect(Ctx {
+                headers: &h,
+                method: "GET",
+                ua: "Mozilla/5.0 Chrome/131.0",
+                ip: "198.51.100.77",
+                session: None,
+                ja3_browser: Some(true),
+                ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+                ja4h: None,
+                path: Some("/article"),
+            });
+            assert_eq!(v.score, 0);
+            assert!(v.unknowns.contains(&"js_unobserved"));
+            assert!(v.unknowns.contains(&"session_unverified"));
+        }
+
+        // 2) Empty beacon delivery (`None` / `{}`) increments beacons_received only
+        core.mark_beacon_with_telemetry("ck:empty1", &["tok-e".into()], Some(&BeaconTelemetry::default()));
+
+        // 3) Single measured beacon bound to a verified session (`ck:bound1`):
+        //    1 bound measurement is reused across 5 subsequent requests within session TTL,
+        //    so `signals["headless_js"] == 5` while `js_measurements_bound == 1`.
+        core.mark_beacon_with_telemetry("ck:bound1", &["tok-b".into()], Some(&wd));
+        for _ in 0..5 {
+            let v = core.inspect(Ctx {
+                headers: &h,
+                method: "GET",
+                ua: "Mozilla/5.0 Chrome/131.0",
+                ip: "198.51.100.77",
+                session: Some("ck:bound1"),
+                ja3_browser: Some(true),
+                ja4: Some("t13d1516h2_8daaf6152771_d8a2da3f94cd"),
+                ja4h: None,
+                path: Some("/article"),
+            });
+            assert!(v.signals.iter().any(|s| s.name == "headless_js"));
+            assert!(!v.unknowns.contains(&"js_unobserved"));
+        }
+
+        let snap = core.stats_snapshot();
+        assert_eq!(snap.js_beacons_received, 3);
+        assert_eq!(snap.js_measurements_received, 2);
+        assert_eq!(snap.js_measurements_unbound, 1);
+        assert_eq!(snap.js_measurements_bound, 1);
+        assert_eq!(snap.signals.get("headless_js").copied().unwrap_or(0), 5);
+
+        let prom = snap.to_prometheus();
+        assert!(prom.contains("guardkit_js_beacons_received_total 3"));
+        assert!(prom.contains("guardkit_js_measurements_total{binding=\"received\"} 2"));
+        assert!(prom.contains("guardkit_js_measurements_total{binding=\"bound\"} 1"));
+        assert!(prom.contains("guardkit_js_measurements_total{binding=\"unbound\"} 1"));
     }
 }

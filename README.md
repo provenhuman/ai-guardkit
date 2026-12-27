@@ -270,7 +270,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
 **Internal `--admin-listen` endpoints** (bind to `127.0.0.1` or a private network; protect with `--admin-token` or `GUARDKIT_ADMIN_TOKEN` via `Authorization: Bearer <token>` or `X-Admin-Token: <token>`):
 - `GET /healthz` — liveness check (`{"status":"ok"}`, exempt from auth by default for k8s probes)
 - `GET /readyz` — readiness check with active session, audit, and request counters (exempt from auth by default; configurable via `obs.auth_health_endpoints`)
-- `GET /stats` — JSON snapshot of request, action, signal, PoW, mandate, Web Bot Auth, paywall, MCP, labyrinth, watermark, audit, and top-20 JA4 counters
+- `GET /stats` — JSON snapshot of request, action, signal, `allow_unverified_session_total`, JS beacon/measurement binding (`js_beacons_received`, `js_measurements_received`, `js_measurements_bound`, `js_measurements_unbound`), PoW, mandate, Web Bot Auth, paywall, MCP, labyrinth, watermark, audit, and top-20 JA4 counters. *(Note: a bound JS measurement persists on its verified `guard_sid` session and is reused by subsequent requests within session TTL, so `signals.headless_js` counts per-request decisions rather than distinct beacon deliveries; unbound measurements from cookie-less clients are accepted with `204` without raising risk or pooling across shared IPs.)*
 - `GET /metrics` — Prometheus text exposition format (`guardkit_*`)
 - `GET /traces` — recent structured request traces with filters (`?limit=50&action=block&min_score=60&trace_id=...`)
 - `POST /reload` — hot-reload `Config` JSON live from request body or `--config PATH` without restarting

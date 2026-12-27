@@ -9,6 +9,10 @@ pub struct Stats {
     pub requests_total: u64,
     pub allowlisted_total: u64,
     pub allow_unverified_session_total: u64,
+    pub js_beacons_received: u64,
+    pub js_measurements_received: u64,
+    pub js_measurements_bound: u64,
+    pub js_measurements_unbound: u64,
     pub actions: HashMap<String, u64>,
     pub signals: HashMap<String, u64>,
     pub pow_issued: u64,
@@ -41,6 +45,10 @@ pub struct StatsSnapshot {
     pub requests_total: u64,
     pub allowlisted_total: u64,
     pub allow_unverified_session_total: u64,
+    pub js_beacons_received: u64,
+    pub js_measurements_received: u64,
+    pub js_measurements_bound: u64,
+    pub js_measurements_unbound: u64,
     pub actions: HashMap<String, u64>,
     pub signals: HashMap<String, u64>,
     pub pow_issued: u64,
@@ -93,6 +101,38 @@ impl StatsSnapshot {
             out,
             "guardkit_allow_unverified_session_total {}",
             self.allow_unverified_session_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_js_beacons_received_total Total JS beacon deliveries accepted (empty and measured payloads)."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_js_beacons_received_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_js_beacons_received_total {}",
+            self.js_beacons_received
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_js_measurements_total Accepted JS telemetry measurements by session binding (bound measurements persist on the verified session and are reused on subsequent requests within TTL; guardkit_signals_total counts per-request decisions, not distinct measurements)."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_js_measurements_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_js_measurements_total{{binding=\"received\"}} {}",
+            self.js_measurements_received
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_js_measurements_total{{binding=\"bound\"}} {}",
+            self.js_measurements_bound
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_js_measurements_total{{binding=\"unbound\"}} {}",
+            self.js_measurements_unbound
         );
 
         let _ = writeln!(out, "# HELP guardkit_actions_total Verdicts by action.");
