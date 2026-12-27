@@ -194,6 +194,24 @@ pub fn run_checks(cfg: &Config, input: &DoctorInput<'_>) -> Vec<DoctorCheck> {
         }
     }
 
+    // 5.5) Declarative Policy-as-Data validation
+    if !cfg.policies.is_empty() {
+        let errs = guardkit_core::policy_dsl::validate_policies(&cfg.policies);
+        if errs.is_empty() {
+            out.push(DoctorCheck {
+                level: CheckLevel::Pass,
+                code: "policies_valid",
+                message: format!("{} declarative policy rule(s) validated", cfg.policies.len()),
+            });
+        } else {
+            out.push(DoctorCheck {
+                level: CheckLevel::Fail,
+                code: "invalid_policy_rules",
+                message: format!("policy validation failed: {}", errs.join("; ")),
+            });
+        }
+    }
+
     // 6) Upstream direct-bypass hint
     if !input.upstream.contains("127.0.0.1")
         && !input.upstream.contains("localhost")

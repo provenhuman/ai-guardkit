@@ -20,6 +20,36 @@ const MAX_REPLAY_NONCES: usize = 8192;
 const MAX_KEYS_PER_DIRECTORY: usize = 32;
 const MAX_DYNAMIC_KEYS: usize = 2048;
 
+/// Supported RFC 9421 / Web Bot Auth draft revision profiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WebBotAuthRevision {
+    /// Core RFC 9421 HTTP Message Signatures (no `tag="web-bot-auth"` or `Signature-Agent` required).
+    Rfc9421Core,
+    /// Web Bot Auth draft v1: requires `tag="web-bot-auth"`, `Signature-Agent`, and `@authority`.
+    WebBotAuthV1,
+    /// Web Bot Auth draft v2: v1 plus explicit `created`, `expires`, and `nonce` anti-replay parameters.
+    WebBotAuthV2,
+}
+
+impl WebBotAuthRevision {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rfc9421-core" | "rfc9421" => Some(Self::Rfc9421Core),
+            "web-bot-auth-v1" | "draft-01" | "v1" => Some(Self::WebBotAuthV1),
+            "web-bot-auth-v2" | "draft-02" | "v2" => Some(Self::WebBotAuthV2),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rfc9421Core => "rfc9421-core",
+            Self::WebBotAuthV1 => "web-bot-auth-v1",
+            Self::WebBotAuthV2 => "web-bot-auth-v2",
+        }
+    }
+}
+
 /// Configuration for RFC 9421 Web Bot Auth verification.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -29,6 +59,8 @@ pub struct WebBotAuthCfg {
     pub clock_skew_s: u64,
     /// Require `@authority` to be covered in `Signature-Input` to prevent cross-host replay.
     pub require_authority_covered: bool,
+    /// Optional minimum Web Bot Auth draft revision (`"rfc9421-core"`, `"web-bot-auth-v1"`, `"web-bot-auth-v2"`).
+    pub min_revision: Option<String>,
     /// Pre-configured trusted bot operator keys.
     pub trusted_keys: Vec<WebBotKey>,
     /// Dynamically fetch & cache Ed25519 JWKS directories from `Signature-Agent` (SSRF-protected).
@@ -49,6 +81,7 @@ impl Default for WebBotAuthCfg {
             enabled: true,
             clock_skew_s: 300,
             require_authority_covered: true,
+            min_revision: None,
             trusted_keys: Vec::new(),
             auto_fetch_directories: false,
             allowed_agent_hosts: Vec::new(),
@@ -288,6 +321,40 @@ impl WebBotRegistry {
                 keyid: parsed_input.keyid,
                 reason: "authority_not_covered",
             };
+        }
+
+        // Enforce minimum Web Bot Auth draft revision requirements when configured
+        if let Some(min_rev) = cfg.min_revision.as_deref().and_then(WebBotAuthRevision::parse) {
+            if min_rev >= WebBotAuthRevision::WebBotAuthV1 {
+                let has_wba_tag = parsed_input
+                    .tag
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("web-bot-auth"));
+                let has_sig_agent = header_ci(req.headers, "signature-agent")
+                    .and_then(parse_signature_agent_url)
+                    .is_some();
+                let has_auth = parsed_input.components.iter().any(|c| c == "@authority");
+                if !has_wba_tag || !has_sig_agent || !has_auth {
+                    return WebBotOutcome::Rejected {
+                        keyid: parsed_input.keyid,
+                        reason: "wba_revision_requirements_unmet",
+                    };
+                }
+            }
+            if min_rev >= WebBotAuthRevision::WebBotAuthV2 {
+                let has_v2_params = parsed_input.created.is_some()
+                    && parsed_input.expires.is_some()
+                    && parsed_input
+                        .nonce
+                        .as_deref()
+                        .is_some_and(|n| !n.trim().is_empty());
+                if !has_v2_params {
+                    return WebBotOutcome::Rejected {
+                        keyid: parsed_input.keyid,
+                        reason: "wba_revision_requirements_unmet",
+                    };
+                }
+            }
         }
 
         if let Some(ref alg) = parsed_input.alg {

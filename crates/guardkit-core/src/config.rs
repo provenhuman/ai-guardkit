@@ -3,8 +3,8 @@
 use serde::Deserialize;
 
 use crate::{
-    allowlist, consent, ja4, labyrinth, llm, mandate, mcp, obs, paywall, random_hex, ratelimit,
-    threat_feed, web_bot_auth,
+    allowlist, classifier, consent, ja4, labyrinth, llm, mandate, mcp, obs, paywall, policy_dsl,
+    random_hex, ratelimit, threat_feed, web_bot_auth,
 };
 
 pub const DEFAULT_WATERMARK_SECRET: &str = "guardkit-default-wm-key";
@@ -51,6 +51,12 @@ pub struct Config {
     pub consent: consent::ConsentCfg,
     pub rate_limit: ratelimit::RateLimitCfg,
     pub threat_feed: threat_feed::ThreatFeedCfg,
+    /// Declarative Policy-as-Data rules evaluated after base scoring (hot-reloadable via `POST /reload`).
+    #[serde(default)]
+    pub policies: Vec<policy_dsl::PolicyRule>,
+    /// Optional local behavioral classifier config (active when compiled with `--features ml-classifier`).
+    #[serde(default)]
+    pub classifier: classifier::ClassifierCfg,
 }
 fn default_mode() -> String {
     "enforce".into()
@@ -370,6 +376,8 @@ impl Default for Config {
             consent: consent::ConsentCfg::default(),
             rate_limit: ratelimit::RateLimitCfg::default(),
             threat_feed: threat_feed::ThreatFeedCfg::default(),
+            policies: Vec::new(),
+            classifier: classifier::ClassifierCfg::default(),
         }
     }
 }

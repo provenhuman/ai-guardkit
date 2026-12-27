@@ -3,6 +3,7 @@
 //! allow|warn|tarpit|challenge|trap|block. Traps injected by adapters.
 
 pub mod allowlist;
+pub mod classifier;
 pub mod config;
 pub mod consent;
 pub mod ja4;
@@ -14,6 +15,7 @@ pub mod mcp;
 pub mod mcp_oauth;
 pub mod obs;
 pub mod paywall;
+pub mod policy_dsl;
 pub mod ratelimit;
 pub mod stats;
 pub mod store;
@@ -364,6 +366,20 @@ pub struct Ctx<'a> {
     pub path: Option<&'a str>,
 }
 
+#[cfg(feature = "ml-classifier")]
+fn load_classifier_model(cfg: &classifier::ClassifierCfg) -> classifier::BehavioralModel {
+    if let Some(ref p) = cfg.model_path {
+        if let Ok(raw) = std::fs::read_to_string(p) {
+            if let Ok(m) = serde_json::from_str::<classifier::BehavioralModel>(&raw) {
+                if m.validate().is_ok() {
+                    return m;
+                }
+            }
+        }
+    }
+    classifier::BehavioralModel::builtin_default()
+}
+
 /// Shared guard core. Internally holds `Arc<RwLock<Arc<Config>>>` (for live hot-reload)
 /// plus synchronized stores, so `GuardCore` itself is cheaply `Clone + Send + Sync`.
 #[derive(Clone)]
@@ -380,6 +396,8 @@ pub struct GuardCore {
     pub traces: Arc<Mutex<obs::TraceBuffer>>,
     pub rate_limiter: Arc<ratelimit::RateLimiter>,
     pub threat_feed: Arc<RwLock<threat_feed::ThreatFeedStore>>,
+    #[cfg(feature = "ml-classifier")]
+    classifier_model: Arc<RwLock<classifier::BehavioralModel>>,
 }
 
 impl GuardCore {
@@ -400,6 +418,8 @@ impl GuardCore {
                 }
             }
         }
+        #[cfg(feature = "ml-classifier")]
+        let ml_model = load_classifier_model(&c.classifier);
         Self {
             cfg: Arc::new(RwLock::new(Arc::new(c))),
             store: Arc::new(Mutex::new(Store::default())),
@@ -413,6 +433,8 @@ impl GuardCore {
             traces: Arc::new(Mutex::new(obs::TraceBuffer::new(max_traces))),
             rate_limiter: Arc::new(ratelimit::RateLimiter::new()),
             threat_feed: Arc::new(RwLock::new(tf_store)),
+            #[cfg(feature = "ml-classifier")]
+            classifier_model: Arc::new(RwLock::new(ml_model)),
         }
     }
 
@@ -515,6 +537,14 @@ impl GuardCore {
                         .load_signed(signed, &new_cfg.threat_feed);
                 }
             }
+        }
+        #[cfg(feature = "ml-classifier")]
+        {
+            let loaded = load_classifier_model(&new_cfg.classifier);
+            *self
+                .classifier_model
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = loaded;
         }
         let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
         *guard = Arc::new(new_cfg);
@@ -709,8 +739,33 @@ impl GuardCore {
         mcp_method_hdr: Option<&str>,
         mcp_name_hdr: Option<&str>,
     ) -> mcp::McpRequestOutcome {
+        self.inspect_mcp_request_with_version(
+            path,
+            body,
+            sid,
+            client_ip,
+            verified_agent,
+            mcp_method_hdr,
+            mcp_name_hdr,
+            None,
+        )
+    }
+
+    /// Inspect an inbound MCP JSON-RPC 2.0 request including `MCP-Protocol-Version` validation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_mcp_request_with_version(
+        &self,
+        path: &str,
+        body: &[u8],
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+        mcp_method_hdr: Option<&str>,
+        mcp_name_hdr: Option<&str>,
+        protocol_version_hdr: Option<&str>,
+    ) -> mcp::McpRequestOutcome {
         let cfg = self.config();
-        let out = self.lock_mcp().inspect_request_with_context(
+        let out = self.lock_mcp().inspect_request_with_version(
             &cfg.mcp,
             body,
             sid,
@@ -718,6 +773,7 @@ impl GuardCore {
             verified_agent,
             mcp_method_hdr,
             mcp_name_hdr,
+            protocol_version_hdr,
         );
         match &out {
             mcp::McpRequestOutcome::Allow {
@@ -2322,8 +2378,114 @@ impl GuardCore {
             unknowns.push("consent_order_ambiguous");
         }
 
-        let score = sig.iter().map(|s| s.weight).sum::<u32>().min(100);
-        let (action, action_reason) = self.action_for_with_reason(score, &sid);
+        // Optional local behavioral classifier (`--features ml-classifier`):
+        // strictly respects unobserved channels (`None`) and never increases score when
+        // observed_count < min_observed_features.
+        #[cfg(feature = "ml-classifier")]
+        if cfg.classifier.enabled {
+            let feats = classifier::BehavioralFeatures {
+                tls_non_browser: ctx.ja3_browser.map(|b| if b { 0.0 } else { 1.0 }),
+                ua_automated: Some(if UA_PATTERNS.iter().any(|p| ua.contains(p)) {
+                    1.0
+                } else {
+                    0.0
+                }),
+                missing_accept_lang: Some(
+                    if ctx
+                        .headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("accept-language"))
+                    {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                ),
+                missing_sec_fetch: if ctx.method.eq_ignore_ascii_case("GET") {
+                    Some(if has_sec { 0.0 } else { 1.0 })
+                } else {
+                    None
+                },
+                timing_regularity: if verified_session && ts_len >= 6 {
+                    Some(if uniform_jitter_tripped { 1.0 } else { 0.0 })
+                } else {
+                    None
+                },
+                nav_velocity_ratio: if verified_session && track_nav {
+                    Some(if nav_velocity_tripped { 1.0 } else { 0.0 })
+                } else {
+                    None
+                },
+                js_automated: if verified_session && js_observed {
+                    Some(if automated_js { 1.0 } else { 0.0 })
+                } else {
+                    None
+                },
+                js_clock_skew: if verified_session && js_observed {
+                    Some(if clock_skew_js { 1.0 } else { 0.0 })
+                } else {
+                    None
+                },
+            };
+            let model = self
+                .classifier_model
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            match model.evaluate(&feats, &cfg.classifier) {
+                classifier::ClassifierOutcome::InsufficientFeatures { .. } => {
+                    unknowns.push("classifier_insufficient_features");
+                }
+                classifier::ClassifierOutcome::Scored { weight, .. } if weight > 0 => {
+                    sig.push(Signal {
+                        name: "ml_behavioral_score",
+                        weight,
+                    });
+                }
+                classifier::ClassifierOutcome::Scored { .. } => {}
+            }
+        }
+
+        let mut score = sig.iter().map(|s| s.weight).sum::<u32>().min(100);
+        let (mut action, mut action_reason) = self.action_for_with_reason(score, &sid);
+
+        // Declarative Policy-as-Data rules (`guard.json` `"policies": [...]`)
+        if !cfg.policies.is_empty() {
+            let sig_slice: Vec<&'static str> = sig.iter().map(|s| s.name).collect();
+            let pol_out = policy_dsl::evaluate_policies(
+                &cfg.policies,
+                &policy_dsl::PolicyInput {
+                    path: ctx.path.unwrap_or("/"),
+                    method: ctx.method,
+                    ua: ctx.ua,
+                    ip: ctx.ip,
+                    ja4: ctx.ja4,
+                    ja4h: ctx.ja4h,
+                    tls_browser: ctx.ja3_browser,
+                    headers: ctx.headers,
+                    score,
+                    action,
+                    signals: &sig_slice,
+                    unknowns: &unknowns,
+                    session_verified: verified_session,
+                },
+            );
+            if !pol_out.matched_rules.is_empty() {
+                let score_changed = pol_out.score != score;
+                score = pol_out.score;
+                if let Some(ov) = pol_out.action_override {
+                    action = ov;
+                    action_reason = Some("policy_rule");
+                } else if score_changed {
+                    let (re_act, re_reason) = self.action_for_with_reason(score, &sid);
+                    action = re_act;
+                    action_reason = re_reason.or(Some("policy_rule"));
+                }
+                sig.push(Signal {
+                    name: "policy_rule",
+                    weight: 0,
+                });
+            }
+        }
 
         let sig_names: Vec<String> = sig.iter().map(|s| s.name.to_string()).collect();
         {
@@ -3459,5 +3621,114 @@ mod tests {
         assert!(prom.contains("guardkit_js_measurements_total{binding=\"received\"} 2"));
         assert!(prom.contains("guardkit_js_measurements_total{binding=\"bound\"} 1"));
         assert!(prom.contains("guardkit_js_measurements_total{binding=\"unbound\"} 1"));
+    }
+
+    #[test]
+    fn declarative_policies_apply_in_inspect_and_hot_reload() {
+        let cfg_json = r#"{
+            "policies": [
+                {
+                    "id": "block-staging-non-browser",
+                    "priority": 10,
+                    "when": {
+                        "all": [
+                            { "field": "path", "op": "prefix", "value": "/staging/" },
+                            { "field": "tls_browser", "op": "eq", "value": false }
+                        ]
+                    },
+                    "then": { "action": "block", "reason": "staging_bot_block", "stop": true }
+                }
+            ]
+        }"#;
+        let cfg = Config::try_from_json(cfg_json).unwrap();
+        let core = GuardCore::new(Some(cfg));
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+
+        // Base score is only 15 (ja4_mismatch), which would normally be `allow`,
+        // but the declarative policy upgrades `/staging/*` + non-browser TLS to `block`.
+        let v = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "198.51.100.5",
+            session: Some("ck:pol1"),
+            ja3_browser: Some(false),
+            ja4: Some("t13d1516h2_nonbrowser_ja4"),
+            ja4h: None,
+            path: Some("/staging/app"),
+        });
+        assert_eq!(v.action, "block");
+        assert!(v.signals.iter().any(|s| s.name == "policy_rule"));
+
+        // Hot-reload empty policies -> request falls back to normal score=15 (`allow`)
+        core.reload_config(Config::default());
+        let v2 = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "198.51.100.5",
+            session: Some("ck:pol1"),
+            ja3_browser: Some(false),
+            ja4: Some("t13d1516h2_nonbrowser_ja4"),
+            ja4h: None,
+            path: Some("/staging/app"),
+        });
+        assert_eq!(v2.action, "allow");
+    }
+
+    #[cfg(feature = "ml-classifier")]
+    #[test]
+    fn ml_classifier_feature_integrates_with_inspect_and_respects_missingness() {
+        let mut cfg = Config::default();
+        cfg.classifier.enabled = true;
+        cfg.classifier.min_observed_features = 5;
+        cfg.classifier.threshold = 0.70;
+        cfg.classifier.max_weight = 20;
+        let core = GuardCore::new(Some(cfg));
+
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+
+        // 1) HTTP without TLS/JS/timing (only 3 observed features < 5): emits insufficient unknown, no score bump
+        let v_sparse = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "198.51.100.9",
+            session: None,
+            ja3_browser: None,
+            ja4: None,
+            ja4h: None,
+            path: Some("/"),
+        });
+        assert_eq!(v_sparse.score, 0);
+        assert!(v_sparse.unknowns.contains(&"classifier_insufficient_features"));
+        assert!(!v_sparse.signals.iter().any(|s| s.name == "ml_behavioral_score"));
+
+        // 2) Full observed automated session -> classifier adds bounded `ml_behavioral_score`
+        let wd = BeaconTelemetry {
+            webdriver: true,
+            client_elapsed_ms: Some(300),
+            raf_frames: Some(0),
+            ..Default::default()
+        };
+        core.mark_beacon_with_telemetry("ck:ml1", &["t1".into()], Some(&wd));
+        let h_empty = HashMap::new();
+        let v_bot = core.inspect(Ctx {
+            headers: &h_empty,
+            method: "GET",
+            ua: "curl/8.5.0",
+            ip: "198.51.100.9",
+            session: Some("ck:ml1"),
+            ja3_browser: Some(false),
+            ja4: Some("t13d1516h2_nonbrowser_ja4"),
+            ja4h: None,
+            path: Some("/article"),
+        });
+        assert!(v_bot.signals.iter().any(|s| s.name == "ml_behavioral_score"));
+        assert!(!v_bot.unknowns.contains(&"classifier_insufficient_features"));
     }
 }

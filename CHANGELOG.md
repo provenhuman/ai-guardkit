@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Versioned protocol adapters & conformance test vectors:** `McpProtocolVersion` (`2025-03-26`..`2026-07-28`, `mcp.allowed_protocol_versions`), `WebBotAuthRevision` (`rfc9421-core`, `web-bot-auth-v1`, `web-bot-auth-v2`, `web_bot_auth.min_revision`), and official protocol conformance tests in `crates/guardkit-core/tests/conformance_vectors.rs` (IETF RFC 8037 Appendix A.3 / RFC 7638 Ed25519 JWK thumbprints, RFC 9421, MCP, FoxIO JA4H, AIPREF/TDMRep/RSL).
+- **Declarative Policy-as-Data engine (`policy_dsl.rs`):** zero-dependency, depth-bounded `"policies"` rule list in `guard.json` supporting `all`/`any`/`not` predicates over `path`, `method`, `ua`, `ip` (CIDR), `ja4`, `ja4h`, `tls_browser`, `score`, `action`, `session_verified`, `signal`, `unknown`, and `header:<name>`, hot-reloadable via `POST /reload` and validated by `guardkit doctor`.
+- **Optional local behavioral classifier (`--features ml-classifier`, `classifier.rs`):** zero-dependency logistic & 2-layer MLP JSON model inference with explicit feature missingness mask, `min_observed_features` guard (emitting `classifier_insufficient_features` in `unknowns` without raising risk), and bounded score contribution. Default builds remain minimal.
+- **Observability:** separate `allow_unverified_session_total` and JS beacon delivery vs. session-binding counters (`js_beacons_received`, `js_measurements_received`, `js_measurements_bound`, `js_measurements_unbound`).
+
 ## [0.3.3] - 2026-12-27
 
 ### Fixed

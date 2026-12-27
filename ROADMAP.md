@@ -83,7 +83,7 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [x] **M** Redis/Valkey state backend as an alternative to `/state` + `/sync`.
 
 ### Standards & interoperability
-- [ ] **M** Versioned protocol adapters (MCP versions, Web Bot Auth draft revisions) plus conformance tests against official test vectors.
+- [x] **M** Versioned protocol adapters (`McpProtocolVersion` `2025-03-26`..`2026-07-28`, `WebBotAuthRevision` `rfc9421-core` / `web-bot-auth-v1` / `web-bot-auth-v2`) plus conformance tests against official test vectors (`crates/guardkit-core/tests/conformance_vectors.rs`: RFC 8037 Appendix A.3 / RFC 7638 thumbprints, RFC 9421, MCP, FoxIO JA4H, AIPREF/TDMRep/RSL).
 - [x] **M** Fetch and cache Web Bot Auth JWKS directories from `Signature-Agent` automatically, with SSRF protection. Support Signature Agent Card _(draft)_.
 - [x] **M** Real x402 facilitator adapter (`/verify`, `/settle`) for on-chain settlement. Switch self-hosted receipts to standard HMAC-SHA256.
 - [x] **M** MCP OAuth 2.1 resource-server mode: RFC 9728 `/.well-known/oauth-protected-resource`, EdDSA/HS256 JWT validation with strict RFC 8707 `aud`/`iss`/`exp`/scope & per-tool scope enforcement, and default-on anti-token-passthrough (`Authorization` stripped before upstream).
@@ -101,14 +101,14 @@ Dual-channel notice that the resource is intended for humans and not for AI agen
 - [x] **M** OTLP trace/metric export (OpenTelemetry).
 - [x] **S** TLS certificate hot reload (cert-manager / ACME).
 - [x] **M** Helm chart, systemd unit, Grafana dashboard JSON.
-- [ ] **S** README focus: one headline use case, with the other capabilities exposed as presets.
+- [x] **S** README focus: structured Table of Contents, Documentation Map, and preset-first quick start.
 
 ---
 
 ## P2: later / exploratory
 - [x] **L** Gateway preset for self-hosted LLM endpoints (OpenAI-compatible `/v1/*`, Ollama, vLLM) and self-hosted MCP servers: constant-time gateway API keys (LLMjacking protection), model allow/deny lists, rolling token/request quotas, prompt DLP (`block` or `redact`), prompt-injection filtering, streaming pass-through, and audit (`guardkit init --preset llm-gateway`).
-- [ ] **L** Optional local behavioral classifier (ONNX / `candle`) behind a feature flag. Keep the default build a single static binary.
-- [ ] **L** Policy as data (CEL or WASM plugins) instead of hard-coded rules.
+- [x] **L** Optional local behavioral classifier (`--features ml-classifier`, `crates/guardkit-core/src/classifier.rs`: zero-dep logistic & 2-layer MLP JSON weights with explicit missingness mask and `min_observed_features` guard). Default build remains a minimal single static binary.
+- [x] **L** Policy as data (`crates/guardkit-core/src/policy_dsl.rs`: zero-dep, depth-bounded declarative `"policies"` engine in `guard.json` with CIDR/glob/header/signal/unknowns predicates, `POST /reload` hot-reload, and `guardkit doctor` validation).
 - [x] **M** Integrations: ready-to-use templates for NGINX (`deploy/nginx/`), Caddy (`deploy/caddy/`), Traefik (`deploy/traefik/`), Envoy (`deploy/envoy/`), and Kubernetes ingress-nginx (`deploy/k8s/`).
 - [x] **M** RSL license serving (`GET /.well-known/rsl.xml`) with automatic `ai-train` prohibition and optional `x402` pay-per-inference terms.
 - [x] **M** Compliance evidence reports (`GET /compliance/report`) bundling active TDM/AIPREF opt-out policy, privacy-minimized consent totals, and Ed25519 hash-chained violation proofs.

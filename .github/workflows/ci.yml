@@ -27,6 +27,9 @@ jobs:
       - name: Run full workspace tests (unit + integration + proxy/TLS e2e)
         run: cargo test --workspace --locked
 
+      - name: Test optional ml-classifier feature (--all-features)
+        run: cargo test --workspace --all-features --locked
+
       - name: Check HTTP-only build (--no-default-features)
         run: cargo check -p guardkit-proxy --no-default-features --locked
 

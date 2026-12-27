@@ -47,6 +47,48 @@ const INVISIBLE_CHARS: &[char] = &[
     '\u{FEFF}', // BOM / ZWNBSP
 ];
 
+/// Supported Model Context Protocol (MCP) specification revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum McpProtocolVersion {
+    /// Streamable HTTP transport introduced (`2025-03-26`).
+    V2025_03_26,
+    /// OAuth 2.1 Resource Server (RFC 9728 / RFC 8707) + `MCP-Protocol-Version` header (`2025-06-18`).
+    V2025_06_18,
+    /// Updated authorization & tool-metadata clarifications (`2025-11-25`).
+    V2025_11_25,
+    /// Stateless Streamable HTTP + `Mcp-Method`/`Mcp-Name` transport headers (`2026-07-28`).
+    V2026_07_28,
+}
+
+impl McpProtocolVersion {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "2025-03-26" => Some(Self::V2025_03_26),
+            "2025-06-18" => Some(Self::V2025_06_18),
+            "2025-11-25" => Some(Self::V2025_11_25),
+            "2026-07-28" => Some(Self::V2026_07_28),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::V2025_03_26 => "2025-03-26",
+            Self::V2025_06_18 => "2025-06-18",
+            Self::V2025_11_25 => "2025-11-25",
+            Self::V2026_07_28 => "2026-07-28",
+        }
+    }
+
+    pub fn supports_oauth21(&self) -> bool {
+        *self >= Self::V2025_06_18
+    }
+
+    pub fn supports_mcp_transport_headers(&self) -> bool {
+        *self >= Self::V2026_07_28
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct McpCfg {
@@ -54,6 +96,10 @@ pub struct McpCfg {
     pub enabled: bool,
     /// HTTP paths treated as MCP Streamable HTTP endpoints (default: `/mcp`, `/mcp/*`).
     pub paths: Vec<String>,
+    /// Optional allowlist of MCP protocol versions (e.g. `["2025-06-18", "2025-11-25", "2026-07-28"]`).
+    /// When non-empty, requests declaring an unlisted `MCP-Protocol-Version` header or `initialize`
+    /// `params.protocolVersion` are rejected with `mcp_unsupported_protocol_version`.
+    pub allowed_protocol_versions: Vec<String>,
     /// If non-empty, ONLY these tool names may be called via `tools/call`.
     pub allowed_tools: Vec<String>,
     /// Tool names that are always denied.
@@ -84,6 +130,7 @@ impl Default for McpCfg {
         Self {
             enabled: false,
             paths: vec!["/mcp".into(), "/mcp/*".into()],
+            allowed_protocol_versions: Vec::new(),
             allowed_tools: Vec::new(),
             denied_tools: Vec::new(),
             require_verified_agent: false,
@@ -200,6 +247,32 @@ impl McpInspector {
         mcp_method_hdr: Option<&str>,
         mcp_name_hdr: Option<&str>,
     ) -> McpRequestOutcome {
+        self.inspect_request_with_version(
+            cfg,
+            body,
+            sid,
+            client_ip,
+            verified_agent,
+            mcp_method_hdr,
+            mcp_name_hdr,
+            None,
+        )
+    }
+
+    /// Inspect an inbound MCP JSON-RPC 2.0 request with protocol version validation
+    /// (`MCP-Protocol-Version` header and `initialize` `params.protocolVersion`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_request_with_version(
+        &mut self,
+        cfg: &McpCfg,
+        body: &[u8],
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+        mcp_method_hdr: Option<&str>,
+        mcp_name_hdr: Option<&str>,
+        protocol_version_hdr: Option<&str>,
+    ) -> McpRequestOutcome {
         let parsed: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
             Err(_) => {
@@ -224,6 +297,38 @@ impl McpInspector {
                 }
             }
         };
+
+        // Versioned MCP protocol adapter check (`MCP-Protocol-Version` header or `initialize` body)
+        if !cfg.allowed_protocol_versions.is_empty() {
+            let declared_ver = protocol_version_hdr
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if rpc_method == "initialize" {
+                        parsed
+                            .get("params")
+                            .and_then(|p| p.get("protocolVersion"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    }
+                });
+            let allowed = declared_ver.is_some_and(|v| {
+                cfg.allowed_protocol_versions
+                    .iter()
+                    .any(|allow| allow.trim() == v)
+            });
+            if !allowed {
+                return McpRequestOutcome::Block {
+                    rpc_id,
+                    tool_name: None,
+                    reason: "mcp_unsupported_protocol_version",
+                    quota_exceeded: false,
+                };
+            }
+        }
 
         // MCP 2026-07-28 header/body smuggling defense: Mcp-Method must match JSON-RPC method
         if cfg.enforce_header_consistency {

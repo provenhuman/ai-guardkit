@@ -56,6 +56,10 @@ pub(crate) async fn handle_mcp_request(
         .get("mcp-method")
         .and_then(|v| v.to_str().ok());
     let mcp_name_hdr = parts.headers.get("mcp-name").and_then(|v| v.to_str().ok());
+    let mcp_version_hdr = parts
+        .headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok());
 
     // MCP OAuth 2.1 Resource Server verification (RFC 9728 / RFC 8707 audience & scope enforcement)
     let mut oauth_principal: Option<guardkit_core::mcp_oauth::OAuthPrincipal> = None;
@@ -129,7 +133,7 @@ pub(crate) async fn handle_mcp_request(
         .or_else(|| oauth_principal.as_ref().map(|p| p.agent_label()));
     let effective_agent = effective_agent_owned.as_deref();
 
-    let (rpc_method, rpc_id, tool_name) = match h.core.inspect_mcp_request_ex(
+    let (rpc_method, rpc_id, tool_name) = match h.core.inspect_mcp_request_with_version(
         &path,
         &req_bytes,
         &verdict.session_id,
@@ -137,6 +141,7 @@ pub(crate) async fn handle_mcp_request(
         effective_agent,
         mcp_method_hdr,
         mcp_name_hdr,
+        mcp_version_hdr,
     ) {
         guardkit_core::mcp::McpRequestOutcome::Allow {
             rpc_method,
