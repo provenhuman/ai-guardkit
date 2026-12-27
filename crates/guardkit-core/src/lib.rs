@@ -1900,9 +1900,11 @@ impl GuardCore {
                 }
                 if has_env_telemetry {
                     st.js_env_seen = true;
+                    st.last_js_env_measurement_s = st.last_js_env_measurement_s.max(now);
                 }
                 if has_clock_telemetry {
                     st.js_clock_seen = true;
+                    st.last_js_clock_measurement_s = st.last_js_clock_measurement_s.max(now);
                 }
                 for t in tokens {
                     if !t.is_empty() && !st.beacons.iter().any(|b| b == t) {
@@ -1942,9 +1944,11 @@ impl GuardCore {
                 }
                 if has_env_telemetry {
                     st.js_env_seen = true;
+                    st.last_js_env_measurement_s = st.last_js_env_measurement_s.max(now);
                 }
                 if has_clock_telemetry {
                     st.js_clock_seen = true;
+                    st.last_js_clock_measurement_s = st.last_js_clock_measurement_s.max(now);
                 }
                 if !st.beacons.iter().any(|b| b == &tok) {
                     push_bounded(&mut st.beacons, tok, MAX_TOKENS_PER_SESSION);
@@ -4147,8 +4151,27 @@ mod tests {
         assert!(sess.js_clock_seen);
         assert!(!sess.js_env_seen);
         assert!(sess.last_js_measurement_s > 0);
+        assert!(sess.last_js_clock_measurement_s > 0);
+        assert_eq!(sess.last_js_env_measurement_s, 0);
         assert_eq!(sess.js_measurement_count, 1);
         assert_eq!(sess.history_epoch, 1);
+
+        // Partial update control: env measured at t0 (simulated earlier timestamp), then clock-only
+        // update must preserve env timestamp without overwriting it.
+        core.sessions.with_existing_mut("ck:jssep", |st| {
+            st.js_env_seen = true;
+            st.last_js_env_measurement_s = 1_700_000_000;
+        });
+        core.mark_beacon_with_telemetry("ck:jssep", &["tok2".into()], Some(&clock_only));
+        let sess_after = core.sessions.get_cloned("ck:jssep").unwrap();
+        assert_eq!(sess_after.last_js_env_measurement_s, 1_700_000_000);
+        assert!(sess_after.last_js_clock_measurement_s > 1_700_000_000);
+        assert_eq!(sess_after.js_measurement_count, 2);
+        // Reset env back to unobserved for the inspect check below
+        core.sessions.with_existing_mut("ck:jssep", |st| {
+            st.js_env_seen = false;
+            st.last_js_env_measurement_s = 0;
+        });
 
         let mut h = HashMap::new();
         h.insert("accept-language".into(), "en-US".into());

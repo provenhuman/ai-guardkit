@@ -37,7 +37,9 @@ pub struct Session {
     pub js_telemetry_seen: bool,    // true only when structured JS BeaconTelemetry measurements were received
     pub js_env_seen: bool,          // true only when JS environment fields (wd/hl/pl/zs) were explicitly measured
     pub js_clock_seen: bool,        // true only when JS clock/rAF fields (el/rf) were explicitly measured
-    pub last_js_measurement_s: u64, // unix seconds of the latest JS measurement bound to this session
+    pub last_js_measurement_s: u64, // unix seconds of the latest JS measurement (either env or clock)
+    pub last_js_env_measurement_s: u64,   // unix seconds of the latest JS environment measurement
+    pub last_js_clock_measurement_s: u64, // unix seconds of the latest JS clock/rAF measurement
     pub js_measurement_count: u32,  // total bound JS measurements observed in this session history
     pub history_epoch: u64,         // monotonic history generation (starts at 1 for fresh in-memory session; increments on sync/reset)
     pub last_bot_evidence_s: u64,   // unix seconds of latest hard bot-only evidence (labyrinth/webdriver/cross-surface)
@@ -252,6 +254,10 @@ impl ShardedSessions {
                 cur.js_clock_seen |= incoming.js_clock_seen;
                 cur.last_js_measurement_s =
                     cur.last_js_measurement_s.max(incoming.last_js_measurement_s);
+                cur.last_js_env_measurement_s =
+                    cur.last_js_env_measurement_s.max(incoming.last_js_env_measurement_s);
+                cur.last_js_clock_measurement_s =
+                    cur.last_js_clock_measurement_s.max(incoming.last_js_clock_measurement_s);
                 cur.js_measurement_count =
                     cur.js_measurement_count.max(incoming.js_measurement_count);
                 cur.history_epoch = cur.history_epoch.max(incoming.history_epoch).max(1);
