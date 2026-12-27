@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use guardkit_core::ja4::tls_handshake_record_len;
+use guardkit_core::ja4::{client_hello_needs_more_records, tls_handshake_record_len};
 use guardkit_core::GuardCore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -156,31 +156,40 @@ pub async fn accept_with_ja4(
 }
 
 async fn read_client_hello_record(sock: &mut TcpStream) -> io::Result<Vec<u8>> {
-    let mut hdr = [0u8; 5];
-    let mut read = 0;
-    while read < 5 {
-        let n = sock.read(&mut hdr[read..]).await?;
-        if n == 0 {
-            return Ok(hdr[..read].to_vec());
+    let mut buf = Vec::with_capacity(512);
+    for _record_idx in 0..16 {
+        let mut hdr = [0u8; 5];
+        let mut read = 0;
+        while read < 5 {
+            let n = sock.read(&mut hdr[read..]).await?;
+            if n == 0 {
+                buf.extend_from_slice(&hdr[..read]);
+                return Ok(buf);
+            }
+            read += n;
         }
-        read += n;
-    }
+        buf.extend_from_slice(&hdr);
 
-    let Some(total_len) = tls_handshake_record_len(&hdr) else {
-        return Ok(hdr.to_vec());
-    };
-    let target_len = total_len.min(MAX_CLIENT_HELLO_BYTES);
-    let mut buf = Vec::with_capacity(target_len);
-    buf.extend_from_slice(&hdr);
-
-    while buf.len() < target_len {
-        let mut chunk = [0u8; 2048];
-        let want = (target_len - buf.len()).min(chunk.len());
-        let n = sock.read(&mut chunk[..want]).await?;
-        if n == 0 {
+        let Some(rec_total) = tls_handshake_record_len(&hdr) else {
+            return Ok(buf);
+        };
+        let payload_len = rec_total.saturating_sub(5);
+        let remaining_cap = MAX_CLIENT_HELLO_BYTES.saturating_sub(buf.len());
+        let to_read = payload_len.min(remaining_cap);
+        let mut read_payload = 0;
+        while read_payload < to_read {
+            let mut chunk = [0u8; 2048];
+            let want = (to_read - read_payload).min(chunk.len());
+            let n = sock.read(&mut chunk[..want]).await?;
+            if n == 0 {
+                return Ok(buf);
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            read_payload += n;
+        }
+        if buf.len() >= MAX_CLIENT_HELLO_BYTES || !client_hello_needs_more_records(&buf) {
             break;
         }
-        buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)
 }

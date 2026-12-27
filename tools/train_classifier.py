@@ -220,6 +220,8 @@ def evaluate_exported_f32(
 
     return {
         "threshold": round(float(threshold), 4),
+        "ml_fpr": fpr,
+        "ml_tpr": tpr,
         "ml_fpr_pct": round(fpr * 100.0, 2) if fpr is not None else None,
         "ml_tpr_pct": round(tpr * 100.0, 2) if tpr is not None else None,
         "fp": fp,
@@ -389,6 +391,15 @@ def main(argv: list[str] | None = None) -> int:
         ev_x, ev_y, ev_a, ev_skipped = load_labeled_ndjson_with_actions(
             Path(args.eval_logs), min_observed=args.min_observed
         )
+        ev_benign = sum(1 for y in ev_y if y == 0)
+        if not ev_x or ev_benign == 0:
+            print(
+                f"error: eval_logs_insufficient_benign — explicit --eval-logs produced "
+                f"{len(ev_x)} usable rows ({ev_benign} benign, skipped_sparse={ev_skipped}); "
+                "need >= 1 benign row after filtering to enforce max_fpr; refusing to export model.",
+                file=sys.stderr,
+            )
+            return 4
     else:
         tr_x, tr_y, ev_x, ev_y, ev_a = _temporal_split(xs, ys, actions, args.holdout_frac)
         ev_skipped = 0
@@ -409,15 +420,19 @@ def main(argv: list[str] | None = None) -> int:
         holdout_report = evaluate_exported_f32(
             ev_x, ev_y, weights, bias, cal["recommended_threshold"], actions=ev_a
         )
-        if (
-            holdout_report["ml_fpr_pct"] is not None
-            and holdout_report["ml_fpr_pct"] > args.max_fpr * 100.0 + 1e-9
-        ):
+        # Compare unrounded exact ratio `fp / benign_samples > max_fpr` (never rounded %)
+        if holdout_report["benign_samples"] == 0:
             print(
-                f"error: holdout_fpr_exceeded — exported f32 model achieved holdout ML FPR="
-                f"{holdout_report['ml_fpr_pct']}% > cap={args.max_fpr*100:.2f}% "
-                f"(benign={holdout_report['benign_samples']}, bot={holdout_report['bot_samples']}); "
-                "refusing to export model.",
+                "error: holdout_no_benign_samples — holdout split has 0 benign samples; refusing to export model.",
+                file=sys.stderr,
+            )
+            return 4
+        exact_holdout_fpr = holdout_report["fp"] / holdout_report["benign_samples"]
+        if exact_holdout_fpr > args.max_fpr:
+            print(
+                f"error: holdout_fpr_exceeded — exported f32 model achieved exact holdout ML FPR="
+                f"{holdout_report['fp']}/{holdout_report['benign_samples']} ({exact_holdout_fpr*100:.4f}%) > "
+                f"cap={args.max_fpr*100:.2f}%; refusing to export model.",
                 file=sys.stderr,
             )
             return 4

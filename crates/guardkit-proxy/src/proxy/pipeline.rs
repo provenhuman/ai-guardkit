@@ -458,7 +458,7 @@ async fn handle_inner(
             ja4h: Some(&ja4h),
             path: Some(&norm_path),
         };
-        h.core.inspect(ctx)
+        h.core.inspect_with_bundle(ctx, &rt)
     };
     if let Some(sh_act) = shadowed_action {
         verdict.action = sh_act;
@@ -943,7 +943,7 @@ async fn handle_inner(
                     span_id,
                     ts_ms: started_ms,
                     duration_ms: now_err.saturating_sub(started_ms),
-                    upstream_ttfb_ms: Some(now_err.saturating_sub(upstream_started_ms)),
+                    upstream_ttfb_ms: None,
                     config_version,
                     method: method.to_string(),
                     path: norm_path,
@@ -973,7 +973,7 @@ async fn handle_inner(
                     span_id,
                     ts_ms: started_ms,
                     duration_ms: now_err.saturating_sub(started_ms),
-                    upstream_ttfb_ms: Some(now_err.saturating_sub(upstream_started_ms)),
+                    upstream_ttfb_ms: None,
                     config_version,
                     method: method.to_string(),
                     path: norm_path,

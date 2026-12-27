@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! guardkit proxy CLI:
 //! `guardkit --listen 0.0.0.0:8443 --upstream http://127.0.0.1:3000 --tls-cert cert.pem --tls-key key.pem --admin-listen 127.0.0.1:9090 --admin-token SECRET`
 
@@ -8,8 +10,8 @@ fn usage_text() -> &'static str {
      \x20               [--tls-cert PEM --tls-key PEM] [--upstream-ca PEM]\n\
      \x20               [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH] [--audit-file PATH]\n\
      \x20               [--redis-url URL] [--otlp-endpoint URL]\n\
-     \x20               [--log-json] [--shadow] [--trust-proxy] [--strict-secrets] [--strict]\n\
-     \x20      guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway> [--output PATH]\n\
+     \x20               [--log-json] [--shadow] [--trust-proxy] [--strict] [--allow-insecure-defaults]\n\
+     \x20      guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway|llm-gateway> [--output PATH]\n\
      \x20      guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]\n\
      \x20                      [--tls-cert PEM --tls-key PEM] [--trust-proxy]\n\
      \x20      guardkit replay-logs --logs FILE --config CANDIDATE.json [--json]\n\
@@ -20,7 +22,7 @@ fn usage_text() -> &'static str {
      \x20      guardkit --verify-audit FILE\n\
      \n\
      Options:\n\
-     \x20 --listen ADDR               Bind address (default: 0.0.0.0:8080)\n\
+     \x20 --listen ADDR               Bind address (default: 127.0.0.1:8080)\n\
      \x20 --upstream URL              Upstream HTTP or HTTPS base URL (default: http://127.0.0.1:3000)\n\
      \x20 --upstream-ca PATH          Additional trusted CA PEM bundle for HTTPS upstreams\n\
      \x20 --config PATH               Optional JSON config file for guardkit-core\n\
@@ -289,7 +291,7 @@ fn main() {
         return;
     }
 
-    let mut listen = "0.0.0.0:8080".to_string();
+    let mut listen = "127.0.0.1:8080".to_string();
     let mut upstream = "http://127.0.0.1:3000".to_string();
     let mut upstream_ca: Option<String> = None;
     let mut config: Option<String> = None;
@@ -311,6 +313,9 @@ fn main() {
     let mut shadow = false;
     let mut trust_proxy = false;
     let mut strict_secrets = std::env::var("GUARDKIT_STRICT_SECRETS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut allow_insecure_defaults = std::env::var("GUARDKIT_ALLOW_INSECURE_DEFAULTS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let mut strict_env = std::env::var("GUARDKIT_STRICT")
@@ -400,6 +405,7 @@ fn main() {
             "--shadow" => shadow = true,
             "--trust-proxy" => trust_proxy = true,
             "--strict-secrets" => strict_secrets = true,
+            "--allow-insecure-defaults" => allow_insecure_defaults = true,
             "--strict" => {
                 strict_env = true;
                 strict_secrets = true;
@@ -582,16 +588,21 @@ fn main() {
             let default_secrets = core.config().default_secret_warnings();
             if !default_secrets.is_empty() {
                 let joined = default_secrets.join(", ");
-                if strict_secrets {
+                if allow_insecure_defaults && !strict_secrets && !strict_env {
                     eprintln!(
-                        "error: refusing to bind public address {addr} with built-in default secrets: {joined} (override them in --config)"
+                        "SECURITY WARNING: binding non-loopback address {addr} with built-in default secrets: {joined} (--allow-insecure-defaults set)"
                     );
-                    std::process::exit(2);
                 } else {
                     eprintln!(
-                        "SECURITY WARNING: binding non-loopback address {addr} with default secrets: {joined} (override in --config or pass --strict-secrets to enforce)"
+                        "error: refusing to bind non-loopback address {addr} with built-in default secrets: {joined}\n  generate a config with fresh secrets via `guardkit init --preset anti-scraper --output guard.json`, or pass --allow-insecure-defaults for local lab use only"
                     );
+                    std::process::exit(2);
                 }
+            }
+            if trust_proxy && core.config().proxy.trusted_proxy_cidrs.is_empty() {
+                eprintln!(
+                    "SECURITY WARNING: --trust-proxy is enabled on non-loopback {addr} with empty proxy.trusted_proxy_cidrs; any peer can spoof X-Forwarded-For (set proxy.trusted_proxy_cidrs in --config)"
+                );
             }
         }
     }

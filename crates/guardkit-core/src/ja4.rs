@@ -92,11 +92,77 @@ pub fn tls_handshake_record_len(buf: &[u8]) -> Option<usize> {
     Some(5 + payload_len)
 }
 
-/// Parse a raw TLS Plaintext record containing a `ClientHello` and compute its JA4 fingerprint.
+/// Maximum number of consecutive TLS Handshake records reassembled for a fragmented ClientHello.
+const MAX_CLIENT_HELLO_RECORDS: usize = 16;
+/// Maximum reassembled ClientHello handshake buffer size (16 KiB).
+const MAX_REASSEMBLED_HANDSHAKE_BYTES: usize = 16 * 1024;
+
+/// Reassemble one or more consecutive TLS Handshake records (`0x16`) into the raw handshake
+/// message bytes, defending against multi-record ClientHello fragmentation evasion.
+fn collect_handshake_bytes(buf: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let mut pos = 0usize;
+    let mut hs = Vec::new();
+    let mut records = 0usize;
+    let mut saw_record = false;
+
+    while pos < buf.len() && records < MAX_CLIENT_HELLO_RECORDS {
+        let Some(rec_total) = tls_handshake_record_len(&buf[pos..]) else {
+            break;
+        };
+        saw_record = true;
+        records += 1;
+        let rec_end = pos.saturating_add(rec_total);
+        if rec_end > buf.len() {
+            // Incomplete trailing record; append what we have so callers can check if more bytes are needed.
+            let take = (buf.len() - (pos + 5)).min(MAX_REASSEMBLED_HANDSHAKE_BYTES.saturating_sub(hs.len()));
+            hs.extend_from_slice(&buf[pos + 5..pos + 5 + take]);
+            return Some((hs, true));
+        }
+        let payload = &buf[pos + 5..rec_end];
+        let take = payload
+            .len()
+            .min(MAX_REASSEMBLED_HANDSHAKE_BYTES.saturating_sub(hs.len()));
+        hs.extend_from_slice(&payload[..take]);
+        pos = rec_end;
+
+        if hs.len() >= 4 {
+            if hs[0] != 0x01 {
+                return None;
+            }
+            let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
+            if hs.len() >= 4 + hs_len {
+                return Some((hs, false));
+            }
+        }
+        if hs.len() >= MAX_REASSEMBLED_HANDSHAKE_BYTES {
+            break;
+        }
+    }
+
+    if !saw_record {
+        return None;
+    }
+    let incomplete = if hs.len() < 4 {
+        true
+    } else if hs[0] != 0x01 {
+        return None;
+    } else {
+        let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
+        hs.len() < 4 + hs_len
+    };
+    Some((hs, incomplete))
+}
+
+/// Returns `true` when `buf` starts with a valid TLS Handshake `ClientHello` record (`0x16`)
+/// whose handshake payload spans additional TLS records not yet buffered.
+pub fn client_hello_needs_more_records(buf: &[u8]) -> bool {
+    matches!(collect_handshake_bytes(buf), Some((_, true)))
+}
+
+/// Parse one or more raw TLS Plaintext Handshake records containing a `ClientHello`
+/// (including multi-record fragmented ClientHellos) and compute its JA4 fingerprint.
 pub fn parse_client_hello(buf: &[u8]) -> Option<ClientHelloInfo> {
-    let record_total = tls_handshake_record_len(buf)?;
-    let record_end = record_total.min(buf.len());
-    let hs = buf.get(5..record_end)?;
+    let (hs, _incomplete) = collect_handshake_bytes(buf)?;
 
     // Handshake header: msg_type(1) = 0x01 (ClientHello), length(3)
     if hs.len() < 4 || hs[0] != 0x01 {
@@ -719,5 +785,45 @@ mod tests {
             classify_tls(&info, &TlsCfg::default()).is_browser,
             "legitimate Chrome/Firefox ECH ClientHello must not false-positive as non-browser"
         );
+    }
+
+    #[test]
+    fn reassembles_multi_record_fragmented_client_hello_identically() {
+        let chrome_ciphers = [
+            0x0a0a, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
+            0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+        ];
+        let extra = [0x0005, 0x000a, 0x000b, 0x0017, 0x001b, 0x0023, 0x002d, 0x0033, 0xff01];
+        let single = build_client_hello(
+            &chrome_ciphers,
+            Some("fragmented.example"),
+            Some(&["h2", "http/1.1"]),
+            &[0x0403, 0x0804, 0x0401, 0x0503],
+            &[0x0304, 0x0303],
+            &extra,
+        );
+        let expected = parse_client_hello(&single).expect("single-record ClientHello");
+
+        // Split handshake bytes across 3 separate TLS Handshake (0x16) records
+        let hs = &single[5..];
+        let c1 = &hs[..12];
+        let c2 = &hs[12..60];
+        let c3 = &hs[60..];
+        let mut frag = Vec::new();
+        for part in [c1, c2, c3] {
+            frag.push(0x16);
+            frag.extend_from_slice(&[0x03, 0x01]);
+            frag.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            frag.extend_from_slice(part);
+        }
+
+        // After only the first record, caller knows more records are needed
+        assert!(client_hello_needs_more_records(&frag[..5 + c1.len()]));
+        assert!(!client_hello_needs_more_records(&frag));
+
+        let parsed = parse_client_hello(&frag).expect("fragmented ClientHello must parse");
+        assert_eq!(parsed.ja4, expected.ja4);
+        assert_eq!(parsed.sni, expected.sni);
+        assert_eq!(parsed.alpn, expected.alpn);
     }
 }

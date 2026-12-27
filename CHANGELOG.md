@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security & Hardening
+- **`#![forbid(unsafe_code)]` & Threat Model:** enabled `#![forbid(unsafe_code)]` across `guardkit-core`, `guardkit-proxy`, and `guardkit-axum`, and published `THREAT_MODEL.md` documenting hard security boundaries vs. defense-in-depth heuristics and opt-in module isolation.
+- **Fail-closed startup defaults:** default `--listen` changed to `127.0.0.1:8080`; binding any non-loopback address with built-in default secrets now fails closed by default (use `guardkit init --preset ...` or explicit `--allow-insecure-defaults` for local labs).
+- **Watermark HMAC-SHA256 (`w2`):** upgraded zero-width watermark authentication from 32-bit `sha256` to 64-bit RFC 2104 HMAC-SHA256 verified in constant time (`constant_time_eq`), retaining legacy `w1` decode compatibility.
+- **Multi-record fragmented TLS `ClientHello` JA4 reassembly:** `ja4.rs` and `tls.rs` now reassemble fragmented `ClientHello` handshakes across consecutive TLS Handshake records (`<= 16 KiB`, `<= 16` records) before forwarding raw bytes untouched to `rustls`.
+- **Atomic `RuntimeBundle` reload (`POST /reload`):** pairs `Config`, `config_version`, and loaded classifier model in a single immutable snapshot; invalid policies or missing/corrupt `model_path` are rejected with HTTP `400` without mutating active state.
+- **Capacity protection in shadow mode:** added `rate_limit.enforce_in_shadow` (default `true`) so per-IP rate limiting stays active even in `--shadow` or `fp_guard.auto_shadow`.
+- **SEO & machine-endpoint hygiene:** `/robots.txt`, `/.well-known/tdmrep.json`, and `/.well-known/rsl.xml` now emit `X-Robots-Tag: noindex, nofollow` (preserving upstream `X-Robots-Tag` on `/robots.txt` when set).
+
+### Fixed & Improved
+- **Modularized `guardkit-core`:** split monolithic `lib.rs` (4,200+ lines) into focused `lib.rs` (~630 lines), `gateways.rs`, `inspect.rs`, and `tests.rs` with zero public API changes.
+- **Trainer & Replay rigor:** `tools/train_classifier.py` now evaluates exact exported `f32` weights (`>=`) on chronological/external holdouts, refuses export with `no_feasible_threshold` when no threshold satisfies `max_fpr` with `tp > 0`, and aligns `POST` navigation masks with the core; `replay_compare` and `guardkit replay-logs` segregate unreproducible rows (`policy_rule`, `ml_behavioral_score`, `header:*`/`ua`) from reproducible diff totals.
+- **Independent JS & ingress telemetry:** split `js_env_seen`/`js_clock_seen` and `last_js_env_measurement_s`/`last_js_clock_measurement_s` in `Session`, wired continuous `timing_regularity` and `nav_velocity_ratio` into `BehavioralFeatures`, and added ingress/completion/eviction/drop counters plus `upstream_ttfb_ms` in `TraceRecord`.
+
 ### Added
 - **Versioned protocol adapters & conformance test vectors:** `McpProtocolVersion` (`2025-03-26`..`2026-07-28`, `mcp.allowed_protocol_versions`), `WebBotAuthRevision` (`rfc9421-core`, `web-bot-auth-v1`, `web-bot-auth-v2`, `web_bot_auth.min_revision`), and official protocol conformance tests in `crates/guardkit-core/tests/conformance_vectors.rs` (IETF RFC 8037 Appendix A.3 / RFC 7638 Ed25519 JWK thumbprints, RFC 9421, MCP, FoxIO JA4H, AIPREF/TDMRep/RSL).
 - **Declarative Policy-as-Data engine (`policy_dsl.rs`):** zero-dependency, depth-bounded `"policies"` rule list in `guard.json` supporting `all`/`any`/`not` predicates over `path`, `method`, `ua`, `ip` (CIDR), `ja4`, `ja4h`, `tls_browser`, `score`, `action`, `session_verified`, `signal`, `unknown`, and `header:<name>`, hot-reloadable via `POST /reload` and validated by `guardkit doctor`.

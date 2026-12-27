@@ -8,13 +8,16 @@
 
 <p align="center">
   <a href="https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml"><img src="https://github.com/provenhuman/ai-guardkit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/provenhuman/ai-guardkit/releases"><img src="https://img.shields.io/github/v/release/provenhuman/ai-guardkit?color=38bdf8" alt="Release"></a>
+  <a href="https://github.com/provenhuman/ai-guardkit/releases"><img src="https://img.shields.io/github/v/release/provenhuman/ai-guardkit?label=release&color=38bdf8&cacheSeconds=3600" alt="Release"></a>
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.88%2B-orange.svg" alt="Rust"></a>
+  <a href="THREAT_MODEL.md"><img src="https://img.shields.io/badge/unsafe-forbidden-22c55e.svg" alt="Unsafe Forbidden"></a>
   <a href="https://provenhuman.fyi/docs"><img src="https://img.shields.io/badge/docs-provenhuman.fyi-22c55e.svg" alt="Docs"></a>
 </p>
 
 **Self-hosted Rust AI & MCP Security Gateway, reverse proxy, and companion adapters for protecting websites, Ollama/vLLM endpoints, and MCP servers — with verified agent delegation, opt-out compliance, HTTP 402/x402 monetization, and active anti-scraper defense.**
+
+> **Status (`v0.x` — Early Stage / Live Dogfooding):** `ai-guardkit` runs live in front of **[provenhuman.fyi](https://provenhuman.fyi)**, enforces `#![forbid(unsafe_code)]` across all Rust crates, delegates TLS 1.3 & HTTP/2 termination to **`rustls` + `hyper 1.x`**, and keeps all optional gateway modules (`llm`, `mcp`, `paywall`, `web_bot_auth`, `classifier`) **disabled by default (`enabled: false`)** until enabled by a preset. It has not yet undergone a formal third-party audit — start new deployments in observe-only `--shadow` mode and read [THREAT_MODEL.md](THREAT_MODEL.md).
 
 `ai-guardkit` packs Layer-0 **FoxIO JA4 + JA4H + HTTP/2 ALPN** fingerprinting, **memory-hard TLS/session-bound PoW**, **self-hosted LLM Gateway** (anti-LLMjacking, token quotas, prompt DLP & injection filter), **OWASP MCP Top 10 & OAuth 2.1 Resource Server**, **IETF RFC 9421 Web Bot Auth**, **AIPREF / TDMRep / RSL XML / Dual-Channel Consent**, **HTTP 402 / x402 v2 monetization**, **O(1)-memory streaming HTML deception**, a **deterministic AI labyrinth**, **Ed25519-signed Threat Feeds**, and **signed zero-width leak watermarking** into a single static binary — with zero external database dependencies and no cloud vendor lock-in.
 
@@ -24,7 +27,7 @@
 
 - [Documentation Map](#documentation-map)
 - [Why ai-guardkit?](#why-ai-guardkit)
-- [What GuardKit Catches vs. Honest Boundaries](#what-guardkit-catches-vs-honest-boundaries)
+- [What GuardKit Catches vs. Honest Boundaries](#what-guardkit-catches-vs-honest-boundaries) ([Threat Model](THREAT_MODEL.md))
 - [Architecture & Workspace](#architecture)
 - [Quick Start](#quick-start)
   - [1. Install or Build](#1-build--test)
@@ -59,6 +62,7 @@ Full multi-page documentation (EN & RU) is hosted live at **[provenhuman.fyi/doc
 | **Node.js (Express & Fastify) Companion** | [Node.js Guide](https://provenhuman.fyi/docs/node) | [`adapters/node/README.md`](adapters/node/README.md) |
 | **Python (FastAPI / Django / Flask) & Rust (Axum)** | [Python & Rust Guide](https://provenhuman.fyi/docs/python-rust) | [`adapters/python/README.md`](adapters/python/README.md) · [`crates/guardkit-axum`](crates/guardkit-axum) |
 | **Observability, OTLP, Redis Sync, Threat Feed & DoS** | [Operations Guide](https://provenhuman.fyi/docs/operations) | [`deploy/grafana/guardkit-dashboard.json`](deploy/grafana/guardkit-dashboard.json) |
+| **Threat Model, Security Boundaries & Responsible Use** | — | [`THREAT_MODEL.md`](THREAT_MODEL.md) · [`SECURITY.md`](SECURITY.md) |
 
 ---
 
@@ -351,7 +355,7 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
                 [--tls-cert PEM --tls-key PEM] [--upstream-ca PEM]
                 [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH] [--audit-file PATH]
                 [--redis-url URL] [--otlp-endpoint URL]
-                [--log-json] [--shadow] [--trust-proxy] [--strict-secrets] [--strict]
+                [--log-json] [--shadow] [--trust-proxy] [--strict] [--allow-insecure-defaults]
        guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway|llm-gateway> [--output PATH]
        guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]
                        [--tls-cert PEM --tls-key PEM] [--trust-proxy]

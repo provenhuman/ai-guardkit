@@ -113,6 +113,75 @@ class TrainClassifierTests(unittest.TestCase):
             self.assertEqual(ev["ml_tpr_pct"], 100.0)
             self.assertEqual(ev["benign_existing_enforced_pct"], 0.0)
 
+    def test_explicit_eval_logs_rejects_empty_sparse_zero_benign_and_unrounded_fpr_boundary(self):
+        benign_row = {
+            "label": "benign",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_chrome",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        bot_row = {
+            "label": "bot",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_python",
+            "signals": ["ua_suspicious", "missing_accept_language", "no_sec_fetch", "ja4_mismatch"],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        fp_benign_row = {**bot_row, "label": "benign"}  # benign that triggers bot features -> FP
+
+        with tempfile.TemporaryDirectory() as td:
+            tr_p = Path(td) / "train.ndjson"
+            tr_p.write_text(
+                "\n".join(json.dumps(r) for r in ([benign_row] * 30 + [bot_row] * 30)) + "\n",
+                encoding="utf-8",
+            )
+
+            # 1) Empty --eval-logs must fail closed (exit 4, no model written)
+            empty_ev = Path(td) / "empty.ndjson"
+            empty_ev.write_text("", encoding="utf-8")
+            out_empty = Path(td) / "m_empty.json"
+            self.assertEqual(
+                tc.main(["--logs", str(tr_p), "--eval-logs", str(empty_ev), "--out", str(out_empty), "--max-fpr", "0.01"]),
+                4,
+            )
+            self.assertFalse(out_empty.exists())
+
+            # 2) All-null ml_features sparse --eval-logs must fail closed
+            sparse_ev = Path(td) / "sparse.ndjson"
+            sparse_ev.write_text(
+                "\n".join(json.dumps({"label": "benign", "ml_features": [None] * 8}) for _ in range(10)) + "\n",
+                encoding="utf-8",
+            )
+            out_sparse = Path(td) / "m_sparse.json"
+            self.assertEqual(
+                tc.main(["--logs", str(tr_p), "--eval-logs", str(sparse_ev), "--out", str(out_sparse), "--max-fpr", "0.01"]),
+                4,
+            )
+            self.assertFalse(out_sparse.exists())
+
+            # 3) Eval set with only bots (0 benign) must fail closed
+            bots_only_ev = Path(td) / "bots_only.ndjson"
+            bots_only_ev.write_text("\n".join(json.dumps(bot_row) for _ in range(10)) + "\n", encoding="utf-8")
+            out_bots = Path(td) / "m_bots.json"
+            self.assertEqual(
+                tc.main(["--logs", str(tr_p), "--eval-logs", str(bots_only_ev), "--out", str(out_bots), "--max-fpr", "0.01"]),
+                4,
+            )
+            self.assertFalse(out_bots.exists())
+
+            # 4) Exact unrounded FPR boundary at 1%: 3/299 (1.0033%) -> REJECT; 3/300 (1.0%) -> OK; 3/301 (0.9967%) -> OK
+            for total_b, expected_rc in [(299, 4), (300, 0), (301, 0)]:
+                ev_p = Path(td) / f"ev_{total_b}.ndjson"
+                ev_rows = [fp_benign_row] * 3 + [benign_row] * (total_b - 3) + [bot_row] * 10
+                ev_p.write_text("\n".join(json.dumps(r) for r in ev_rows) + "\n", encoding="utf-8")
+                out_p = Path(td) / f"m_{total_b}.json"
+                rc = tc.main(["--logs", str(tr_p), "--eval-logs", str(ev_p), "--out", str(out_p), "--max-fpr", "0.01"])
+                self.assertEqual(rc, expected_rc, f"failed exact boundary for 3/{total_b}")
+                self.assertEqual(out_p.exists(), expected_rc == 0)
+
 
 if __name__ == "__main__":
     unittest.main()

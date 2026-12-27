@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! guardkit-axum: Tower middleware for axum apps. Scores each request via guardkit-core,
 //! injects traps into html responses, handles guard routes/beacons/probes/PoW-solve,
 //! rate limiting, shadow mode, Ed25519 mandates, RFC 9421 Web Bot Auth, and HTTP 402 paywall.

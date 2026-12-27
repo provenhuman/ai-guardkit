@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod doctor;
 pub mod ops_cli;
 pub mod otlp;

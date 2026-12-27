@@ -551,6 +551,13 @@ pub fn verify_audit_chain(rows: &[AuditRow], gate_pk_hex: &str) -> Result<usize,
 /// What-if policy replay: re-evaluate recorded `"inspect"` audit rows against a candidate
 /// `Config` without side effects, honoring recorded PoW-grace downgrades and flagging rows
 /// with unknown/unreproducible signals.
+/// Replay recorded `AuditRow`s against candidate signal weights & thresholds without side effects.
+///
+/// Scope boundary: `AuditRow` stores signal names and action metadata, not full request headers,
+/// UA, JA4, or `session_verified` state. Therefore rows that depend on `policy_rule`,
+/// `ml_behavioral_score`, unknown signals, or a candidate config with enabled declarative
+/// `policies` (or enabled `classifier`) are segregated into `unreproducible` rather than
+/// inflating `reproducible` or `changed`. Use `guardkit replay-logs` for log-level policy replay.
 pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
     let mut total_inspected = 0usize;
     let mut reproducible = 0usize;
@@ -560,6 +567,8 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
     let mut unreproducible = 0usize;
     let mut old_actions: HashMap<String, usize> = HashMap::new();
     let mut new_actions: HashMap<String, usize> = HashMap::new();
+    let candidate_has_unreproducible_rules =
+        candidate.policies.iter().any(|p| p.enabled) || candidate.classifier.enabled;
 
     for row in rows {
         if row.kind != "inspect" {
@@ -569,10 +578,10 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
         *old_actions.entry(row.action.clone()).or_insert(0) += 1;
 
         let (new_score, has_unknown) = score_signals(&row.signals, candidate);
-        if has_unknown {
-            // Unreproducible rows (e.g. policy_rule, ml_behavioral_score, or unknown future
-            // signals whose full inputs are not stored in AuditRow) are counted separately and
-            // MUST NOT distort the reproducible changed/escalation/downgrade totals.
+        if has_unknown || candidate_has_unreproducible_rules {
+            // Unreproducible rows (e.g. policy_rule, ml_behavioral_score, candidate declarative
+            // policies / classifier, or unknown future signals whose full inputs are not stored
+            // in AuditRow) are counted separately and MUST NOT distort reproducible totals.
             unreproducible += 1;
             continue;
         }

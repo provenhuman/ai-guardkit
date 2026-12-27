@@ -6,7 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::sha256hex;
+use crate::obs::constant_time_eq;
+use crate::{hmac_sha256_hex, sha256hex};
 
 const SENTINEL: char = '\u{FEFF}';
 const ZW_ALPHABET: [char; 4] = ['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}'];
@@ -32,15 +33,16 @@ pub struct DecodedWatermark {
     pub raw_payload: String,
 }
 
-/// Build a compact signed payload string: `w1|<sid_tag>|<ts_base36>|<ja4_hint>|<mac8>`.
+/// Build a compact signed payload string: `w2|<sid_tag>|<ts_base36>|<ja4_hint>|<hmac16>`.
+/// Uses RFC 2104 HMAC-SHA256 truncated to 64 bits (16 hex chars) verified in constant time.
 pub fn build_payload(sid: &str, ts_s: u64, ja4: Option<&str>, secret: &str) -> String {
     let sid_tag = sanitize_field(sid, 16);
     let ts_b36 = to_base36(ts_s);
     let ja4_hint = ja4
         .map(|j| sanitize_field(j, 10))
         .unwrap_or_else(|| "-".to_string());
-    let body = format!("w1|{sid_tag}|{ts_b36}|{ja4_hint}");
-    let mac = compute_mac(&body, secret);
+    let body = format!("w2|{sid_tag}|{ts_b36}|{ja4_hint}");
+    let mac = compute_mac_v2(&body, secret);
     format!("{body}|{mac}")
 }
 
@@ -137,9 +139,10 @@ fn decode_symbols(symbols: &[u8], secret: Option<&str>) -> Option<DecodedWaterma
     }
     let raw = String::from_utf8(bytes).ok()?;
     let parts: Vec<&str> = raw.split('|').collect();
-    if parts.len() != 5 || parts[0] != "w1" {
+    if parts.len() != 5 || (parts[0] != "w2" && parts[0] != "w1") {
         return None;
     }
+    let version = parts[0];
     let sid_tag = parts[1].to_string();
     let ts_s = u64::from_str_radix(parts[2], 36).ok()?;
     let ja4_hint = if parts[3] == "-" || parts[3].is_empty() {
@@ -148,9 +151,16 @@ fn decode_symbols(symbols: &[u8], secret: Option<&str>) -> Option<DecodedWaterma
         Some(parts[3].to_string())
     };
     let mac = parts[4].to_string();
-    let body = format!("w1|{}|{}|{}", parts[1], parts[2], parts[3]);
+    let body = format!("{version}|{}|{}|{}", parts[1], parts[2], parts[3]);
     let verified = secret
-        .map(|sec| compute_mac(&body, sec) == mac)
+        .map(|sec| {
+            let expected = if version == "w2" {
+                compute_mac_v2(&body, sec)
+            } else {
+                compute_mac_v1(&body, sec)
+            };
+            constant_time_eq(expected.as_bytes(), mac.as_bytes())
+        })
         .unwrap_or(false);
 
     Some(DecodedWatermark {
@@ -173,7 +183,13 @@ fn zw_to_bits(ch: char) -> Option<u8> {
     }
 }
 
-fn compute_mac(body: &str, secret: &str) -> String {
+/// RFC 2104 HMAC-SHA256 truncated to 64 bits (16 lowercase hex chars) for `w2` watermarks.
+fn compute_mac_v2(body: &str, secret: &str) -> String {
+    hmac_sha256_hex(secret.as_bytes(), body.as_bytes())[..16].to_string()
+}
+
+/// Legacy `w1` MAC verifier kept for decoding historical watermarks only.
+fn compute_mac_v1(body: &str, secret: &str) -> String {
     sha256hex(&format!("{secret}|{body}"))[..8].to_string()
 }
 

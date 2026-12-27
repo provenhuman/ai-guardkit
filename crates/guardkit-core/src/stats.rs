@@ -271,7 +271,7 @@ impl StatsSnapshot {
 
         let _ = writeln!(
             out,
-            "# HELP guardkit_requests_completed_total HTTP requests completed and returned to clients."
+            "# HELP guardkit_requests_completed_total HTTP responses finalized and handed to hyper for transmission (headers ready; body streaming may still be in flight)."
         );
         let _ = writeln!(out, "# TYPE guardkit_requests_completed_total counter");
         let _ = writeln!(
