@@ -299,38 +299,84 @@ where
 ///
 /// Missing fields, JSON `null`, and negative sentinels (e.g. `-1` when an API is unavailable)
 /// decode to `None` (unobserved), strictly distinct from an explicitly measured `Some(0)`.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BeaconTelemetry {
-    #[serde(alias = "wd")]
     pub webdriver: bool,
-    #[serde(alias = "hl")]
     pub headless_env: bool,
-    #[serde(alias = "pl")]
     pub empty_plugins: bool,
-    #[serde(alias = "zs")]
     pub zero_screen: bool,
     /// Client-measured elapsed milliseconds across rAF frames (`performance.now()`).
-    #[serde(alias = "el", deserialize_with = "deserialize_opt_u64_nonneg")]
     pub client_elapsed_ms: Option<u64>,
     /// Number of `requestAnimationFrame` ticks observed during measurement.
-    #[serde(alias = "rf", deserialize_with = "deserialize_opt_u32_nonneg")]
     pub raf_frames: Option<u32>,
     /// True when `document.hidden === true` (exempts rAF throttling from false positives).
-    #[serde(alias = "hd")]
     pub tab_hidden: bool,
+    /// True when at least one JS environment field (`wd`/`hl`/`pl`/`zs`) was explicitly present
+    /// in the deserialized JSON payload (distinguishes `{"wd":false}` from `{"rf":2}`).
+    pub env_fields_present: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct BeaconTelemetryWire {
+    #[serde(alias = "wd")]
+    webdriver: Option<bool>,
+    #[serde(alias = "hl")]
+    headless_env: Option<bool>,
+    #[serde(alias = "pl")]
+    empty_plugins: Option<bool>,
+    #[serde(alias = "zs")]
+    zero_screen: Option<bool>,
+    #[serde(alias = "el", deserialize_with = "deserialize_opt_u64_nonneg")]
+    client_elapsed_ms: Option<u64>,
+    #[serde(alias = "rf", deserialize_with = "deserialize_opt_u32_nonneg")]
+    raf_frames: Option<u32>,
+    #[serde(alias = "hd")]
+    tab_hidden: bool,
+}
+
+impl<'de> Deserialize<'de> for BeaconTelemetry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = BeaconTelemetryWire::deserialize(deserializer)?;
+        let env_fields_present = wire.webdriver.is_some()
+            || wire.headless_env.is_some()
+            || wire.empty_plugins.is_some()
+            || wire.zero_screen.is_some();
+        Ok(Self {
+            webdriver: wire.webdriver.unwrap_or(false),
+            headless_env: wire.headless_env.unwrap_or(false),
+            empty_plugins: wire.empty_plugins.unwrap_or(false),
+            zero_screen: wire.zero_screen.unwrap_or(false),
+            client_elapsed_ms: wire.client_elapsed_ms,
+            raf_frames: wire.raf_frames,
+            tab_hidden: wire.tab_hidden,
+            env_fields_present,
+        })
+    }
 }
 
 impl BeaconTelemetry {
-    /// Returns true when the telemetry payload carries at least one concrete measurement
-    /// (distinguishing real JS observations from an empty `{}` JSON object).
-    pub fn has_measurements(&self) -> bool {
-        self.client_elapsed_ms.is_some()
-            || self.raf_frames.is_some()
+    /// Returns true when JS environment fields (`wd`/`hl`/`pl`/`zs`) were explicitly measured.
+    pub fn has_env_measurements(&self) -> bool {
+        self.env_fields_present
             || self.webdriver
             || self.headless_env
             || self.empty_plugins
             || self.zero_screen
+    }
+
+    /// Returns true when JS clock/rAF fields (`el` or `rf`) were explicitly measured.
+    pub fn has_clock_measurements(&self) -> bool {
+        self.client_elapsed_ms.is_some() || self.raf_frames.is_some()
+    }
+
+    /// Returns true when the telemetry payload carries at least one concrete measurement
+    /// (distinguishing real JS observations from an empty `{}` JSON object).
+    pub fn has_measurements(&self) -> bool {
+        self.has_clock_measurements() || self.has_env_measurements()
     }
 
     /// Returns true when the JS environment exhibits strong headless/automation signals.
@@ -367,17 +413,45 @@ pub struct Ctx<'a> {
 }
 
 #[cfg(feature = "ml-classifier")]
-fn load_classifier_model(cfg: &classifier::ClassifierCfg) -> classifier::BehavioralModel {
+fn try_load_classifier_model(
+    cfg: &classifier::ClassifierCfg,
+) -> Result<(classifier::BehavioralModel, String), String> {
     if let Some(ref p) = cfg.model_path {
-        if let Ok(raw) = std::fs::read_to_string(p) {
-            if let Ok(m) = serde_json::from_str::<classifier::BehavioralModel>(&raw) {
-                if m.validate().is_ok() {
-                    return m;
-                }
-            }
-        }
+        let raw = std::fs::read_to_string(p)
+            .map_err(|e| format!("failed to read classifier model '{p}': {e}"))?;
+        let m: classifier::BehavioralModel = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid classifier model JSON '{p}': {e}"))?;
+        m.validate()
+            .map_err(|e| format!("invalid classifier model '{p}': {e}"))?;
+        Ok((m, format!("file:{p}")))
+    } else if cfg.enabled {
+        Ok((
+            classifier::BehavioralModel::builtin_default(),
+            "builtin_default".to_string(),
+        ))
+    } else {
+        Ok((
+            classifier::BehavioralModel::builtin_default(),
+            "disabled".to_string(),
+        ))
     }
-    classifier::BehavioralModel::builtin_default()
+}
+
+/// Immutable, atomically-published runtime bundle pairing active `Config`, monotonic `version`,
+/// and (when compiled with `--features ml-classifier`) the exact loaded model matching that config.
+pub struct RuntimeBundle {
+    pub version: u64,
+    pub cfg: Arc<Config>,
+    #[cfg(feature = "ml-classifier")]
+    pub classifier_model: Arc<classifier::BehavioralModel>,
+    pub model_source: String,
+}
+
+/// Metadata returned on successful atomic `try_reload_config`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ReloadOutcome {
+    pub config_version: u64,
+    pub model_source: String,
 }
 
 #[derive(Default)]
@@ -387,11 +461,12 @@ struct FpGuardState {
     tripped_until_s: u64,
 }
 
-/// Shared guard core. Internally holds `Arc<RwLock<Arc<Config>>>` (for live hot-reload)
-/// plus synchronized stores, so `GuardCore` itself is cheaply `Clone + Send + Sync`.
+/// Shared guard core. Internally holds `Arc<RwLock<Arc<RuntimeBundle>>>` (for atomic live
+/// hot-reload of config + model together) plus synchronized stores, so `GuardCore` itself is
+/// cheaply `Clone + Send + Sync`.
 #[derive(Clone)]
 pub struct GuardCore {
-    cfg: Arc<RwLock<Arc<Config>>>,
+    runtime: Arc<RwLock<Arc<RuntimeBundle>>>,
     pub store: Arc<Mutex<Store>>,
     pub sessions: Arc<ShardedSessions>,
     pub mandates: Arc<Mutex<mandate::MandateEngine>>,
@@ -404,8 +479,6 @@ pub struct GuardCore {
     pub rate_limiter: Arc<ratelimit::RateLimiter>,
     pub threat_feed: Arc<RwLock<threat_feed::ThreatFeedStore>>,
     fp_guard_state: Arc<Mutex<FpGuardState>>,
-    #[cfg(feature = "ml-classifier")]
-    classifier_model: Arc<RwLock<classifier::BehavioralModel>>,
 }
 
 impl GuardCore {
@@ -427,9 +500,28 @@ impl GuardCore {
             }
         }
         #[cfg(feature = "ml-classifier")]
-        let ml_model = load_classifier_model(&c.classifier);
+        let (ml_model, model_source) = match try_load_classifier_model(&c.classifier) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("warning: {err}; starting with classifier disabled until valid reload");
+                (
+                    classifier::BehavioralModel::builtin_default(),
+                    format!("error:{err}"),
+                )
+            }
+        };
+        #[cfg(not(feature = "ml-classifier"))]
+        let model_source = "not_compiled".to_string();
+
+        let bundle = Arc::new(RuntimeBundle {
+            version: 1,
+            cfg: Arc::new(c),
+            #[cfg(feature = "ml-classifier")]
+            classifier_model: Arc::new(ml_model),
+            model_source,
+        });
         Self {
-            cfg: Arc::new(RwLock::new(Arc::new(c))),
+            runtime: Arc::new(RwLock::new(bundle)),
             store: Arc::new(Mutex::new(Store::default())),
             sessions: Arc::new(ShardedSessions::new()),
             mandates: m_eng,
@@ -442,8 +534,6 @@ impl GuardCore {
             rate_limiter: Arc::new(ratelimit::RateLimiter::new()),
             threat_feed: Arc::new(RwLock::new(tf_store)),
             fp_guard_state: Arc::new(Mutex::new(FpGuardState::default())),
-            #[cfg(feature = "ml-classifier")]
-            classifier_model: Arc::new(RwLock::new(ml_model)),
         }
     }
 
@@ -528,16 +618,69 @@ impl GuardCore {
         out
     }
 
-    /// Snapshot the active `Config` (lock-free clone of inner `Arc<Config>`).
-    pub fn config(&self) -> Arc<Config> {
-        self.cfg
+    /// Atomically snapshot active `Config`, version, and loaded classifier model together.
+    pub fn runtime_snapshot(&self) -> Arc<RuntimeBundle> {
+        self.runtime
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
-    /// Hot-reload `Config` at runtime (syncs static WBA keys, audit ring cap, and preloaded mandates).
-    pub fn reload_config(&self, new_cfg: Config) {
+    /// Snapshot the active `Config` (lock-free clone of inner `Arc<Config>`).
+    pub fn config(&self) -> Arc<Config> {
+        self.runtime_snapshot().cfg.clone()
+    }
+
+    /// Active monotonic runtime bundle version (incremented on every successful reload).
+    pub fn config_version(&self) -> u64 {
+        self.runtime_snapshot().version
+    }
+
+    /// Human-readable identifier of the currently active classifier model source.
+    pub fn model_source(&self) -> String {
+        self.runtime_snapshot().model_source.clone()
+    }
+
+    pub fn record_ingress_accepted(&self) {
+        self.lock().stats.ingress_connections_accepted += 1;
+    }
+
+    pub fn record_ingress_rejected_max_connections(&self) {
+        self.lock().stats.ingress_rejected_max_connections += 1;
+    }
+
+    pub fn record_ingress_rejected_per_ip(&self) {
+        self.lock().stats.ingress_rejected_per_ip_limit += 1;
+    }
+
+    pub fn record_request_completed(&self) {
+        self.lock().stats.requests_completed_total += 1;
+    }
+
+    pub fn record_upstream_error(&self) {
+        self.lock().stats.upstream_errors_total += 1;
+    }
+
+    /// Validate and atomically hot-reload `Config` + classifier model as a single immutable bundle.
+    /// On any validation or model-loading error, the previous active bundle stays untouched.
+    pub fn try_reload_config(&self, new_cfg: Config) -> Result<ReloadOutcome, String> {
+        let errs = policy_dsl::validate_policies(&new_cfg.policies);
+        if !errs.is_empty() {
+            return Err(format!("invalid policies: {}", errs.join("; ")));
+        }
+        #[cfg(feature = "ml-classifier")]
+        let (loaded_model, model_source) = try_load_classifier_model(&new_cfg.classifier)?;
+        #[cfg(not(feature = "ml-classifier"))]
+        let model_source = {
+            if new_cfg.classifier.enabled && new_cfg.classifier.model_path.is_some() {
+                return Err(
+                    "classifier.enabled with model_path requires building with --features ml-classifier"
+                        .to_string(),
+                );
+            }
+            "not_compiled".to_string()
+        };
+
         {
             let mut m = self.lock_mandates();
             m.set_max_rows(new_cfg.mandates.max_audit_rows);
@@ -563,16 +706,24 @@ impl GuardCore {
                 }
             }
         }
-        #[cfg(feature = "ml-classifier")]
-        {
-            let loaded = load_classifier_model(&new_cfg.classifier);
-            *self
-                .classifier_model
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = loaded;
-        }
-        let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
-        *guard = Arc::new(new_cfg);
+        let mut guard = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+        let next_ver = guard.version.saturating_add(1);
+        *guard = Arc::new(RuntimeBundle {
+            version: next_ver,
+            cfg: Arc::new(new_cfg),
+            #[cfg(feature = "ml-classifier")]
+            classifier_model: Arc::new(loaded_model),
+            model_source: model_source.clone(),
+        });
+        Ok(ReloadOutcome {
+            config_version: next_ver,
+            model_source,
+        })
+    }
+
+    /// Hot-reload `Config` at runtime (infallible wrapper preserving previous bundle on error).
+    pub fn reload_config(&self, new_cfg: Config) {
+        let _ = self.try_reload_config(new_cfg);
     }
 
     /// Verify and atomically activate a signed Ed25519 threat feed at runtime (`POST /feed`).
@@ -1158,7 +1309,15 @@ impl GuardCore {
     /// Snapshot current counters, active store sizes, and top JA4 fingerprints.
     pub fn stats_snapshot(&self) -> StatsSnapshot {
         self.flush_audit();
+        let rt = self.runtime_snapshot();
         let active_sessions = self.sessions.len();
+        let sessions_evicted_total = self.sessions.evicted_count();
+        let traces_dropped_otlp_total = self
+            .traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_otlp_count();
+        let audit_dropped_total = self.audit_dropped_count();
         let g = self.lock();
         let mut top_ja4: Vec<(String, u64)> = g
             .stats
@@ -1203,6 +1362,16 @@ impl GuardCore {
             rate_limited_total: g.stats.rate_limited_total,
             fp_guard_trips: g.stats.fp_guard_trips,
             fp_guard_active: self.is_fp_guard_tripped(),
+            ingress_connections_accepted: g.stats.ingress_connections_accepted,
+            ingress_rejected_max_connections: g.stats.ingress_rejected_max_connections,
+            ingress_rejected_per_ip_limit: g.stats.ingress_rejected_per_ip_limit,
+            requests_completed_total: g.stats.requests_completed_total,
+            upstream_errors_total: g.stats.upstream_errors_total,
+            sessions_evicted_total,
+            traces_dropped_otlp_total,
+            audit_dropped_total,
+            config_version: rt.version,
+            model_source: rt.model_source.clone(),
             active_sessions,
             active_challenges: g.challenges.len(),
             stored_attributions: g.attributions.len(),
@@ -1701,7 +1870,9 @@ impl GuardCore {
             .map(|t| t.has_clock_contradiction(server_elapsed_ms))
             .unwrap_or(false);
 
-        let has_measured_telemetry = telemetry.is_some_and(BeaconTelemetry::has_measurements);
+        let has_env_telemetry = telemetry.is_some_and(BeaconTelemetry::has_env_measurements);
+        let has_clock_telemetry = telemetry.is_some_and(BeaconTelemetry::has_clock_measurements);
+        let has_measured_telemetry = has_env_telemetry || has_clock_telemetry;
         let sid_verified = Self::is_verified_session(sid);
         let has_verified_cross_origin = cross_origins
             .iter()
@@ -1724,6 +1895,14 @@ impl GuardCore {
                 st.js_beacon_seen = true;
                 if has_measured_telemetry {
                     st.js_telemetry_seen = true;
+                    st.last_js_measurement_s = st.last_js_measurement_s.max(now);
+                    st.js_measurement_count = st.js_measurement_count.saturating_add(1);
+                }
+                if has_env_telemetry {
+                    st.js_env_seen = true;
+                }
+                if has_clock_telemetry {
+                    st.js_clock_seen = true;
                 }
                 for t in tokens {
                     if !t.is_empty() && !st.beacons.iter().any(|b| b == t) {
@@ -1758,6 +1937,14 @@ impl GuardCore {
                 st.js_beacon_seen = true;
                 if has_measured_telemetry {
                     st.js_telemetry_seen = true;
+                    st.last_js_measurement_s = st.last_js_measurement_s.max(now);
+                    st.js_measurement_count = st.js_measurement_count.saturating_add(1);
+                }
+                if has_env_telemetry {
+                    st.js_env_seen = true;
+                }
+                if has_clock_telemetry {
+                    st.js_clock_seen = true;
                 }
                 if !st.beacons.iter().any(|b| b == &tok) {
                     push_bounded(&mut st.beacons, tok, MAX_TOKENS_PER_SESSION);
@@ -2111,7 +2298,8 @@ impl GuardCore {
 
     /// Main entry: score the request and pick an action. Stamps the session ts.
     pub fn inspect(&self, ctx: Ctx<'_>) -> Verdict {
-        let cfg = self.config();
+        let rt = self.runtime_snapshot();
+        let cfg = &rt.cfg;
         let sid = self.resolve_sid(&ctx);
 
         // Allowlist short-circuit (IP/CIDR, normalized path, or trusted UA) to avoid false positives (G3)
@@ -2221,7 +2409,11 @@ impl GuardCore {
             nav_velocity_tripped,
             ts_len,
             js_observed,
+            js_env_seen,
+            js_clock_seen,
             uniform_jitter_tripped,
+            timing_cv,
+            recent_paths_len,
         ) = if verified_session {
             self.sessions.with_session_mut(&sid, now_secs, &cfg.store, |st| {
                 let lab_tripped = st.labyrinth_hits > 0;
@@ -2235,16 +2427,20 @@ impl GuardCore {
                 let bot_ev_seq = st.last_bot_evidence_seq;
                 let prev_ts_len = st.ts.len();
                 let has_js_obs = st.js_telemetry_seen;
+                let has_js_env = st.js_env_seen;
+                let has_js_clock = st.js_clock_seen;
 
                 let mut jitter_tripped = false;
+                let mut computed_cv: Option<f64> = None;
                 if st.ts.len() >= 6 {
                     let recent = &st.ts[st.ts.len().saturating_sub(10)..];
                     let deltas: Vec<i64> = recent
                         .windows(2)
                         .map(|w| w[1] as i64 - w[0] as i64)
                         .collect();
-                    if let Some(cv) = cv(&deltas) {
-                        if cv < cfg.jitter_ratio {
+                    if let Some(c) = cv(&deltas) {
+                        computed_cv = Some(c);
+                        if c < cfg.jitter_ratio {
                             jitter_tripped = true;
                         }
                     }
@@ -2256,6 +2452,7 @@ impl GuardCore {
                 push_bounded(&mut st.ts, now_millis, MAX_TS_PER_SESSION);
 
                 let mut nav_tripped = false;
+                let mut nav_pages = 0usize;
                 if track_nav {
                     if let Some(p) = ctx.path {
                         let win_ms = cfg.nav_velocity_window_ms.max(1000);
@@ -2269,7 +2466,8 @@ impl GuardCore {
                                 max_pages.saturating_mul(2),
                             );
                         }
-                        if st.recent_paths.len() >= max_pages {
+                        nav_pages = st.recent_paths.len();
+                        if nav_pages >= max_pages {
                             nav_tripped = true;
                         }
                     }
@@ -2287,11 +2485,18 @@ impl GuardCore {
                     nav_tripped,
                     prev_ts_len,
                     has_js_obs,
+                    has_js_env,
+                    has_js_clock,
                     jitter_tripped,
+                    computed_cv,
+                    nav_pages,
                 )
             })
         } else {
-            (false, false, false, false, 0, 0, 0, 0, 0, false, 0, false, false)
+            (
+                false, false, false, false, 0, 0, 0, 0, 0, false, 0, false, false, false, false,
+                None, 0,
+            )
         };
 
         if uniform_jitter_tripped {
@@ -2397,6 +2602,13 @@ impl GuardCore {
         }
         if !js_observed {
             unknowns.push("js_unobserved");
+        } else {
+            if !js_env_seen {
+                unknowns.push("js_env_unobserved");
+            }
+            if !js_clock_seen {
+                unknowns.push("js_clock_unobserved");
+            }
         }
         if ts_len < 6 {
             unknowns.push("timing_insufficient");
@@ -2405,11 +2617,16 @@ impl GuardCore {
             unknowns.push("consent_order_ambiguous");
         }
 
+        #[cfg(not(feature = "ml-classifier"))]
+        let _ = (timing_cv, recent_paths_len);
+
         // Optional local behavioral classifier (`--features ml-classifier`):
-        // strictly respects unobserved channels (`None`) and never increases score when
-        // observed_count < min_observed_features.
+        // strictly respects unobserved channels (`None`) per independent source, evaluates
+        // against the atomically-paired `RuntimeBundle` model + config, and never increases
+        // score when observed_count < min_observed_features.
         #[cfg(feature = "ml-classifier")]
-        if cfg.classifier.enabled {
+        if cfg.classifier.enabled && !rt.model_source.starts_with("error:") {
+            let max_pages = cfg.nav_velocity_max_pages.max(2) as f32;
             let feats = classifier::BehavioralFeatures {
                 tls_non_browser: ctx.ja3_browser.map(|b| if b { 0.0 } else { 1.0 }),
                 ua_automated: Some(if UA_PATTERNS.iter().any(|p| ua.contains(p)) {
@@ -2434,31 +2651,27 @@ impl GuardCore {
                     None
                 },
                 timing_regularity: if verified_session && ts_len >= 6 {
-                    Some(if uniform_jitter_tripped { 1.0 } else { 0.0 })
+                    timing_cv.map(|c| (1.0 - c.clamp(0.0, 1.0)) as f32)
                 } else {
                     None
                 },
                 nav_velocity_ratio: if verified_session && track_nav {
-                    Some(if nav_velocity_tripped { 1.0 } else { 0.0 })
+                    Some(((recent_paths_len as f32) / max_pages).clamp(0.0, 1.0))
                 } else {
                     None
                 },
-                js_automated: if verified_session && js_observed {
+                js_automated: if verified_session && js_env_seen {
                     Some(if automated_js { 1.0 } else { 0.0 })
                 } else {
                     None
                 },
-                js_clock_skew: if verified_session && js_observed {
+                js_clock_skew: if verified_session && js_clock_seen {
                     Some(if clock_skew_js { 1.0 } else { 0.0 })
                 } else {
                     None
                 },
             };
-            let model = self
-                .classifier_model
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            match model.evaluate(&feats, &cfg.classifier) {
+            match rt.classifier_model.evaluate(&feats, &cfg.classifier) {
                 classifier::ClassifierOutcome::InsufficientFeatures { .. } => {
                     unknowns.push("classifier_insufficient_features");
                 }
@@ -2473,7 +2686,8 @@ impl GuardCore {
         }
 
         let mut score = sig.iter().map(|s| s.weight).sum::<u32>().min(100);
-        let (mut action, mut action_reason) = self.action_for_with_reason(score, &sid);
+        let (mut action, base_reason) = self.action_for_with_reason(score, &sid);
+        let mut action_reason: Option<String> = base_reason.map(str::to_string);
 
         // Declarative Policy-as-Data rules (`guard.json` `"policies": [...]`)
         if !cfg.policies.is_empty() {
@@ -2499,13 +2713,18 @@ impl GuardCore {
             if !pol_out.matched_rules.is_empty() {
                 let score_changed = pol_out.score != score;
                 score = pol_out.score;
+                let pol_reason = pol_out
+                    .reason
+                    .unwrap_or_else(|| format!("policy:{}", pol_out.matched_rules.join(",")));
                 if let Some(ov) = pol_out.action_override {
                     action = ov;
-                    action_reason = Some("policy_rule");
+                    action_reason = Some(pol_reason);
                 } else if score_changed {
                     let (re_act, re_reason) = self.action_for_with_reason(score, &sid);
                     action = re_act;
-                    action_reason = re_reason.or(Some("policy_rule"));
+                    action_reason = re_reason.map(str::to_string).or(Some(pol_reason));
+                } else if action_reason.is_none() {
+                    action_reason = Some(pol_reason);
                 }
                 sig.push(Signal {
                     name: "policy_rule",
@@ -2541,7 +2760,7 @@ impl GuardCore {
                 action,
                 sig_names,
                 None,
-                action_reason.map(str::to_string),
+                action_reason,
             );
         }
 
@@ -3868,5 +4087,133 @@ mod tests {
         });
         assert!(v_bot.signals.iter().any(|s| s.name == "ml_behavioral_score"));
         assert!(!v_bot.unknowns.contains(&"classifier_insufficient_features"));
+    }
+
+    #[test]
+    fn try_reload_config_keeps_previous_bundle_on_invalid_input_and_bumps_version() {
+        let core = GuardCore::new(None);
+        assert_eq!(core.config_version(), 1);
+
+        // Invalid policy rule (unsupported operator) must fail cleanly without bumping version
+        let mut bad_cfg = Config::default();
+        bad_cfg.policies.push(policy_dsl::PolicyRule {
+            id: "bad-op".into(),
+            enabled: true,
+            priority: 10,
+            when: policy_dsl::PolicyExpr::Match(policy_dsl::FieldMatch {
+                field: "path".into(),
+                op: "regex_not_supported".into(),
+                value: serde_json::json!("/.*"),
+            }),
+            then: policy_dsl::PolicyEffect {
+                action: Some("block".into()),
+                ..Default::default()
+            },
+        });
+        assert!(core.try_reload_config(bad_cfg).is_err());
+        assert_eq!(core.config_version(), 1);
+
+        // Missing explicit model_path must reject reload rather than silently falling back
+        let mut missing_model_cfg = Config::default();
+        missing_model_cfg.classifier.enabled = true;
+        missing_model_cfg.classifier.model_path =
+            Some("/nonexistent/path/guardkit_missing_model_xyz.json".into());
+        assert!(core.try_reload_config(missing_model_cfg).is_err());
+        assert_eq!(core.config_version(), 1);
+
+        // Valid config bumps version atomically
+        let mut good_cfg = Config::default();
+        good_cfg.thresholds.warn = 25;
+        let out = core.try_reload_config(good_cfg).unwrap();
+        assert_eq!(out.config_version, 2);
+        assert_eq!(core.config_version(), 2);
+        assert_eq!(core.config().thresholds.warn, 25);
+    }
+
+    #[test]
+    fn js_clock_only_measurement_tracks_env_and_clock_separately_with_age_and_epoch() {
+        let mut cfg = Config::default();
+        cfg.classifier.enabled = true;
+        cfg.classifier.min_observed_features = 7; // requires 7 independent features
+        let core = GuardCore::new(Some(cfg));
+
+        // JSON payload with ONLY `{"rf": 2}` -> clock observed, env NOT observed
+        let clock_only: BeaconTelemetry = serde_json::from_str(r#"{"rf":2}"#).unwrap();
+        assert!(clock_only.has_clock_measurements());
+        assert!(!clock_only.has_env_measurements());
+        core.mark_beacon_with_telemetry("ck:jssep", &["tok1".into()], Some(&clock_only));
+
+        let sess = core.sessions.get_cloned("ck:jssep").unwrap();
+        assert!(sess.js_clock_seen);
+        assert!(!sess.js_env_seen);
+        assert!(sess.last_js_measurement_s > 0);
+        assert_eq!(sess.js_measurement_count, 1);
+        assert_eq!(sess.history_epoch, 1);
+
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+        let v = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "198.51.100.11",
+            session: Some("ck:jssep"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_chrome"),
+            ja4h: None,
+            path: Some("/docs"),
+        });
+        assert!(v.unknowns.contains(&"js_env_unobserved"));
+        assert!(!v.unknowns.contains(&"js_clock_unobserved"));
+        // 6 observed (tls, ua, accept_lang, sec_fetch, nav, js_clock) < 7 required
+        #[cfg(feature = "ml-classifier")]
+        assert!(v.unknowns.contains(&"classifier_insufficient_features"));
+    }
+
+    #[test]
+    fn replay_policy_segregates_unreproducible_policy_rule_and_preserves_reason() {
+        let cfg = Config::try_from_json(
+            r#"{
+                "mandates": { "audit_inspect_min_score": 1 },
+                "policies": [
+                    {
+                        "id": "demo-bump",
+                        "priority": 10,
+                        "when": { "field": "path", "op": "prefix", "value": "/demo" },
+                        "then": { "score_delta": 30, "reason": "demo_custom_reason" }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let core = GuardCore::new(Some(cfg.clone()));
+        let mut h = HashMap::new();
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+        let v = core.inspect(Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: "198.51.100.12",
+            session: Some("ck:pol1"),
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_chrome"),
+            ja4h: None,
+            path: Some("/demo"),
+        });
+        assert_eq!(v.action, "warn");
+        assert_eq!(v.score, 30);
+
+        let bundle = core.audit_bundle();
+        let row = bundle.rows.iter().find(|r| r.kind == "inspect").unwrap();
+        assert_eq!(row.reason.as_deref(), Some("demo_custom_reason"));
+
+        // Replaying against the SAME config marks policy_rule row unreproducible without inflating `changed`
+        let diff = core.replay_policy(&cfg);
+        assert_eq!(diff.total_inspected, 1);
+        assert_eq!(diff.reproducible, 0);
+        assert_eq!(diff.unreproducible, 1);
+        assert_eq!(diff.changed, 0);
     }
 }

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use guardkit_core::policy_dsl::{evaluate_policies, PolicyInput};
+use guardkit_core::policy_dsl::{evaluate_policies, PolicyExpr, PolicyInput};
 use guardkit_core::Config;
 use serde_json::{json, Value};
 
@@ -78,6 +78,9 @@ pub struct ReplayChangeSample {
 #[derive(Clone, Debug)]
 pub struct ReplayLogsReport {
     pub total_rows: usize,
+    pub reproducible: usize,
+    pub unreproducible: usize,
+    pub unreproducible_reasons: BTreeMap<String, usize>,
     pub parse_errors: usize,
     pub unchanged: usize,
     pub escalated: usize,
@@ -92,6 +95,9 @@ impl ReplayLogsReport {
     pub fn to_json(&self) -> Value {
         json!({
             "total_rows": self.total_rows,
+            "reproducible": self.reproducible,
+            "unreproducible": self.unreproducible,
+            "unreproducible_reasons": self.unreproducible_reasons,
             "parse_errors": self.parse_errors,
             "unchanged": self.unchanged,
             "escalated": self.escalated,
@@ -212,9 +218,48 @@ pub fn parse_log_rows(content: &str) -> (Vec<LogTraceRow>, usize) {
     (rows, errors)
 }
 
+fn policy_uses_unavailable_log_field(expr: &PolicyExpr) -> bool {
+    match expr {
+        PolicyExpr::All { all } => all.iter().any(policy_uses_unavailable_log_field),
+        PolicyExpr::Any { any } => any.iter().any(policy_uses_unavailable_log_field),
+        PolicyExpr::Not { not } => policy_uses_unavailable_log_field(not),
+        PolicyExpr::Match(m) => {
+            let f = m.field.trim().to_ascii_lowercase();
+            f == "ua" || f.starts_with("header:")
+        }
+    }
+}
+
+fn is_known_weight_signal(name: &str) -> bool {
+    matches!(
+        name,
+        "ua_suspicious"
+            | "recon_probe"
+            | "missing_accept_language"
+            | "no_sec_fetch"
+            | "ja4_mismatch"
+            | "ja3_mismatch"
+            | "uniform_jitter"
+            | "nav_velocity_linear"
+            | "probe_hit_no_beacon"
+            | "labyrinth_hit"
+            | "headless_js"
+            | "clock_skew_js"
+            | "cross_surface"
+            | "consent_misrepresentation"
+            | "threat_feed_hit"
+    )
+}
+
 /// Replay recorded `--log-json` / `/traces` rows against a candidate `Config`
 /// (re-evaluating allowlist, signal weights, thresholds, and declarative `policies`).
+/// Rows whose original or candidate evaluation depends on fields missing from compact logs
+/// (e.g. `ml_behavioral_score`, `policy_rule`, `header:*`/`ua` policies, or unknown signals)
+/// are segregated into `unreproducible` so they never distort reproducible diff totals.
 pub fn replay_log_rows(rows: &[LogTraceRow], parse_errors: usize, candidate: &Config) -> ReplayLogsReport {
+    let mut reproducible = 0usize;
+    let mut unreproducible = 0usize;
+    let mut unreproducible_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut unchanged = 0usize;
     let mut escalated = 0usize;
     let mut downgraded = 0usize;
@@ -223,6 +268,11 @@ pub fn replay_log_rows(rows: &[LogTraceRow], parse_errors: usize, candidate: &Co
     let mut transitions: BTreeMap<String, usize> = BTreeMap::new();
     let mut samples = Vec::new();
     let empty_headers: HashMap<String, String> = HashMap::new();
+    let candidate_policies_need_headers_or_ua = candidate
+        .policies
+        .iter()
+        .any(|p| p.enabled && policy_uses_unavailable_log_field(&p.when));
+    let candidate_allowlist_uses_ua = !candidate.allowlist.user_agents.is_empty();
 
     for r in rows {
         let old_act = if r.action.is_empty() {
@@ -230,6 +280,35 @@ pub fn replay_log_rows(rows: &[LogTraceRow], parse_errors: usize, candidate: &Co
         } else {
             r.action.as_str()
         };
+
+        let unrepro_reason = if r.signals.iter().any(|s| s == "ml_behavioral_score") {
+            Some("ml_behavioral_score_in_row")
+        } else if candidate.classifier.enabled {
+            Some("candidate_ml_classifier_enabled")
+        } else if r.signals.iter().any(|s| s == "policy_rule") && candidate.policies.is_empty() {
+            Some("historical_policy_rule_unreproducible")
+        } else if candidate_policies_need_headers_or_ua {
+            Some("candidate_policy_requires_headers_or_ua")
+        } else if candidate_allowlist_uses_ua {
+            Some("candidate_allowlist_requires_ua")
+        } else if r
+            .signals
+            .iter()
+            .any(|s| s != "policy_rule" && !is_known_weight_signal(s))
+        {
+            Some("unknown_signal_in_row")
+        } else {
+            None
+        };
+
+        if let Some(reason) = unrepro_reason {
+            unreproducible += 1;
+            *unreproducible_reasons
+                .entry(reason.to_string())
+                .or_insert(0) += 1;
+            continue;
+        }
+        reproducible += 1;
         let (new_score, new_act, matched_policies) = if candidate
             .allowlist
             .is_allowed(&r.client_ip, Some(&r.path), "")
@@ -331,6 +410,9 @@ pub fn replay_log_rows(rows: &[LogTraceRow], parse_errors: usize, candidate: &Co
 
     ReplayLogsReport {
         total_rows: rows.len(),
+        reproducible,
+        unreproducible,
+        unreproducible_reasons,
         parse_errors,
         unchanged,
         escalated,
@@ -370,6 +452,8 @@ fn static_unknown_name(u: &str) -> Option<&'static str> {
         "session_unverified" => "session_unverified",
         "tls_unterminated" => "tls_unterminated",
         "js_unobserved" => "js_unobserved",
+        "js_env_unobserved" => "js_env_unobserved",
+        "js_clock_unobserved" => "js_clock_unobserved",
         "timing_insufficient" => "timing_insufficient",
         "consent_order_ambiguous" => "consent_order_ambiguous",
         "classifier_insufficient_features" => "classifier_insufficient_features",
@@ -383,9 +467,18 @@ pub fn format_replay_report(rep: &ReplayLogsReport) -> String {
     let _ = writeln!(out, "AI GuardKit Offline Log Replay Summary");
     let _ = writeln!(
         out,
-        "  rows={} (parse_errors={}) | unchanged={} | escalated={} | downgraded={}",
-        rep.total_rows, rep.parse_errors, rep.unchanged, rep.escalated, rep.downgraded
+        "  rows={} (reproducible={}, unreproducible={}, parse_errors={}) | unchanged={} | escalated={} | downgraded={}",
+        rep.total_rows,
+        rep.reproducible,
+        rep.unreproducible,
+        rep.parse_errors,
+        rep.unchanged,
+        rep.escalated,
+        rep.downgraded
     );
+    if !rep.unreproducible_reasons.is_empty() {
+        let _ = writeln!(out, "  unreproducible breakdown: {:?}", rep.unreproducible_reasons);
+    }
     let _ = writeln!(
         out,
         "  FP-risk delta (allow/warn -> enforced): {} | relaxed (enforced -> allow/warn): {}",
@@ -553,5 +646,40 @@ mod tests {
         let explanation = explain_trace_row(&rows[1]);
         assert!(explanation.contains("ja4_mismatch"));
         assert!(explanation.contains("session_unverified"));
+    }
+
+    #[test]
+    fn replay_logs_segregates_ml_and_header_policy_rows_as_unreproducible() {
+        let ndjson = r#"
+{"trace_id":"t_ml","ts_ms":1,"method":"GET","path":"/a","status":403,"client_ip":"198.51.100.1","sid":"ck:1","score":80,"action":"trap","signals":["ja4_mismatch","ml_behavioral_score"],"unknowns":[]}
+{"trace_id":"t_ok","ts_ms":2,"method":"GET","path":"/b","status":200,"client_ip":"198.51.100.2","sid":"ck:2","score":0,"action":"allow","signals":[],"unknowns":[]}
+"#;
+        let (rows, errs) = parse_log_rows(ndjson);
+        let rep = replay_log_rows(&rows, errs, &Config::default());
+        assert_eq!(rep.total_rows, 2);
+        assert_eq!(rep.reproducible, 1);
+        assert_eq!(rep.unreproducible, 1);
+        assert_eq!(rep.unchanged, 1);
+        assert_eq!(rep.escalated, 0);
+        assert_eq!(rep.downgraded, 0);
+        assert_eq!(
+            rep.unreproducible_reasons.get("ml_behavioral_score_in_row"),
+            Some(&1)
+        );
+
+        // Candidate policy referencing `header:*` marks rows unreproducible instead of false diffs
+        let hdr_cfg = Config::try_from_json(
+            r#"{
+                "policies": [{
+                    "id": "check-hdr",
+                    "when": { "field": "header:x-custom", "op": "eq", "value": "1" },
+                    "then": { "action": "block" }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let rep2 = replay_log_rows(&rows, errs, &hdr_cfg);
+        assert_eq!(rep2.reproducible, 0);
+        assert_eq!(rep2.unreproducible, 2);
     }
 }

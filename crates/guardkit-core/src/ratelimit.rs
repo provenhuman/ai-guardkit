@@ -27,6 +27,14 @@ pub struct RateLimitCfg {
     pub exempt_allowlisted: bool,
     /// Hard upper bound on tracked IP buckets in memory across all shards (default: 32_768).
     pub max_buckets: usize,
+    /// Keep enforcing per-IP capacity rate limits even when behavioral policy runs in `--shadow`
+    /// or `fp_guard.auto_shadow` (default: `true`, preserving DoS/capacity protection).
+    #[serde(default = "default_enforce_in_shadow")]
+    pub enforce_in_shadow: bool,
+}
+
+fn default_enforce_in_shadow() -> bool {
+    true
 }
 
 impl Default for RateLimitCfg {
@@ -37,6 +45,7 @@ impl Default for RateLimitCfg {
             burst: 40,
             exempt_allowlisted: true,
             max_buckets: 32_768,
+            enforce_in_shadow: true,
         }
     }
 }
@@ -154,6 +163,7 @@ mod tests {
             burst: 3,
             exempt_allowlisted: true,
             max_buckets: 128,
+            ..Default::default()
         };
         let rl = RateLimiter::new();
         assert_eq!(rl.check_at(&cfg, "1.2.3.4", 1000), RateLimitOutcome::Allowed);
@@ -178,6 +188,7 @@ mod tests {
             burst: 5,
             exempt_allowlisted: true,
             max_buckets: 4096,
+            ..Default::default()
         });
         let rl = Arc::new(RateLimiter::new());
         let mut handles = Vec::new();

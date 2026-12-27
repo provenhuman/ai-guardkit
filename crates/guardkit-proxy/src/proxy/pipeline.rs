@@ -44,6 +44,17 @@ pub(crate) async fn handle(
     tls_meta: Option<&ConnTlsMeta>,
     h: &Handler,
 ) -> Response<ProxyBody> {
+    let resp = handle_inner(req, peer, tls_meta, h).await;
+    h.core.record_request_completed();
+    resp
+}
+
+async fn handle_inner(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    tls_meta: Option<&ConnTlsMeta>,
+    h: &Handler,
+) -> Response<ProxyBody> {
     let started_ms = guardkit_core::now_ms();
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -54,7 +65,9 @@ pub(crate) async fn handle(
         hyper::Version::HTTP_10 => "http/1.0",
         _ => "http/1.1",
     };
-    let cfg = h.core.config();
+    let rt = h.core.runtime_snapshot();
+    let cfg = &rt.cfg;
+    let config_version = rt.version;
     let shadow_mode = cfg.is_shadow() || h.core.is_fp_guard_shadow_active();
     let prefix = cfg.honeypot_prefix();
     let ja4h = guardkit_core::ja4h::compute_ja4h(
@@ -77,6 +90,8 @@ pub(crate) async fn handle(
             span_id,
             ts_ms: started_ms,
             duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+            upstream_ttfb_ms: None,
+            config_version,
             method: method.to_string(),
             path: norm_path,
             status: 400,
@@ -213,17 +228,21 @@ pub(crate) async fn handle(
     }
 
     // --- 1.2) Per-IP token-bucket rate limiter (runs BEFORE expensive crypto & scoring) ---
+    // Capacity protection stays enforced even in behavioral shadow / fp_guard auto_shadow mode
+    // unless explicitly opted out via `rate_limit.enforce_in_shadow = false`.
     let mut shadowed_action: Option<&'static str> = None;
     let mut shadowed_signals: Vec<&'static str> = Vec::new();
     if let guardkit_core::ratelimit::RateLimitOutcome::Limited { retry_after_s } =
         h.core.check_rate_limit(&ip, Some(&norm_path), &ua)
     {
-        if !shadow_mode {
+        if !shadow_mode || cfg.rate_limit.enforce_in_shadow {
             h.core.record_trace(guardkit_core::obs::TraceRecord {
                 trace_id: trace_id.clone(),
                 span_id,
                 ts_ms: started_ms,
                 duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                upstream_ttfb_ms: None,
+                config_version,
                 method: method.to_string(),
                 path: norm_path,
                 status: 429,
@@ -282,6 +301,8 @@ pub(crate) async fn handle(
                     span_id,
                     ts_ms: started_ms,
                     duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                    upstream_ttfb_ms: None,
+                    config_version,
                     method: method.to_string(),
                     path: norm_path,
                     status: status.as_u16(),
@@ -366,6 +387,8 @@ pub(crate) async fn handle(
                         span_id,
                         ts_ms: started_ms,
                         duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                        upstream_ttfb_ms: None,
+                        config_version,
                         method: method.to_string(),
                         path: norm_path,
                         status: 403,
@@ -554,7 +577,7 @@ pub(crate) async fn handle(
             "paywall" => {
                 match evaluate_paywall(
                     h,
-                    &cfg,
+                    cfg,
                     &norm_path,
                     method.as_str(),
                     &headers,
@@ -642,6 +665,8 @@ pub(crate) async fn handle(
             span_id,
             ts_ms: started_ms,
             duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+            upstream_ttfb_ms: None,
+            config_version,
             method: method.to_string(),
             path: norm_path,
             status,
@@ -741,6 +766,8 @@ pub(crate) async fn handle(
             span_id,
             ts_ms: started_ms,
             duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+            upstream_ttfb_ms: None,
+            config_version,
             method: method.to_string(),
             path: norm_path,
             status,
@@ -786,6 +813,8 @@ pub(crate) async fn handle(
             span_id,
             ts_ms: started_ms,
             duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+            upstream_ttfb_ms: None,
+            config_version,
             method: method.to_string(),
             path: norm_path,
             status,
@@ -900,17 +929,22 @@ pub(crate) async fn handle(
     }
 
     let up_timeout = Duration::from_millis(cfg.proxy.upstream_response_timeout_ms.max(100));
+    let upstream_started_ms = guardkit_core::now_ms();
     let mut upstream_res =
         match tokio::time::timeout(up_timeout, h.client.request(upstream_req)).await {
             Ok(Ok(res)) => res,
             Ok(Err(e)) => {
+                h.core.record_upstream_error();
+                let now_err = guardkit_core::now_ms();
                 eprintln!("upstream error: {e}");
                 let r = plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway");
                 h.core.record_trace(guardkit_core::obs::TraceRecord {
                     trace_id: trace_id.clone(),
                     span_id,
                     ts_ms: started_ms,
-                    duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                    duration_ms: now_err.saturating_sub(started_ms),
+                    upstream_ttfb_ms: Some(now_err.saturating_sub(upstream_started_ms)),
+                    config_version,
                     method: method.to_string(),
                     path: norm_path,
                     status: 502,
@@ -930,13 +964,17 @@ pub(crate) async fn handle(
                 return attach_trace_headers(r, &trace_id, &traceparent);
             }
             Err(_) => {
+                h.core.record_upstream_error();
+                let now_err = guardkit_core::now_ms();
                 eprintln!("upstream response timeout ({}ms)", up_timeout.as_millis());
                 let r = plain_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout");
                 h.core.record_trace(guardkit_core::obs::TraceRecord {
                     trace_id: trace_id.clone(),
                     span_id,
                     ts_ms: started_ms,
-                    duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                    duration_ms: now_err.saturating_sub(started_ms),
+                    upstream_ttfb_ms: Some(now_err.saturating_sub(upstream_started_ms)),
+                    config_version,
                     method: method.to_string(),
                     path: norm_path,
                     status: 504,
@@ -956,6 +994,7 @@ pub(crate) async fn handle(
                 return attach_trace_headers(r, &trace_id, &traceparent);
             }
         };
+    let upstream_ttfb_ms = Some(guardkit_core::now_ms().saturating_sub(upstream_started_ms));
 
     // WebSocket 101 Switching Protocols bidirectional tunnel
     if is_ws && upstream_res.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -1007,6 +1046,8 @@ pub(crate) async fn handle(
         span_id,
         ts_ms: started_ms,
         duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+        upstream_ttfb_ms,
+        config_version,
         method: method.to_string(),
         path: norm_path.clone(),
         status: final_status,

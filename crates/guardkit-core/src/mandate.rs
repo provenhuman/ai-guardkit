@@ -143,6 +143,8 @@ pub struct AuditBundle {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReplayDiff {
     pub total_inspected: usize,
+    #[serde(default)]
+    pub reproducible: usize,
     pub changed: usize,
     pub escalations: usize,
     pub downgrades: usize,
@@ -551,6 +553,7 @@ pub fn verify_audit_chain(rows: &[AuditRow], gate_pk_hex: &str) -> Result<usize,
 /// with unknown/unreproducible signals.
 pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
     let mut total_inspected = 0usize;
+    let mut reproducible = 0usize;
     let mut changed = 0usize;
     let mut escalations = 0usize;
     let mut downgrades = 0usize;
@@ -567,8 +570,13 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
 
         let (new_score, has_unknown) = score_signals(&row.signals, candidate);
         if has_unknown {
+            // Unreproducible rows (e.g. policy_rule, ml_behavioral_score, or unknown future
+            // signals whose full inputs are not stored in AuditRow) are counted separately and
+            // MUST NOT distort the reproducible changed/escalation/downgrade totals.
             unreproducible += 1;
+            continue;
         }
+        reproducible += 1;
         let pow_grace = row.reason.as_deref() == Some("pow_grace_downgrade");
         let new_act = action_for_candidate(new_score, candidate, pow_grace);
         *new_actions.entry(new_act.to_string()).or_insert(0) += 1;
@@ -587,6 +595,7 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
 
     ReplayDiff {
         total_inspected,
+        reproducible,
         changed,
         escalations,
         downgrades,

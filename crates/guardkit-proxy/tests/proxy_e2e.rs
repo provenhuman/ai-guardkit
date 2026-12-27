@@ -3489,3 +3489,123 @@ async fn proxy_unverified_shared_nat_browsers_do_not_share_history_in_shadow_or_
         assert!(clean_body.contains("x-guard-action=allow"));
     }
 }
+
+#[tokio::test]
+async fn shadow_mode_preserves_capacity_rate_limit_and_atomic_reload_rejects_bad_bundle() {
+    let up_addr = spawn_mock_upstream().await;
+    let mut cfg = Config {
+        mode: "shadow".into(),
+        ..Default::default()
+    };
+    cfg.rate_limit.enabled = true;
+    cfg.rate_limit.requests_per_second = 0.01;
+    cfg.rate_limit.burst = 2;
+    cfg.rate_limit.exempt_allowlisted = false;
+    // enforce_in_shadow defaults to true
+
+    let (proxy_addr, core) = spawn_proxy(up_addr, Some(cfg)).await;
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let ac = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin_listener, ac).await;
+    });
+
+    let client = http_client();
+
+    // 1) Capacity protection: first 2 requests pass in shadow mode, 3rd hits 429 Too Many Requests
+    for i in 0..2 {
+        let r = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{proxy_addr}/shadow-cap-{i}"))
+                    .header(header::USER_AGENT, "curl/8.5.0")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let r_lim = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/shadow-cap-3"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_lim.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2) Atomic POST /reload rejects invalid policy/model bundle without bumping config_version
+    let bad_reload = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/reload"))
+                .body(Full::new(Bytes::from(
+                    r#"{"classifier":{"enabled":true,"model_path":"/nonexistent/model.json"}}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_reload.status(), StatusCode::BAD_REQUEST);
+    let bad_json: serde_json::Value =
+        serde_json::from_slice(&bad_reload.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(bad_json["reloaded"], false);
+    assert_eq!(bad_json["active_config_version"], 1);
+
+    // 3) Valid POST /reload bumps config_version to 2
+    let ok_reload = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/reload"))
+                .body(Full::new(Bytes::from(r#"{"mode":"shadow","thresholds":{"warn":22}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_reload.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&ok_reload.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_json["reloaded"], true);
+    assert_eq!(ok_json["config_version"], 2);
+
+    // 4) /stats and /metrics expose ingress, completion, and config_version telemetry
+    let stats_resp = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/stats"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(stats["ingress_connections_accepted"].as_u64().unwrap() >= 1);
+    assert!(stats["requests_completed_total"].as_u64().unwrap() >= 3);
+    assert_eq!(stats["config_version"].as_u64().unwrap(), 2);
+
+    let metrics_resp = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/metrics"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_txt = String::from_utf8(
+        metrics_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_txt.contains("guardkit_ingress_connections_total{result=\"accepted\"}"));
+    assert!(metrics_txt.contains("guardkit_requests_completed_total"));
+    assert!(metrics_txt.contains("guardkit_config_version 2"));
+}

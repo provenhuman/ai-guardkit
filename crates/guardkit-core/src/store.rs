@@ -1,6 +1,7 @@
 //! Sharded session store, bounded O(N) hysteresis eviction, and portable `StateSnapshot` types.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,11 @@ pub struct Session {
     pub recent_paths: Vec<(u64, String)>, // (ts_ms, content path) for agentic navigation velocity detection
     pub js_beacon_seen: bool,       // true when any /__ghp/beacon request arrived for this session
     pub js_telemetry_seen: bool,    // true only when structured JS BeaconTelemetry measurements were received
+    pub js_env_seen: bool,          // true only when JS environment fields (wd/hl/pl/zs) were explicitly measured
+    pub js_clock_seen: bool,        // true only when JS clock/rAF fields (el/rf) were explicitly measured
+    pub last_js_measurement_s: u64, // unix seconds of the latest JS measurement bound to this session
+    pub js_measurement_count: u32,  // total bound JS measurements observed in this session history
+    pub history_epoch: u64,         // monotonic history generation (starts at 1 for fresh in-memory session; increments on sync/reset)
     pub last_bot_evidence_s: u64,   // unix seconds of latest hard bot-only evidence (labyrinth/webdriver/cross-surface)
     pub last_bot_evidence_seq: u64, // event_seq of latest hard bot-only evidence
 }
@@ -83,14 +89,17 @@ struct SessionShard {
 }
 
 impl SessionShard {
-    fn maybe_cleanup(&mut self, cfg: &StoreCfg, now: u64, shard_cap: usize) {
+    fn maybe_cleanup(&mut self, cfg: &StoreCfg, now: u64, shard_cap: usize) -> u64 {
         self.ops = self.ops.wrapping_add(1);
         if self.ops % 64 == 0 || self.map.len() > shard_cap {
-            self.cleanup(cfg, now, shard_cap);
+            self.cleanup(cfg, now, shard_cap)
+        } else {
+            0
         }
     }
 
-    fn cleanup(&mut self, cfg: &StoreCfg, now: u64, shard_cap: usize) {
+    fn cleanup(&mut self, cfg: &StoreCfg, now: u64, shard_cap: usize) -> u64 {
+        let before = self.map.len();
         let sttl = cfg.session_ttl_s;
         self.map.retain(|_, st| {
             let active = now.saturating_sub(st.last_seen_s) <= sttl;
@@ -98,12 +107,14 @@ impl SessionShard {
             active || has_grace
         });
         evict_with_hysteresis(&mut self.map, shard_cap, |s| s.last_seen_s);
+        before.saturating_sub(self.map.len()) as u64
     }
 }
 
 /// 64-way sharded in-memory session table eliminating global store lock contention on hot paths.
 pub struct ShardedSessions {
     shards: Box<[Mutex<SessionShard>]>,
+    evicted_total: AtomicU64,
 }
 
 impl Default for ShardedSessions {
@@ -136,7 +147,12 @@ impl ShardedSessions {
         }
         Self {
             shards: shards.into_boxed_slice(),
+            evicted_total: AtomicU64::new(0),
         }
+    }
+
+    pub fn evicted_count(&self) -> u64 {
+        self.evicted_total.load(Ordering::Relaxed)
     }
 
     pub fn get_cloned(&self, sid: &str) -> Option<Session> {
@@ -161,9 +177,15 @@ impl ShardedSessions {
         let idx = session_shard_idx(sid, self.shards.len());
         let mut g = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
         let st = g.map.entry(sid.to_string()).or_default();
+        if st.history_epoch == 0 {
+            st.history_epoch = 1;
+        }
         st.last_seen_s = now;
         let out = f(st);
-        g.maybe_cleanup(cfg, now, per_shard_cap(cfg.max_sessions));
+        let evicted = g.maybe_cleanup(cfg, now, per_shard_cap(cfg.max_sessions));
+        if evicted > 0 {
+            self.evicted_total.fetch_add(evicted, Ordering::Relaxed);
+        }
         out
     }
 
@@ -226,6 +248,13 @@ impl ShardedSessions {
                     cur.consent_granted_seq.max(incoming.consent_granted_seq);
                 cur.js_beacon_seen |= incoming.js_beacon_seen;
                 cur.js_telemetry_seen |= incoming.js_telemetry_seen;
+                cur.js_env_seen |= incoming.js_env_seen;
+                cur.js_clock_seen |= incoming.js_clock_seen;
+                cur.last_js_measurement_s =
+                    cur.last_js_measurement_s.max(incoming.last_js_measurement_s);
+                cur.js_measurement_count =
+                    cur.js_measurement_count.max(incoming.js_measurement_count);
+                cur.history_epoch = cur.history_epoch.max(incoming.history_epoch).max(1);
                 cur.last_bot_evidence_s =
                     cur.last_bot_evidence_s.max(incoming.last_bot_evidence_s);
                 cur.last_bot_evidence_seq =

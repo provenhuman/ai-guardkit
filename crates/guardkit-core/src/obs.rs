@@ -55,6 +55,12 @@ pub struct TraceRecord {
     pub span_id: String,
     pub ts_ms: u64,
     pub duration_ms: u64,
+    /// Time until upstream response headers arrived (ms), distinct from total `duration_ms`.
+    #[serde(default)]
+    pub upstream_ttfb_ms: Option<u64>,
+    /// Active monotonic config/model bundle version at evaluation time.
+    #[serde(default)]
+    pub config_version: u64,
     pub method: String,
     pub path: String,
     pub status: u16,
@@ -78,6 +84,7 @@ pub struct TraceBuffer {
     rows: VecDeque<TraceRecord>,
     pending_otlp: VecDeque<TraceRecord>,
     max_rows: usize,
+    dropped_otlp: u64,
 }
 
 impl TraceBuffer {
@@ -86,7 +93,12 @@ impl TraceBuffer {
             rows: VecDeque::new(),
             pending_otlp: VecDeque::new(),
             max_rows: max_rows.max(1),
+            dropped_otlp: 0,
         }
+    }
+
+    pub fn dropped_otlp_count(&self) -> u64 {
+        self.dropped_otlp
     }
 
     pub fn push(&mut self, rec: TraceRecord, max_rows: usize) {
@@ -99,6 +111,7 @@ impl TraceBuffer {
         if enqueue_otlp {
             while self.pending_otlp.len() >= MAX_PENDING_OTLP_TRACES {
                 self.pending_otlp.pop_front();
+                self.dropped_otlp = self.dropped_otlp.saturating_add(1);
             }
             self.pending_otlp.push_back(rec.clone());
         }

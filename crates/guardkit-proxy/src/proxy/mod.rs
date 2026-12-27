@@ -409,11 +409,13 @@ pub async fn serve_listener_with_options(
         };
         let _ = sock.set_nodelay(true);
         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            core.record_ingress_rejected_max_connections();
             eprintln!("connection limit ({max_conns}) reached, rejecting {peer}");
             drop(sock);
             continue;
         };
         let Some(ip_permit) = ip_tracker.try_acquire(peer.ip()) else {
+            core.record_ingress_rejected_per_ip();
             eprintln!(
                 "per-IP connection limit ({}) reached for {}, rejecting",
                 pcfg.max_connections_per_ip,
@@ -423,6 +425,7 @@ pub async fn serve_listener_with_options(
             drop(sock);
             continue;
         };
+        core.record_ingress_accepted();
 
         let h = handler.clone();
         let inflight = in_flight.clone();
@@ -572,11 +575,13 @@ pub async fn serve_tls_listener_with_reload(
         };
         let _ = sock.set_nodelay(true);
         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+            core.record_ingress_rejected_max_connections();
             eprintln!("connection limit ({max_conns}) reached, rejecting {peer}");
             drop(sock);
             continue;
         };
         let Some(ip_permit) = ip_tracker.try_acquire(peer.ip()) else {
+            core.record_ingress_rejected_per_ip();
             eprintln!(
                 "per-IP connection limit ({}) reached for {}, rejecting",
                 pcfg.max_connections_per_ip,
@@ -586,6 +591,7 @@ pub async fn serve_tls_listener_with_reload(
             drop(sock);
             continue;
         };
+        core.record_ingress_accepted();
 
         let h = handler.clone();
         let acc = acceptor.read().unwrap_or_else(|e| e.into_inner()).clone();

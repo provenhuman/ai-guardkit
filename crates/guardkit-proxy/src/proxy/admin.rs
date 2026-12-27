@@ -246,12 +246,35 @@ async fn handle_admin(
                     "Provide config JSON in body or start with --config PATH",
                 );
             };
-            core.reload_config(new_cfg);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(full_body(r#"{"reloaded":true}"#))
-                .unwrap()
+            match core.try_reload_config(new_cfg) {
+                Ok(out) => {
+                    let body = serde_json::json!({
+                        "reloaded": true,
+                        "config_version": out.config_version,
+                        "model_source": out.model_source,
+                    })
+                    .to_string();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(full_body(body))
+                        .unwrap()
+                }
+                Err(reason) => {
+                    let body = serde_json::json!({
+                        "reloaded": false,
+                        "error": reason,
+                        "active_config_version": core.config_version(),
+                        "active_model_source": core.model_source(),
+                    })
+                    .to_string();
+                    Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(full_body(body))
+                        .unwrap()
+                }
+            }
         }
         ("POST", "/reload-tls") => {
             #[cfg(feature = "tls")]

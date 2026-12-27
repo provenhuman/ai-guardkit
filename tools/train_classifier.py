@@ -6,11 +6,12 @@ Reads labeled `--log-json` NDJSON rows (each row having `"label": "benign" | "bo
 or `"label": 0 | 1`), constructs the exact 16-element `(value, observed_mask)` vector
 used by `crates/guardkit-core/src/classifier.rs`, fits an L2-regularized logistic model
 with observed-mask weights strictly pinned to 0.0 (so unobserved channels NEVER shift
-the risk score), selects the lowest threshold achieving `FPR <= max_fpr` on benign
-traffic, and exports a validated JSON model file ready for `classifier.model_path`.
+the risk score), calibrates the threshold using the exact exported `f32` weights with
+`p >= threshold` semantics, validates on an independent holdout window, and refuses to
+export if no threshold satisfies `FPR <= max_fpr` (`no_feasible_threshold`).
 
 Usage:
-  python3 tools/train_classifier.py --logs labeled_prod.ndjson --out model.json --max-fpr 0.01
+  python3 tools/train_classifier.py --logs labeled_train.ndjson --eval-logs labeled_holdout.ndjson --out model.json --max-fpr 0.01
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import struct
 import sys
 from pathlib import Path
 
@@ -32,6 +34,31 @@ FEATURE_NAMES = [
     "js_clock_skew",
 ]
 INPUT_DIM = len(FEATURE_NAMES) * 2
+ENFORCED_ACTIONS = {"tarpit", "paywall", "challenge", "trap", "block"}
+STATIC_EXTS = (
+    ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+    ".svg", ".ico", ".woff", ".woff2", ".ttf", ".map", ".json",
+)
+
+
+def to_f32(v: float) -> float:
+    return struct.unpack("f", struct.pack("f", float(v)))[0]
+
+
+def quantize_exported_f32(weights: list[float], bias: float) -> tuple[list[float], float]:
+    """Match exact JSON round(..., 6) -> Rust `f32` deserialization."""
+    qw = [to_f32(round(v, 6)) for v in weights]
+    qb = to_f32(round(bias, 6))
+    return qw, qb
+
+
+def sigmoid_f32(z: float) -> float:
+    zf = to_f32(z)
+    if zf >= 20.0:
+        return 1.0
+    if zf <= -20.0:
+        return 0.0
+    return to_f32(1.0 / (1.0 + math.exp(-zf)))
 
 
 def sigmoid(z: float) -> float:
@@ -42,32 +69,67 @@ def sigmoid(z: float) -> float:
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def extract_features(row: dict) -> tuple[list[float], int]:
-    """Encode a `--log-json` row into the exact 16-element `(val, observed)` vector
-    expected by `guardkit_core::classifier::BehavioralFeatures::to_input_vec()`."""
-    sigs = set(row.get("signals") or [])
-    unks = set(row.get("unknowns") or [])
-    method = str(row.get("method") or "GET").upper()
-    verified_session = "session_unverified" not in unks
+def _is_navigation_candidate(method: str, path: str) -> bool:
+    if method != "GET":
+        return False
+    base = path.split("?", 1)[0].lower()
+    if base.startswith("/__ghp/") or base in ("/favicon.ico", "/robots.txt", "/sitemap.xml"):
+        return False
+    return not any(base.endswith(ext) for ext in STATIC_EXTS)
 
-    slots: list[float | None] = [
-        # 0: tls_non_browser (None when TLS unterminated / no JA4)
-        None if ("tls_unterminated" in unks or not row.get("ja4")) else (1.0 if ("ja4_mismatch" in sigs or "ja3_mismatch" in sigs) else 0.0),
-        # 1: ua_automated
-        1.0 if "ua_suspicious" in sigs else 0.0,
-        # 2: missing_accept_lang
-        1.0 if "missing_accept_language" in sigs else 0.0,
-        # 3: missing_sec_fetch (GET only)
-        (1.0 if "no_sec_fetch" in sigs else 0.0) if method == "GET" else None,
-        # 4: timing_regularity (only when verified session has >=6 timestamps)
-        (1.0 if "uniform_jitter" in sigs else 0.0) if (verified_session and "timing_insufficient" not in unks) else None,
-        # 5: nav_velocity_ratio (verified session only)
-        (1.0 if "nav_velocity_linear" in sigs else 0.0) if verified_session else None,
-        # 6: js_automated (only when JS telemetry was actually observed & bound)
-        (1.0 if "headless_js" in sigs else 0.0) if (verified_session and "js_unobserved" not in unks) else None,
-        # 7: js_clock_skew
-        (1.0 if "clock_skew_js" in sigs else 0.0) if (verified_session and "js_unobserved" not in unks) else None,
-    ]
+
+def extract_features(row: dict) -> tuple[list[float], int]:
+    """Encode a `--log-json` or core snapshot row into the exact 16-element `(val, observed)`
+    vector expected by `guardkit_core::classifier::BehavioralFeatures::to_input_vec()`."""
+    # Prefer exact versioned snapshot emitted by GuardCore when present
+    raw_snap = row.get("ml_features")
+    if isinstance(raw_snap, list) and len(raw_snap) == len(FEATURE_NAMES):
+        slots: list[float | None] = [
+            None if v is None else max(0.0, min(1.0, float(v))) for v in raw_snap
+        ]
+    else:
+        sigs = set(row.get("signals") or [])
+        unks = set(row.get("unknowns") or [])
+        method = str(row.get("method") or "GET").upper()
+        path = str(row.get("path") or "/")
+        verified_session = "session_unverified" not in unks
+        track_nav = _is_navigation_candidate(method, path)
+
+        js_env_obs = (
+            verified_session
+            and "js_unobserved" not in unks
+            and "js_env_unobserved" not in unks
+        )
+        js_clock_obs = (
+            verified_session
+            and "js_unobserved" not in unks
+            and "js_clock_unobserved" not in unks
+        )
+
+        slots = [
+            # 0: tls_non_browser (None when TLS unterminated / no JA4)
+            None if ("tls_unterminated" in unks or not row.get("ja4")) else (
+                1.0 if ("ja4_mismatch" in sigs or "ja3_mismatch" in sigs) else 0.0
+            ),
+            # 1: ua_automated
+            1.0 if "ua_suspicious" in sigs else 0.0,
+            # 2: missing_accept_lang
+            1.0 if "missing_accept_language" in sigs else 0.0,
+            # 3: missing_sec_fetch (GET only)
+            (1.0 if "no_sec_fetch" in sigs else 0.0) if method == "GET" else None,
+            # 4: timing_regularity (only when verified session has >=6 timestamps)
+            (1.0 if "uniform_jitter" in sigs else 0.0)
+            if (verified_session and "timing_insufficient" not in unks)
+            else None,
+            # 5: nav_velocity_ratio (verified session + GET navigation candidate only, matching core track_nav)
+            (1.0 if "nav_velocity_linear" in sigs else 0.0)
+            if (verified_session and track_nav)
+            else None,
+            # 6: js_automated (only when JS env fields were actually observed & bound)
+            (1.0 if "headless_js" in sigs else 0.0) if js_env_obs else None,
+            # 7: js_clock_skew (only when JS clock/rAF fields were actually observed & bound)
+            (1.0 if "clock_skew_js" in sigs else 0.0) if js_clock_obs else None,
+        ]
 
     vec = [0.0] * INPUT_DIM
     obs = 0
@@ -91,6 +153,13 @@ def parse_label(raw) -> int | None:
         if s in ("benign", "human", "allow", "0", "false"):
             return 0
     return None
+
+
+def predict_f32(x: list[float], weights_f32: list[float], bias_f32: float) -> float:
+    acc = bias_f32
+    for wi, xi in zip(weights_f32, x):
+        acc = to_f32(acc + to_f32(wi * to_f32(xi)))
+    return sigmoid_f32(acc)
 
 
 def train_logistic(
@@ -123,6 +192,44 @@ def train_logistic(
     return w, b
 
 
+def evaluate_exported_f32(
+    xs: list[list[float]],
+    ys: list[int],
+    weights: list[float],
+    bias: float,
+    threshold: float,
+    actions: list[str | None] | None = None,
+) -> dict:
+    """Evaluate exact exported f32 weights with `p >= threshold` semantics."""
+    qw, qb = quantize_exported_f32(weights, bias)
+    th_f32 = to_f32(threshold)
+    probs = [predict_f32(x, qw, qb) for x in xs]
+    benign_total = sum(1 for y in ys if y == 0)
+    bot_total = sum(1 for y in ys if y == 1)
+    fp = sum(1 for p, y in zip(probs, ys) if y == 0 and p >= th_f32)
+    tp = sum(1 for p, y in zip(probs, ys) if y == 1 and p >= th_f32)
+    fpr = (fp / benign_total) if benign_total > 0 else None
+    tpr = (tp / bot_total) if bot_total > 0 else None
+
+    benign_final_enforced_pct = None
+    if actions is not None and benign_total > 0:
+        enforced_benign = sum(
+            1 for a, y in zip(actions, ys) if y == 0 and (a or "") in ENFORCED_ACTIONS
+        )
+        benign_final_enforced_pct = round((enforced_benign / benign_total) * 100.0, 2)
+
+    return {
+        "threshold": round(float(threshold), 4),
+        "ml_fpr_pct": round(fpr * 100.0, 2) if fpr is not None else None,
+        "ml_tpr_pct": round(tpr * 100.0, 2) if tpr is not None else None,
+        "fp": fp,
+        "tp": tp,
+        "benign_samples": benign_total,
+        "bot_samples": bot_total,
+        "benign_existing_enforced_pct": benign_final_enforced_pct,
+    }
+
+
 def calibrate_threshold(
     xs: list[list[float]],
     ys: list[int],
@@ -130,36 +237,82 @@ def calibrate_threshold(
     bias: float,
     max_fpr: float = 0.01,
 ) -> dict:
-    probs = [sigmoid(bias + sum(wi * xi for wi, xi in zip(weights, x))) for x in xs]
+    """Select the threshold on exact exported f32 weights satisfying `FPR <= max_fpr`.
+    Returns `feasible: False, status: 'no_feasible_threshold'` when no candidate threshold passes."""
+    qw, qb = quantize_exported_f32(weights, bias)
+    probs = [predict_f32(x, qw, qb) for x in xs]
     benign_total = sum(1 for y in ys if y == 0)
     bot_total = sum(1 for y in ys if y == 1)
 
-    best_th = 0.95
-    best_tpr = 0.0
-    best_fpr = 0.0
+    if benign_total == 0:
+        return {
+            "feasible": False,
+            "status": "no_benign_samples",
+            "recommended_threshold": None,
+            "tpr_pct": None,
+            "fpr_pct": None,
+            "min_observed_fpr_pct": None,
+            "benign_samples": 0,
+            "bot_samples": bot_total,
+        }
+
+    best_th: float | None = None
+    best_tpr = -1.0
+    best_fpr = 1.0
+    min_fpr = 1.0
     for step in range(50, 99):
         th = round(step / 100.0, 2)
-        fp = sum(1 for p, y in zip(probs, ys) if y == 0 and p >= th)
-        tp = sum(1 for p, y in zip(probs, ys) if y == 1 and p >= th)
-        fpr = (fp / benign_total) if benign_total > 0 else 0.0
+        th_f32 = to_f32(th)
+        fp = sum(1 for p, y in zip(probs, ys) if y == 0 and p >= th_f32)
+        tp = sum(1 for p, y in zip(probs, ys) if y == 1 and p >= th_f32)
+        fpr = fp / benign_total
         tpr = (tp / bot_total) if bot_total > 0 else 0.0
-        if fpr <= max_fpr and (tpr > best_tpr or (tpr == best_tpr and th > best_th)):
+        if (bot_total == 0 or tp > 0) and fpr < min_fpr:
+            min_fpr = fpr
+        if fpr <= max_fpr and (bot_total == 0 or tp > 0) and (
+            best_th is None or tpr > best_tpr or (tpr == best_tpr and th > best_th)
+        ):
             best_th = th
             best_tpr = tpr
             best_fpr = fpr
 
+    if best_th is None:
+        return {
+            "feasible": False,
+            "status": "no_feasible_threshold",
+            "recommended_threshold": None,
+            "tpr_pct": None,
+            "fpr_pct": None,
+            "min_observed_fpr_pct": round(min_fpr * 100.0, 2),
+            "benign_samples": benign_total,
+            "bot_samples": bot_total,
+        }
+
     return {
+        "feasible": True,
+        "status": "ok",
         "recommended_threshold": best_th,
         "tpr_pct": round(best_tpr * 100.0, 2) if bot_total > 0 else None,
-        "fpr_pct": round(best_fpr * 100.0, 2) if benign_total > 0 else None,
+        "fpr_pct": round(best_fpr * 100.0, 2),
+        "min_observed_fpr_pct": round(min_fpr * 100.0, 2),
         "benign_samples": benign_total,
         "bot_samples": bot_total,
     }
 
 
-def load_labeled_ndjson(path: Path, min_observed: int = 3) -> tuple[list[list[float]], list[int], int]:
+def load_labeled_ndjson(
+    path: Path, min_observed: int = 3
+) -> tuple[list[list[float]], list[int], int]:
+    xs, ys, _actions, skipped = load_labeled_ndjson_with_actions(path, min_observed=min_observed)
+    return xs, ys, skipped
+
+
+def load_labeled_ndjson_with_actions(
+    path: Path, min_observed: int = 3
+) -> tuple[list[list[float]], list[int], list[str | None], int]:
     xs: list[list[float]] = []
     ys: list[int] = []
+    actions: list[str | None] = []
     skipped_sparse = 0
     for line in path.read_text(encoding="utf-8").splitlines():
         s = line.strip()
@@ -175,26 +328,100 @@ def load_labeled_ndjson(path: Path, min_observed: int = 3) -> tuple[list[list[fl
             continue
         xs.append(vec)
         ys.append(lbl)
-    return xs, ys, skipped_sparse
+        act = row.get("action")
+        actions.append(str(act) if isinstance(act, str) else None)
+    return xs, ys, actions, skipped_sparse
 
 
-def main() -> int:
+def _temporal_split(
+    xs: list[list[float]],
+    ys: list[int],
+    actions: list[str | None],
+    holdout_frac: float,
+) -> tuple[
+    list[list[float]], list[int],
+    list[list[float]], list[int], list[str | None],
+]:
+    """Chronological split preserving time order within each class (no shuffling)."""
+    if holdout_frac <= 0.0 or holdout_frac >= 0.8:
+        return xs, ys, [], [], []
+    benign_idx = [i for i, y in enumerate(ys) if y == 0]
+    bot_idx = [i for i, y in enumerate(ys) if y == 1]
+    if len(benign_idx) < 4 or len(bot_idx) < 4:
+        return xs, ys, [], [], []
+    b_cut = max(1, int(len(benign_idx) * (1.0 - holdout_frac)))
+    a_cut = max(1, int(len(bot_idx) * (1.0 - holdout_frac)))
+    eval_set = set(benign_idx[b_cut:] + bot_idx[a_cut:])
+    tr_x, tr_y = [], []
+    ev_x, ev_y, ev_a = [], [], []
+    for i, (x, y, a) in enumerate(zip(xs, ys, actions)):
+        if i in eval_set:
+            ev_x.append(x)
+            ev_y.append(y)
+            ev_a.append(a)
+        else:
+            tr_x.append(x)
+            tr_y.append(y)
+    return tr_x, tr_y, ev_x, ev_y, ev_a
+
+
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Train & calibrate GuardKit local behavioral model JSON")
-    ap.add_argument("--logs", required=True, help="Path to labeled --log-json NDJSON file")
+    ap.add_argument("--logs", required=True, help="Path to labeled --log-json NDJSON file (train)")
+    ap.add_argument("--eval-logs", default=None, help="Optional independent holdout NDJSON file")
     ap.add_argument("--out", required=True, help="Output path for BehavioralModel JSON")
     ap.add_argument("--max-fpr", type=float, default=0.01, help="Maximum allowed benign FPR (default: 0.01)")
     ap.add_argument("--min-observed", type=int, default=3, help="Minimum observed features per training row")
+    ap.add_argument("--holdout-frac", type=float, default=0.25, help="Chronological holdout fraction when --eval-logs is omitted (0 to disable)")
     ap.add_argument("--epochs", type=int, default=400)
     ap.add_argument("--l2", type=float, default=0.05)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    xs, ys, skipped = load_labeled_ndjson(Path(args.logs), min_observed=args.min_observed)
+    xs, ys, actions, skipped = load_labeled_ndjson_with_actions(
+        Path(args.logs), min_observed=args.min_observed
+    )
     if not xs or len(set(ys)) < 2:
         print("error: need both benign (0) and bot (1) labeled rows with >= min_observed features", file=sys.stderr)
         return 2
 
-    weights, bias = train_logistic(xs, ys, l2=args.l2, epochs=args.epochs)
-    cal = calibrate_threshold(xs, ys, weights, bias, max_fpr=args.max_fpr)
+    if args.eval_logs:
+        tr_x, tr_y = xs, ys
+        ev_x, ev_y, ev_a, ev_skipped = load_labeled_ndjson_with_actions(
+            Path(args.eval_logs), min_observed=args.min_observed
+        )
+    else:
+        tr_x, tr_y, ev_x, ev_y, ev_a = _temporal_split(xs, ys, actions, args.holdout_frac)
+        ev_skipped = 0
+
+    weights, bias = train_logistic(tr_x, tr_y, l2=args.l2, epochs=args.epochs)
+    cal = calibrate_threshold(tr_x, tr_y, weights, bias, max_fpr=args.max_fpr)
+    if not cal["feasible"]:
+        print(
+            f"error: {cal['status']} — no threshold in [0.50..0.98] achieved FPR <= {args.max_fpr*100:.2f}% "
+            f"(min_observed_fpr={cal['min_observed_fpr_pct']}%, benign={cal['benign_samples']}, bot={cal['bot_samples']}); "
+            "refusing to export model.",
+            file=sys.stderr,
+        )
+        return 3
+
+    holdout_report = None
+    if ev_x:
+        holdout_report = evaluate_exported_f32(
+            ev_x, ev_y, weights, bias, cal["recommended_threshold"], actions=ev_a
+        )
+        if (
+            holdout_report["ml_fpr_pct"] is not None
+            and holdout_report["ml_fpr_pct"] > args.max_fpr * 100.0 + 1e-9
+        ):
+            print(
+                f"error: holdout_fpr_exceeded — exported f32 model achieved holdout ML FPR="
+                f"{holdout_report['ml_fpr_pct']}% > cap={args.max_fpr*100:.2f}% "
+                f"(benign={holdout_report['benign_samples']}, bot={holdout_report['bot_samples']}); "
+                "refusing to export model.",
+                file=sys.stderr,
+            )
+            return 4
+
     model_obj = {
         "kind": "logistic",
         "weights": [round(v, 6) for v in weights],
@@ -203,8 +430,24 @@ def main() -> int:
     Path(args.out).write_text(json.dumps(model_obj, indent=2) + "\n", encoding="utf-8")
 
     print(f"Saved calibrated logistic model to {args.out}")
-    print(f"  samples: benign={cal['benign_samples']}, bot={cal['bot_samples']}, skipped_sparse={skipped}")
-    print(f"  calibrated threshold={cal['recommended_threshold']} -> TPR={cal['tpr_pct']}%, FPR={cal['fpr_pct']}% (cap={args.max_fpr*100:.2f}%)")
+    print(f"  train samples: benign={cal['benign_samples']}, bot={cal['bot_samples']}, skipped_sparse={skipped}")
+    print(
+        f"  calibrated threshold={cal['recommended_threshold']} (exported f32, >=) -> "
+        f"train ML TPR={cal['tpr_pct']}%, ML FPR={cal['fpr_pct']}% (cap={args.max_fpr*100:.2f}%)"
+    )
+    if holdout_report is not None:
+        print(
+            f"  holdout samples: benign={holdout_report['benign_samples']}, bot={holdout_report['bot_samples']}, skipped_sparse={ev_skipped}"
+        )
+        extra = (
+            f", benign_existing_enforced={holdout_report['benign_existing_enforced_pct']}%"
+            if holdout_report["benign_existing_enforced_pct"] is not None
+            else ""
+        )
+        print(
+            f"  holdout (exported f32, >=): ML TPR={holdout_report['ml_tpr_pct']}%, "
+            f"ML FPR={holdout_report['ml_fpr_pct']}%{extra}"
+        )
     print("  learned feature weights:")
     for i, name in enumerate(FEATURE_NAMES):
         print(f"    {name:22s}: {weights[i * 2]:+.4f} (mask_weight={weights[i * 2 + 1]:.1f})")

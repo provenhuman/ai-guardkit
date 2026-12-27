@@ -343,6 +343,8 @@ mod tests {
             span_id: "00f067aa0ba902b7".into(),
             ts_ms: 1_700_000_000_000,
             duration_ms: 12,
+            upstream_ttfb_ms: Some(10),
+            config_version: 1,
             method: "GET".into(),
             path: "/docs".into(),
             status: 200,

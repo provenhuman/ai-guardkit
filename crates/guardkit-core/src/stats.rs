@@ -37,6 +37,11 @@ pub struct Stats {
     pub consent_misrepresented: u64,
     pub rate_limited_total: u64,
     pub fp_guard_trips: u64,
+    pub ingress_connections_accepted: u64,
+    pub ingress_rejected_max_connections: u64,
+    pub ingress_rejected_per_ip_limit: u64,
+    pub requests_completed_total: u64,
+    pub upstream_errors_total: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
@@ -75,6 +80,16 @@ pub struct StatsSnapshot {
     pub rate_limited_total: u64,
     pub fp_guard_trips: u64,
     pub fp_guard_active: bool,
+    pub ingress_connections_accepted: u64,
+    pub ingress_rejected_max_connections: u64,
+    pub ingress_rejected_per_ip_limit: u64,
+    pub requests_completed_total: u64,
+    pub upstream_errors_total: u64,
+    pub sessions_evicted_total: u64,
+    pub traces_dropped_otlp_total: u64,
+    pub audit_dropped_total: u64,
+    pub config_version: u64,
+    pub model_source: String,
     pub active_sessions: usize,
     pub active_challenges: usize,
     pub stored_attributions: usize,
@@ -232,6 +247,77 @@ impl StatsSnapshot {
             "guardkit_fp_guard_active {}",
             if self.fp_guard_active { 1 } else { 0 }
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_ingress_connections_total Ingress TCP connections accepted or rejected by capacity limits before inspection."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_ingress_connections_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_ingress_connections_total{{result=\"accepted\"}} {}",
+            self.ingress_connections_accepted
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_ingress_connections_total{{result=\"rejected_max_connections\"}} {}",
+            self.ingress_rejected_max_connections
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_ingress_connections_total{{result=\"rejected_per_ip_limit\"}} {}",
+            self.ingress_rejected_per_ip_limit
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_requests_completed_total HTTP requests completed and returned to clients."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_requests_completed_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_requests_completed_total {}",
+            self.requests_completed_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_upstream_errors_total Upstream proxy errors (timeouts/connect failures)."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_upstream_errors_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_upstream_errors_total {}",
+            self.upstream_errors_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_telemetry_losses_total Evicted sessions and dropped async telemetry rows."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_telemetry_losses_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_telemetry_losses_total{{kind=\"sessions_evicted\"}} {}",
+            self.sessions_evicted_total
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_telemetry_losses_total{{kind=\"otlp_traces_dropped\"}} {}",
+            self.traces_dropped_otlp_total
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_telemetry_losses_total{{kind=\"audit_rows_dropped\"}} {}",
+            self.audit_dropped_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_config_version Active monotonic configuration & model bundle version."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_config_version gauge");
+        let _ = writeln!(out, "guardkit_config_version {}", self.config_version);
 
         out
     }
