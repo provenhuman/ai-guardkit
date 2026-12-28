@@ -42,6 +42,8 @@ pub struct Stats {
     pub ingress_rejected_per_ip_limit: u64,
     pub requests_completed_total: u64,
     pub upstream_errors_total: u64,
+    pub state_save_errors_total: u64,
+    pub state_last_saved_s: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
@@ -85,6 +87,8 @@ pub struct StatsSnapshot {
     pub ingress_rejected_per_ip_limit: u64,
     pub requests_completed_total: u64,
     pub upstream_errors_total: u64,
+    pub state_save_errors_total: u64,
+    pub state_last_saved_s: u64,
     pub sessions_evicted_total: u64,
     pub traces_dropped_otlp_total: u64,
     pub audit_dropped_total: u64,
@@ -310,6 +314,31 @@ impl StatsSnapshot {
             out,
             "guardkit_telemetry_losses_total{{kind=\"audit_rows_dropped\"}} {}",
             self.audit_dropped_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_state_save_errors_total Total failed --state-file persistence attempts."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_state_save_errors_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_state_save_errors_total {}",
+            self.state_save_errors_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_state_last_saved_timestamp_seconds Unix timestamp of the last successful fsynced --state-file save (0 if never saved)."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE guardkit_state_last_saved_timestamp_seconds gauge"
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_state_last_saved_timestamp_seconds {}",
+            self.state_last_saved_s
         );
 
         let _ = writeln!(

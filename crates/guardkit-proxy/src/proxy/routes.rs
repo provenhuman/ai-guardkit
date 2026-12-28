@@ -143,11 +143,11 @@ pub(crate) async fn try_guard_route(
             );
         };
 
-        let settlement: Result<(String, Option<String>, String), &'static str> =
+        let settlement: Result<(String, Option<String>, String), (&'static str, bool)> =
             if cfg.paywall.facilitator_url.is_some() {
                 let claim = core.lock_paywall().claim_external_payment(sig, 3600);
                 if let Some(claim_key) = claim {
-                    let res = crate::x402::verify_and_settle(
+                    match crate::x402::verify_and_settle(
                         &h.buffered_client,
                         &cfg.paywall,
                         &topup_path,
@@ -155,18 +155,22 @@ pub(crate) async fn try_guard_route(
                         sig,
                     )
                     .await
-                    .map(|s| (s.payer, s.transaction, s.payment_response_b64));
-                    if let Err(err) = &res {
-                        if matches!(
-                            *err,
-                            "facilitator_verify_error" | "facilitator_settle_error"
-                        ) {
-                            core.lock_paywall().release_external_payment(&claim_key);
+                    {
+                        Ok(s) => Ok((s.payer, s.transaction, s.payment_response_b64)),
+                        Err(err) => {
+                            let is_uncertain =
+                                err == crate::x402::FacilitatorError::SettleUncertain;
+                            if is_uncertain {
+                                core.lock_paywall()
+                                    .mark_external_payment_uncertain(&claim_key, 86_400);
+                            } else {
+                                core.lock_paywall().release_external_payment(&claim_key);
+                            }
+                            Err((err.as_reason(), is_uncertain))
                         }
                     }
-                    res
                 } else {
-                    Err("payment_replay")
+                    Err(("payment_replay", false))
                 }
             } else {
                 let mut topup_cfg = cfg.paywall.clone();
@@ -182,8 +186,10 @@ pub(crate) async fn try_guard_route(
                         payment_response_b64,
                         ..
                     } => Ok((payer, None, payment_response_b64)),
-                    guardkit_core::paywall::PaywallOutcome::Required { reason } => Err(reason),
-                    guardkit_core::paywall::PaywallOutcome::Free => Err("unexpected_free"),
+                    guardkit_core::paywall::PaywallOutcome::Required { reason } => {
+                        Err((reason, false))
+                    }
+                    guardkit_core::paywall::PaywallOutcome::Free => Err(("unexpected_free", false)),
                 }
             };
 
@@ -199,9 +205,13 @@ pub(crate) async fn try_guard_route(
                     &payer,
                     tx_hash.as_deref(),
                 );
-                if let Err(e) = core.flush_state_if_configured() {
-                    eprintln!("warning: immediate state flush after topup failed: {e}");
-                }
+                let (persisted, persist_error) = match core.flush_state_if_configured() {
+                    Ok(wrote) => (wrote, None),
+                    Err(e) => {
+                        eprintln!("warning: immediate state flush after topup failed: {e}");
+                        (false, Some(e.to_string()))
+                    }
+                };
                 let body = serde_json::json!({
                     "settled": true,
                     "payer": payer,
@@ -209,6 +219,8 @@ pub(crate) async fn try_guard_route(
                     "credits_added": added,
                     "balance": bal,
                     "transaction": tx_hash,
+                    "persisted": persisted,
+                    "persist_error": persist_error,
                 })
                 .to_string();
                 let mut resp = Response::builder()
@@ -221,7 +233,12 @@ pub(crate) async fn try_guard_route(
                 }
                 return Some(resp.body(full_body(body)).unwrap());
             }
-            Err(reason) => {
+            Err((_reason, true)) => {
+                return Some(super::paywall_flow::build_uncertain_settlement_response(
+                    &topup_path,
+                ));
+            }
+            Err((reason, false)) => {
                 let ch = guardkit_core::paywall::build_topup_challenge(
                     &cfg.paywall,
                     &topup_path,

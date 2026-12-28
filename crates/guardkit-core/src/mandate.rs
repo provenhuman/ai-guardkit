@@ -145,12 +145,16 @@ pub struct ReplayDiff {
     pub total_inspected: usize,
     #[serde(default)]
     pub reproducible: usize,
+    #[serde(default)]
+    pub comparable: bool,
     pub changed: usize,
     pub escalations: usize,
     pub downgrades: usize,
     #[serde(default)]
     pub unreproducible: usize,
     pub old_actions: HashMap<String, usize>,
+    #[serde(default)]
+    pub old_actions_reproducible: HashMap<String, usize>,
     pub new_actions: HashMap<String, usize>,
 }
 
@@ -566,6 +570,7 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
     let mut downgrades = 0usize;
     let mut unreproducible = 0usize;
     let mut old_actions: HashMap<String, usize> = HashMap::new();
+    let mut old_actions_reproducible: HashMap<String, usize> = HashMap::new();
     let mut new_actions: HashMap<String, usize> = HashMap::new();
     let candidate_has_unreproducible_rules =
         candidate.policies.iter().any(|p| p.enabled) || candidate.classifier.enabled;
@@ -586,6 +591,9 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
             continue;
         }
         reproducible += 1;
+        *old_actions_reproducible
+            .entry(row.action.clone())
+            .or_insert(0) += 1;
         let pow_grace = row.reason.as_deref() == Some("pow_grace_downgrade");
         let new_act = action_for_candidate(new_score, candidate, pow_grace);
         *new_actions.entry(new_act.to_string()).or_insert(0) += 1;
@@ -605,11 +613,13 @@ pub fn replay_compare(rows: &[AuditRow], candidate: &Config) -> ReplayDiff {
     ReplayDiff {
         total_inspected,
         reproducible,
+        comparable: reproducible > 0,
         changed,
         escalations,
         downgrades,
         unreproducible,
         old_actions,
+        old_actions_reproducible,
         new_actions,
     }
 }

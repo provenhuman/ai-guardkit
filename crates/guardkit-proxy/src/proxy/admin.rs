@@ -591,14 +591,24 @@ async fn handle_admin(
             }
             let bal = core.lock_paywall().add_credits(payer, amount);
             core.mark_billing_dirty();
-            if let Err(e) = core.flush_state_if_configured() {
-                eprintln!("warning: immediate state flush after credit grant failed: {e}");
-            }
+            let (persisted, persist_error) = match core.flush_state_if_configured() {
+                Ok(wrote) => (wrote, None),
+                Err(e) => {
+                    eprintln!("warning: immediate state flush after credit grant failed: {e}");
+                    (false, Some(e.to_string()))
+                }
+            };
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(full_body(
-                    serde_json::json!({ "payer": payer, "balance": bal }).to_string(),
+                    serde_json::json!({
+                        "payer": payer,
+                        "balance": bal,
+                        "persisted": persisted,
+                        "persist_error": persist_error,
+                    })
+                    .to_string(),
                 ))
                 .unwrap()
         }

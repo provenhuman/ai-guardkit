@@ -25,12 +25,20 @@ pub struct PaywallCfg {
     pub enabled: bool,
     /// Price string per request (e.g. `"0.001"` USD).
     pub price_usd: String,
-    /// Payment asset identifier (e.g. `"USDC"` or `"USD"`).
+    /// Payment asset identifier (e.g. `"USDC"` or token contract address for x402 v2).
     pub asset: String,
-    /// Settlement network or rail (e.g. `"base"`, `"solana"`, `"prepaid"`).
+    /// Decimal places for `asset` used to convert `price_usd` / `topup_price_usd` into integer
+    /// atomic units without floating-point math (default: `6` for USDC).
+    pub asset_decimals: u8,
+    /// Settlement network or CAIP-2 identifier (e.g. `"eip155:8453"`, legacy alias `"base"`).
     pub network: String,
     /// Merchant wallet address or billing recipient ID.
     pub pay_to: String,
+    /// x402 v2 `maxTimeoutSeconds` advertised in challenge and sent to facilitator (default: 60).
+    pub max_timeout_seconds: u64,
+    /// Optional explicit public origin (e.g. `"https://api.example.com"`) used to form
+    /// top-level `resource.url` in x402 v2 challenges without guessing hostnames.
+    pub public_origin: Option<String>,
     /// Paths that are always free (default: robots.txt, sitemap.xml, .well-known/*).
     pub free_paths: Vec<String>,
     /// Optional subset of paths subject to paywall (empty = all non-free paths).
@@ -58,8 +66,11 @@ impl Default for PaywallCfg {
             enabled: false,
             price_usd: "0.001".to_string(),
             asset: "USDC".to_string(),
-            network: "base".to_string(),
+            asset_decimals: 6,
+            network: "eip155:8453".to_string(),
             pay_to: "0x0000000000000000000000000000000000000000".to_string(),
+            max_timeout_seconds: 60,
+            public_origin: None,
             free_paths: vec![
                 "/robots.txt".into(),
                 "/sitemap.xml".into(),
@@ -117,6 +128,9 @@ pub struct PaywallEngine {
     credits: HashMap<String, u64>,
     /// Seen receipt nonces mapped to their expiry unix timestamp (`exp_s`).
     seen_nonces: HashMap<String, u64>,
+    /// External payment claim keys whose facilitator `/settle` outcome was uncertain (timeout/5xx);
+    /// retained to prevent double-settlement on retry until operator reconciliation.
+    uncertain_settlements: HashMap<String, u64>,
 }
 
 impl PaywallEngine {
@@ -160,6 +174,58 @@ impl PaywallEngine {
         self.check_payment_with_sid(cfg, path, headers, verified_operator, None)
     }
 
+    /// Returns true when `path` is exempt from paywall (free path or outside `protected_paths`).
+    pub fn is_path_free(&self, cfg: &PaywallCfg, path: &str) -> bool {
+        if path_matches_any(path, &cfg.free_paths) {
+            return true;
+        }
+        !cfg.protected_paths.is_empty() && !path_matches_any(path, &cfg.protected_paths)
+    }
+
+    /// Check whether a verified operator or session has >= 1 prepaid credit WITHOUT deducting it.
+    pub fn peek_prepaid_payer(
+        &self,
+        verified_operator: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Option<String> {
+        for candidate in [verified_operator, session_id].into_iter().flatten() {
+            if self.credits.get(candidate).copied().unwrap_or(0) > 0 {
+                return Some(candidate.to_string());
+            }
+        }
+        None
+    }
+
+    /// Deduct 1 prepaid credit for `payer` (called AFTER authorization/execution succeeds).
+    pub fn consume_prepaid_credit(
+        &mut self,
+        _cfg: &PaywallCfg,
+        payer: &str,
+        path: &str,
+    ) -> Option<PaywallOutcome> {
+        let bal = self.credits.get_mut(payer)?;
+        if *bal == 0 {
+            return None;
+        }
+        *bal -= 1;
+        let remaining = *bal;
+        let resp_json = serde_json::json!({
+            "x402Version": 2,
+            "success": true,
+            "settled": true,
+            "method": "prepaid_credits",
+            "payer": payer,
+            "remainingCredits": remaining,
+            "resource": path,
+        })
+        .to_string();
+        Some(PaywallOutcome::Paid {
+            payer: payer.to_string(),
+            settled_via: "prepaid_credits",
+            payment_response_b64: base64_std_encode(resp_json.as_bytes()),
+        })
+    }
+
     /// Check free-path rules and prepaid credit balance without evaluating or rejecting
     /// `PAYMENT-SIGNATURE` headers (used before calling an external x402 facilitator so valid
     /// external payments do not log a false local rejection).
@@ -170,33 +236,11 @@ impl PaywallEngine {
         verified_operator: Option<&str>,
         session_id: Option<&str>,
     ) -> Option<PaywallOutcome> {
-        if path_matches_any(path, &cfg.free_paths) {
+        if self.is_path_free(cfg, path) {
             return Some(PaywallOutcome::Free);
         }
-        if !cfg.protected_paths.is_empty() && !path_matches_any(path, &cfg.protected_paths) {
-            return Some(PaywallOutcome::Free);
-        }
-        for candidate in [verified_operator, session_id].into_iter().flatten() {
-            if let Some(bal) = self.credits.get_mut(candidate) {
-                if *bal > 0 {
-                    *bal -= 1;
-                    let remaining = *bal;
-                    let resp_json = serde_json::json!({
-                        "x402Version": 2,
-                        "settled": true,
-                        "method": "prepaid_credits",
-                        "payer": candidate,
-                        "remainingCredits": remaining,
-                        "resource": path,
-                    })
-                    .to_string();
-                    return Some(PaywallOutcome::Paid {
-                        payer: candidate.to_string(),
-                        settled_via: "prepaid_credits",
-                        payment_response_b64: base64_std_encode(resp_json.as_bytes()),
-                    });
-                }
-            }
+        if let Some(payer) = self.peek_prepaid_payer(verified_operator, session_id) {
+            return self.consume_prepaid_credit(cfg, &payer, path);
         }
         None
     }
@@ -318,10 +362,42 @@ impl PaywallEngine {
         Some(key)
     }
 
-    /// Release an in-flight external payment claim after a transient facilitator network error so
-    /// a legitimate caller can retry.
+    /// Release an in-flight external payment claim ONLY when settlement was definitely NOT
+    /// attempted or was explicitly rejected before transfer (e.g. `/verify` failure or upstream
+    /// failure prior to `/settle`).
     pub fn release_external_payment(&mut self, claim_key: &str) {
-        self.seen_nonces.remove(claim_key);
+        if !self.uncertain_settlements.contains_key(claim_key) {
+            self.seen_nonces.remove(claim_key);
+        }
+    }
+
+    /// Lock an external payment claim after an uncertain `/settle` outcome (e.g. network timeout
+    /// or 5xx after dispatch) so retries CANNOT trigger a second settlement.
+    pub fn mark_external_payment_uncertain(&mut self, claim_key: &str, hold_s: u64) {
+        let now = now_s();
+        let until = now.saturating_add(hold_s.max(86_400));
+        self.seen_nonces.insert(claim_key.to_string(), until);
+        self.uncertain_settlements
+            .insert(claim_key.to_string(), until);
+    }
+
+    pub fn is_external_payment_uncertain(&self, raw_sig: &str) -> bool {
+        let trimmed = raw_sig.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let key = format!("ext:{}", crate::sha256hex(trimmed));
+        self.uncertain_settlements
+            .get(&key)
+            .is_some_and(|&exp| exp > now_s())
+    }
+
+    pub fn uncertain_settlement_count(&self) -> usize {
+        let now = now_s();
+        self.uncertain_settlements
+            .values()
+            .filter(|&&exp| exp > now)
+            .count()
     }
 
     fn evict_seen_nonces_if_full(&mut self, now: u64) {
@@ -365,6 +441,128 @@ pub fn build_topup_challenge(cfg: &PaywallCfg, topup_path: &str, reason: &str) -
     build_challenge_with_price(cfg, topup_path, &cfg.topup_price_usd, reason, &desc)
 }
 
+/// Convert a non-negative decimal string (e.g. `"0.05"`) into integer atomic units as a base-10
+/// string using exact `u128` integer arithmetic (zero floating-point rounding).
+/// Example: `decimal_to_atomic_units("0.05", 6)` -> `Ok("50000")`.
+pub fn decimal_to_atomic_units(amount_str: &str, decimals: u8) -> Result<String, &'static str> {
+    let s = amount_str.trim();
+    if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+        return Err("invalid_decimal_amount");
+    }
+    if decimals > 18 {
+        return Err("unsupported_asset_decimals");
+    }
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') || f.is_empty() {
+                return Err("invalid_decimal_amount");
+            }
+            (i, f)
+        }
+        None => (s, ""),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("invalid_decimal_amount");
+    }
+    if frac_part.len() > decimals as usize {
+        return Err("amount_exceeds_asset_decimals");
+    }
+    let scale = 10u128
+        .checked_pow(decimals as u32)
+        .ok_or("amount_overflow")?;
+    let whole: u128 = int_part.parse().map_err(|_| "amount_overflow")?;
+    let whole_scaled = whole.checked_mul(scale).ok_or("amount_overflow")?;
+
+    let pad = (decimals as usize) - frac_part.len();
+    let frac_val: u128 = if frac_part.is_empty() {
+        0
+    } else {
+        frac_part.parse().map_err(|_| "amount_overflow")?
+    };
+    let frac_scale = 10u128
+        .checked_pow(pad as u32)
+        .ok_or("amount_overflow")?;
+    let frac_scaled = frac_val.checked_mul(frac_scale).ok_or("amount_overflow")?;
+    let total = whole_scaled
+        .checked_add(frac_scaled)
+        .ok_or("amount_overflow")?;
+    Ok(total.to_string())
+}
+
+/// Normalize network identifier to CAIP-2 (`namespace:reference`) without guessing arbitrary chains.
+pub fn canonical_x402_network(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(':') {
+        return trimmed.to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "base" | "base-mainnet" => "eip155:8453".to_string(),
+        "base-sepolia" => "eip155:84532".to_string(),
+        "ethereum" | "mainnet" => "eip155:1".to_string(),
+        "solana" | "solana-mainnet" => "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Canonical resource URL for x402 v2 top-level `resource.url` (uses explicit `public_origin`
+/// when configured, otherwise preserves the normalized path without guessing a hostname).
+pub fn canonical_resource_url(cfg: &PaywallCfg, path: &str) -> String {
+    if let Some(ref origin) = cfg.public_origin {
+        let base = origin.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            return format!("{base}{path}");
+        }
+    }
+    path.to_string()
+}
+
+/// Build the shared x402 v2 `exact` PaymentRequirements object used identically across
+/// `402` challenge, `/verify`, and `/settle` (single-access and `topup`).
+pub fn build_x402_payment_requirements(
+    cfg: &PaywallCfg,
+    amount_decimal: &str,
+) -> Result<serde_json::Value, &'static str> {
+    let atomic_amount = decimal_to_atomic_units(amount_decimal, cfg.asset_decimals)?;
+    let network = canonical_x402_network(&cfg.network);
+    Ok(serde_json::json!({
+        "scheme": "exact",
+        "network": network,
+        "asset": cfg.asset,
+        "amount": atomic_amount,
+        "payTo": cfg.pay_to,
+        "maxTimeoutSeconds": cfg.max_timeout_seconds.max(1),
+    }))
+}
+
+/// Decode and strictly validate an external x402 v2 `PAYMENT-SIGNATURE` header as a JSON object
+/// (`PaymentPayload` containing `x402Version` or `payload`), rejecting opaque/malformed strings
+/// before contacting the facilitator.
+pub fn validate_external_payment_payload(raw_sig: &str) -> Result<serde_json::Value, &'static str> {
+    let trimmed = raw_sig.trim();
+    if trimmed.is_empty() {
+        return Err("invalid_payment_payload");
+    }
+    let decoded_opt = base64url_decode(trimmed)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .or_else(|| serde_json::from_str::<serde_json::Value>(trimmed).ok());
+
+    let Some(val) = decoded_opt else {
+        return Err("invalid_payment_payload");
+    };
+    let Some(obj) = val.as_object() else {
+        return Err("invalid_payment_payload");
+    };
+    let has_ver_or_payload = obj.contains_key("x402Version") || obj.contains_key("payload");
+    if !has_ver_or_payload {
+        return Err("invalid_payment_payload");
+    }
+    Ok(val)
+}
+
 fn build_challenge_with_price(
     cfg: &PaywallCfg,
     path: &str,
@@ -372,20 +570,37 @@ fn build_challenge_with_price(
     reason: &str,
     description: &str,
 ) -> PaymentChallenge {
+    let resource_url = canonical_resource_url(cfg, path);
+    let mut req_obj = build_x402_payment_requirements(cfg, amount).unwrap_or_else(|_| {
+        serde_json::json!({
+            "scheme": "exact",
+            "network": canonical_x402_network(&cfg.network),
+            "asset": cfg.asset,
+            "amount": "0",
+            "payTo": cfg.pay_to,
+            "maxTimeoutSeconds": cfg.max_timeout_seconds.max(1),
+        })
+    });
+    if let Some(m) = req_obj.as_object_mut() {
+        m.insert(
+            "extra".to_string(),
+            serde_json::json!({
+                "priceUsd": amount,
+                "assetDecimals": cfg.asset_decimals,
+                "topupPackCredits": cfg.topup_pack_credits,
+                "topupPriceUsd": cfg.topup_price_usd,
+            }),
+        );
+    }
     let payload = serde_json::json!({
         "x402Version": 2,
         "error": reason,
-        "accepts": [{
-            "scheme": "exact",
-            "network": cfg.network,
-            "asset": cfg.asset,
-            "amount": amount,
-            "payTo": cfg.pay_to,
-            "resource": path,
+        "resource": {
+            "url": resource_url,
             "description": description,
-            "topupPackCredits": cfg.topup_pack_credits,
-            "topupPriceUsd": cfg.topup_price_usd
-        }]
+            "mimeType": "application/json",
+        },
+        "accepts": [req_obj],
     });
     let body_json = payload.to_string();
     let payment_required_b64 = base64_std_encode(body_json.as_bytes());
@@ -396,52 +611,51 @@ fn build_challenge_with_price(
     }
 }
 
-/// Build the standard x402 v2 facilitator `/verify` or `/settle` JSON request body.
+/// Build the standard x402 v2 facilitator `/verify` or `/settle` JSON request body using the
+/// exact typed `PaymentRequirements` (atomic integer amount, CAIP-2 network, `maxTimeoutSeconds`)
+/// and validated `PaymentPayload`.
 pub fn build_facilitator_request_json(
     cfg: &PaywallCfg,
     path: &str,
-    amount: &str,
+    amount_decimal: &str,
     raw_payment_signature: &str,
-) -> String {
-    let decoded_payload: serde_json::Value = base64url_decode(raw_payment_signature.trim())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .or_else(|| serde_json::from_str(raw_payment_signature.trim()).ok())
-        .unwrap_or_else(|| serde_json::Value::String(raw_payment_signature.trim().to_string()));
+) -> Result<String, &'static str> {
+    let decoded_payload = validate_external_payment_payload(raw_payment_signature)?;
+    let requirements = build_x402_payment_requirements(cfg, amount_decimal)?;
+    let resource_url = canonical_resource_url(cfg, path);
 
-    serde_json::json!({
+    Ok(serde_json::json!({
         "x402Version": 2,
         "paymentPayload": decoded_payload,
-        "paymentRequirements": {
-            "scheme": "exact",
-            "network": cfg.network,
-            "asset": cfg.asset,
-            "amount": amount,
-            "payTo": cfg.pay_to,
-            "resource": path,
+        "paymentRequirements": requirements,
+        "resource": {
+            "url": resource_url,
         }
     })
-    .to_string()
+    .to_string())
 }
 
-/// Build a base64 `PAYMENT-RESPONSE` header for an externally settled x402 facilitator transaction.
+/// Build a base64 x402 v2 `PAYMENT-RESPONSE` header for an externally settled facilitator transaction.
 pub fn build_facilitator_response_b64(
     cfg: &PaywallCfg,
     path: &str,
-    amount: &str,
+    amount_decimal: &str,
     payer: &str,
     tx_hash: Option<&str>,
 ) -> String {
+    let atomic_amount =
+        decimal_to_atomic_units(amount_decimal, cfg.asset_decimals).unwrap_or_else(|_| amount_decimal.to_string());
+    let network = canonical_x402_network(&cfg.network);
+    let resource_url = canonical_resource_url(cfg, path);
     let resp_json = serde_json::json!({
         "x402Version": 2,
-        "settled": true,
-        "method": "x402_facilitator",
-        "payer": payer,
-        "amount": amount,
-        "asset": cfg.asset,
-        "network": cfg.network,
-        "resource": path,
+        "success": true,
+        "network": network,
         "transaction": tx_hash,
+        "payer": payer,
+        "amount": atomic_amount,
+        "asset": cfg.asset,
+        "resource": resource_url,
     })
     .to_string();
     base64_std_encode(resp_json.as_bytes())
@@ -591,5 +805,69 @@ mod tests {
                 reason: "payment_required"
             }
         );
+    }
+
+    #[test]
+    fn x402_v2_atomic_amounts_caip2_requirements_and_strict_payload_validation() {
+        assert_eq!(decimal_to_atomic_units("0.05", 6).unwrap(), "50000");
+        assert_eq!(decimal_to_atomic_units("0.005", 6).unwrap(), "5000");
+        assert_eq!(decimal_to_atomic_units("1", 6).unwrap(), "1000000");
+        assert_eq!(decimal_to_atomic_units("12.345678", 6).unwrap(), "12345678");
+        assert!(decimal_to_atomic_units("-0.01", 6).is_err());
+        assert!(decimal_to_atomic_units("0.0000001", 6).is_err());
+        assert!(decimal_to_atomic_units("abc", 6).is_err());
+
+        assert_eq!(canonical_x402_network("base"), "eip155:8453");
+        assert_eq!(canonical_x402_network("eip155:8453"), "eip155:8453");
+        assert_eq!(canonical_x402_network("base-sepolia"), "eip155:84532");
+
+        let cfg = PaywallCfg {
+            enabled: true,
+            network: "base".into(),
+            asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
+            asset_decimals: 6,
+            price_usd: "0.05".into(),
+            pay_to: "0xmerchant".into(),
+            max_timeout_seconds: 90,
+            public_origin: Some("https://api.example.com".into()),
+            ..Default::default()
+        };
+
+        // 402 challenge emits top-level resource, CAIP-2 network, atomic amount, maxTimeoutSeconds
+        let ch = build_challenge(&cfg, "/mcp", "payment_required");
+        let ch_json: serde_json::Value = serde_json::from_str(&ch.body_json).unwrap();
+        assert_eq!(ch_json["x402Version"], 2);
+        assert_eq!(ch_json["resource"]["url"], "https://api.example.com/mcp");
+        assert_eq!(ch_json["accepts"][0]["network"], "eip155:8453");
+        assert_eq!(ch_json["accepts"][0]["amount"], "50000");
+        assert_eq!(ch_json["accepts"][0]["maxTimeoutSeconds"], 90);
+        assert_eq!(ch.crawler_price, "0.05");
+
+        // Opaque non-JSON payloads are rejected before facilitator call
+        assert!(build_facilitator_request_json(&cfg, "/mcp", "0.05", "opaque-token").is_err());
+        assert!(
+            build_facilitator_request_json(&cfg, "/mcp", "0.05", r#"{"unrelated":true}"#).is_err()
+        );
+
+        // Valid base64 x402 v2 PaymentPayload produces exact shared paymentRequirements
+        let valid_sig = base64url_encode(
+            br#"{"x402Version":2,"scheme":"exact","network":"eip155:8453","payload":{"signature":"0xabc"}}"#,
+        );
+        let req_str = build_facilitator_request_json(&cfg, "/mcp", "0.05", &valid_sig).unwrap();
+        let req_json: serde_json::Value = serde_json::from_str(&req_str).unwrap();
+        assert_eq!(req_json["x402Version"], 2);
+        assert_eq!(req_json["paymentRequirements"]["network"], "eip155:8453");
+        assert_eq!(req_json["paymentRequirements"]["amount"], "50000");
+        assert_eq!(req_json["paymentRequirements"]["maxTimeoutSeconds"], 90);
+        assert_eq!(req_json["resource"]["url"], "https://api.example.com/mcp");
+        assert_eq!(req_json["paymentPayload"]["payload"]["signature"], "0xabc");
+
+        // Uncertain settlement locks claim so release_external_payment cannot clear it
+        let mut eng = PaywallEngine::new();
+        let claim = eng.claim_external_payment(&valid_sig, 3600).unwrap();
+        eng.mark_external_payment_uncertain(&claim, 86_400);
+        eng.release_external_payment(&claim);
+        assert!(eng.is_external_payment_uncertain(&valid_sig));
+        assert!(eng.claim_external_payment(&valid_sig, 3600).is_none());
     }
 }

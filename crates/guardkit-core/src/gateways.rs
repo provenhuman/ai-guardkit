@@ -190,7 +190,7 @@ impl GuardCore {
         out
     }
 
-    /// Inspect an outbound MCP `tools/list` response (JSON) for Tool Poisoning & rug-pulls.
+    /// Inspect an outbound MCP `tools/list` response (JSON) for Tool Poisoning & atomic scoped rug-pulls.
     pub fn inspect_mcp_tools_list(
         &self,
         path: &str,
@@ -198,7 +198,9 @@ impl GuardCore {
         sid: &str,
     ) -> mcp::McpResponseOutcome {
         let cfg = self.config();
-        let out = self.lock_mcp().inspect_tools_list_response(&cfg.mcp, body);
+        let out = self
+            .lock_mcp()
+            .inspect_tools_list_response_scoped(&cfg.mcp, path, body);
         self.record_mcp_response_outcome(path, sid, &out);
         out
     }
@@ -211,7 +213,9 @@ impl GuardCore {
         sid: &str,
     ) -> mcp::McpResponseOutcome {
         let cfg = self.config();
-        let out = self.lock_mcp().inspect_tools_list_sse(&cfg.mcp, sse_body);
+        let out = self
+            .lock_mcp()
+            .inspect_tools_list_sse_scoped(&cfg.mcp, path, sse_body);
         self.record_mcp_response_outcome(path, sid, &out);
         out
     }
@@ -568,6 +572,8 @@ impl GuardCore {
             ingress_rejected_per_ip_limit: g.stats.ingress_rejected_per_ip_limit,
             requests_completed_total: g.stats.requests_completed_total,
             upstream_errors_total: g.stats.upstream_errors_total,
+            state_save_errors_total: g.stats.state_save_errors_total,
+            state_last_saved_s: g.stats.state_last_saved_s,
             sessions_evicted_total,
             traces_dropped_otlp_total,
             audit_dropped_total,

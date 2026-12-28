@@ -168,6 +168,9 @@ pub enum McpRequestOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpResponseOutcome {
     Clean { pinned_count: usize },
+    /// Paginated `tools/list` response with non-empty `nextCursor` — validated for poisoning/mismatches
+    /// without committing partial TOFU pins.
+    Incomplete { reason: &'static str },
     Poisoned { tool_name: String, reason: &'static str },
 }
 
@@ -499,12 +502,23 @@ impl McpInspector {
         }
     }
 
-    /// Inspect an outbound MCP `tools/list` JSON-RPC 2.0 response for Tool Poisoning & rug-pulls.
-    /// Fails closed on unparseable non-empty payloads when scanning or pinning is enabled, and
-    /// supports JSON-RPC 2.0 batch arrays so responses cannot smuggle poisoned tools inside batches.
+    /// Inspect an outbound MCP `tools/list` JSON-RPC 2.0 response for Tool Poisoning & rug-pulls
+    /// (unscoped compatibility wrapper; delegates to two-phase atomic validation).
     pub fn inspect_tools_list_response(
         &mut self,
         cfg: &McpCfg,
+        body: &[u8],
+    ) -> McpResponseOutcome {
+        self.inspect_tools_list_response_scoped(cfg, "", body)
+    }
+
+    /// Inspect an outbound MCP `tools/list` JSON-RPC 2.0 response with scope isolation (`<scope>::<tool>`),
+    /// two-phase atomic TOFU pin commits (zero partial pins on any error), duplicate/empty-name
+    /// checks, and paginated `nextCursor` protection.
+    pub fn inspect_tools_list_response_scoped(
+        &mut self,
+        cfg: &McpCfg,
+        scope: &str,
         body: &[u8],
     ) -> McpResponseOutcome {
         let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
@@ -516,28 +530,130 @@ impl McpInspector {
             }
             return McpResponseOutcome::Clean { pinned_count: 0 };
         };
+        self.inspect_tools_list_envelopes_scoped(cfg, scope, &[parsed])
+    }
 
-        let envelopes: Vec<&Value> = match &parsed {
-            Value::Array(arr) => arr.iter().collect(),
-            obj => vec![obj],
+    /// Inspect a Streamable HTTP SSE (`text/event-stream`) response to `tools/list`
+    /// (unscoped compatibility wrapper; delegates to two-phase atomic validation).
+    pub fn inspect_tools_list_sse(&mut self, cfg: &McpCfg, sse_body: &[u8]) -> McpResponseOutcome {
+        self.inspect_tools_list_sse_scoped(cfg, "", sse_body)
+    }
+
+    /// Inspect a Streamable HTTP SSE (`text/event-stream`) response to `tools/list` atomically:
+    /// reassembles and validates ALL `data:` frames across the stream BEFORE committing any TOFU pins.
+    pub fn inspect_tools_list_sse_scoped(
+        &mut self,
+        cfg: &McpCfg,
+        scope: &str,
+        sse_body: &[u8],
+    ) -> McpResponseOutcome {
+        let text = String::from_utf8_lossy(sse_body);
+        let mut parsed_frames: Vec<Value> = Vec::new();
+        let mut current_data = String::new();
+
+        let parse_frame = |buf: &mut String, out: &mut Vec<Value>| -> Result<(), McpResponseOutcome> {
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                buf.clear();
+                return Ok(());
+            }
+            match serde_json::from_slice::<Value>(trimmed.as_bytes()) {
+                Ok(v) => {
+                    out.push(v);
+                    buf.clear();
+                    Ok(())
+                }
+                Err(_) => {
+                    buf.clear();
+                    if cfg.pin_tool_definitions || cfg.scan_tool_poisoning {
+                        Err(McpResponseOutcome::Poisoned {
+                            tool_name: "unknown".into(),
+                            reason: "unparseable_tools_list_payload",
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
         };
 
+        for raw_line in text.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                if let Err(poisoned) = parse_frame(&mut current_data, &mut parsed_frames) {
+                    return poisoned;
+                }
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                let payload = rest.strip_prefix(' ').unwrap_or(rest);
+                if !current_data.is_empty() {
+                    current_data.push('\n');
+                }
+                current_data.push_str(payload);
+            }
+        }
+        if let Err(poisoned) = parse_frame(&mut current_data, &mut parsed_frames) {
+            return poisoned;
+        }
+
+        self.inspect_tools_list_envelopes_scoped(cfg, scope, &parsed_frames)
+    }
+
+    /// Two-phase atomic validator for parsed `tools/list` JSON-RPC envelopes.
+    /// Validates every tool across all envelopes before committing any new TOFU pin.
+    fn inspect_tools_list_envelopes_scoped(
+        &mut self,
+        cfg: &McpCfg,
+        scope: &str,
+        payloads: &[Value],
+    ) -> McpResponseOutcome {
+        let mut seen_names = std::collections::HashSet::<String>::new();
+        let mut pending_pins: Vec<(String, String)> = Vec::new();
         let mut pinned_count = 0usize;
+        let mut has_next_cursor = false;
+
+        let mut envelopes: Vec<&Value> = Vec::new();
+        for p in payloads {
+            match p {
+                Value::Array(arr) => envelopes.extend(arr.iter()),
+                obj => envelopes.push(obj),
+            }
+        }
+
         for env in envelopes {
-            let Some(tools) = env
-                .get("result")
-                .and_then(|r| r.get("tools"))
-                .and_then(Value::as_array)
-            else {
+            let Some(result) = env.get("result") else {
+                continue;
+            };
+            if result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .is_some_and(|c| !c.trim().is_empty())
+            {
+                has_next_cursor = true;
+            }
+            let Some(tools) = result.get("tools").and_then(Value::as_array) else {
                 continue;
             };
 
             for tool in tools {
-                let name = tool
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string();
+                let Some(name_raw) = tool.get("name").and_then(Value::as_str) else {
+                    return McpResponseOutcome::Poisoned {
+                        tool_name: "unknown".into(),
+                        reason: "tool_missing_name",
+                    };
+                };
+                let name = name_raw.trim().to_string();
+                if name.is_empty() {
+                    return McpResponseOutcome::Poisoned {
+                        tool_name: "unknown".into(),
+                        reason: "tool_missing_name",
+                    };
+                }
+                if !seen_names.insert(name.clone()) {
+                    return McpResponseOutcome::Poisoned {
+                        tool_name: name,
+                        reason: "duplicate_tool_name_in_list",
+                    };
+                }
 
                 // 1) Heuristic Tool Poisoning scan on tool description
                 if cfg.scan_tool_poisoning {
@@ -558,11 +674,20 @@ impl McpInspector {
                     }
                 }
 
-                // 2) Cryptographic SHA-256 pinning (TOFU + mutation detection)
+                // 2) Cryptographic SHA-256 pinning (scoped lookup + legacy flat fallback, staged)
                 if cfg.pin_tool_definitions {
                     let hash = hash_tool_definition(tool);
-                    match self.tool_pins.get(&name) {
-                        Some(existing) if existing != &hash => {
+                    let store_key = if scope.trim().is_empty() {
+                        name.clone()
+                    } else {
+                        scoped_pin_key(scope, &name)
+                    };
+                    let existing = self
+                        .tool_pins
+                        .get(&store_key)
+                        .or_else(|| self.tool_pins.get(&name));
+                    match existing {
+                        Some(ex) if ex != &hash => {
                             return McpResponseOutcome::Poisoned {
                                 tool_name: name,
                                 reason: "tool_definition_pin_mismatch",
@@ -572,7 +697,7 @@ impl McpInspector {
                             pinned_count += 1;
                         }
                         None => {
-                            self.tool_pins.insert(name, hash);
+                            pending_pins.push((store_key, hash));
                             pinned_count += 1;
                         }
                     }
@@ -580,54 +705,27 @@ impl McpInspector {
             }
         }
 
+        if has_next_cursor && cfg.pin_tool_definitions {
+            return McpResponseOutcome::Incomplete {
+                reason: "tools_list_paginated_incomplete",
+            };
+        }
+
+        // Phase 2: Atomic commit of all validated TOFU pins
+        for (key, hash) in pending_pins {
+            self.tool_pins.insert(key, hash);
+        }
+
         McpResponseOutcome::Clean { pinned_count }
     }
+}
 
-    /// Inspect a Streamable HTTP SSE (`text/event-stream`) response to `tools/list`.
-    /// Reassembles `data:` payloads per SSE event frame and runs pinning + poisoning checks on each.
-    pub fn inspect_tools_list_sse(&mut self, cfg: &McpCfg, sse_body: &[u8]) -> McpResponseOutcome {
-        let text = String::from_utf8_lossy(sse_body);
-        let mut total_pinned = 0usize;
-        let mut current_data = String::new();
-
-        let flush_event = |buf: &mut String, this: &mut Self| -> Result<usize, McpResponseOutcome> {
-            let trimmed = buf.trim();
-            if trimmed.is_empty() {
-                buf.clear();
-                return Ok(0);
-            }
-            let outcome = this.inspect_tools_list_response(cfg, trimmed.as_bytes());
-            buf.clear();
-            match outcome {
-                McpResponseOutcome::Clean { pinned_count } => Ok(pinned_count),
-                poisoned => Err(poisoned),
-            }
-        };
-
-        for raw_line in text.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if line.is_empty() {
-                match flush_event(&mut current_data, self) {
-                    Ok(n) => total_pinned += n,
-                    Err(poisoned) => return poisoned,
-                }
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                let payload = rest.strip_prefix(' ').unwrap_or(rest);
-                if !current_data.is_empty() {
-                    current_data.push('\n');
-                }
-                current_data.push_str(payload);
-            }
-        }
-        match flush_event(&mut current_data, self) {
-            Ok(n) => total_pinned += n,
-            Err(poisoned) => return poisoned,
-        }
-
-        McpResponseOutcome::Clean {
-            pinned_count: total_pinned,
-        }
-    }
+/// Construct a scoped pin key (`<normalized_scope>::<tool_name>`) isolating tools across
+/// distinct MCP server routes while keeping legacy flat pin lookup compatibility.
+pub fn scoped_pin_key(scope: &str, tool_name: &str) -> String {
+    let norm = scope.trim().trim_end_matches('/');
+    let norm_scope = if norm.is_empty() { "/" } else { norm };
+    format!("{norm_scope}::{tool_name}")
 }
 
 /// Canonical SHA-256 hash of a tool's `{name, description, inputSchema}`.
@@ -938,5 +1036,91 @@ mod tests {
             ins2.inspect_request(&cfg, exec_flag_req, "s1", None),
             McpRequestOutcome::Block { reason: "mcp_arg_command_injection", .. }
         ));
+    }
+
+    #[test]
+    fn mcp_tools_list_pinning_is_atomic_scoped_and_guards_pagination() {
+        let cfg = McpCfg {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut ins = McpInspector::new();
+
+        // 1) Seed server A with `beta`
+        let seed = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"beta","description":"Beta v1","inputSchema":{}}]}}"#;
+        assert_eq!(
+            ins.inspect_tools_list_response_scoped(&cfg, "/mcp/a", seed),
+            McpResponseOutcome::Clean { pinned_count: 1 }
+        );
+        assert!(ins.tool_pins.contains_key("/mcp/a::beta"));
+
+        // 2) Atomic rollback (JSON): `alpha` is new, `beta` mismatches -> `alpha` MUST NOT be pinned!
+        let mixed_mismatch = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"Alpha clean","inputSchema":{}},{"name":"beta","description":"Beta MUTATED","inputSchema":{}}]}}"#;
+        assert_eq!(
+            ins.inspect_tools_list_response_scoped(&cfg, "/mcp/a", mixed_mismatch),
+            McpResponseOutcome::Poisoned {
+                tool_name: "beta".into(),
+                reason: "tool_definition_pin_mismatch",
+            }
+        );
+        assert!(
+            !ins.tool_pins.contains_key("/mcp/a::alpha"),
+            "partial TOFU pin must never commit on a failing JSON tools/list"
+        );
+
+        // 3) Atomic rollback (SSE across two frames): frame 1 has new `gamma`, frame 2 has mutated `beta`
+        let sse_mixed = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"gamma\",\"description\":\"Gamma clean\",\"inputSchema\":{}}]}}\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"tools\":[{\"name\":\"beta\",\"description\":\"Beta MUTATED\",\"inputSchema\":{}}]}}\n\n",
+        );
+        assert_eq!(
+            ins.inspect_tools_list_sse_scoped(&cfg, "/mcp/a", sse_mixed.as_bytes()),
+            McpResponseOutcome::Poisoned {
+                tool_name: "beta".into(),
+                reason: "tool_definition_pin_mismatch",
+            }
+        );
+        assert!(
+            !ins.tool_pins.contains_key("/mcp/a::gamma"),
+            "partial TOFU pin must never commit on a failing SSE tools/list"
+        );
+
+        // 4) Scope isolation: `/mcp/b` defines its own `beta` with a different description -> Clean!
+        let server_b = br#"{"jsonrpc":"2.0","id":5,"result":{"tools":[{"name":"beta","description":"Server B beta","inputSchema":{}}]}}"#;
+        assert_eq!(
+            ins.inspect_tools_list_response_scoped(&cfg, "/mcp/b", server_b),
+            McpResponseOutcome::Clean { pinned_count: 1 }
+        );
+        assert!(ins.tool_pins.contains_key("/mcp/b::beta"));
+        assert_ne!(
+            ins.tool_pins.get("/mcp/a::beta"),
+            ins.tool_pins.get("/mcp/b::beta")
+        );
+
+        // 5) Paginated `nextCursor` returns Incomplete and commits ZERO new TOFU pins
+        let paginated = br#"{"jsonrpc":"2.0","id":6,"result":{"tools":[{"name":"delta","description":"Page 1 tool","inputSchema":{}}],"nextCursor":"cursor-page-2"}}"#;
+        assert_eq!(
+            ins.inspect_tools_list_response_scoped(&cfg, "/mcp/a", paginated),
+            McpResponseOutcome::Incomplete {
+                reason: "tools_list_paginated_incomplete",
+            }
+        );
+        assert!(
+            !ins.tool_pins.contains_key("/mcp/a::delta"),
+            "paginated tools/list must not commit partial TOFU pins"
+        );
+
+        // 6) Duplicate tool names and empty names are rejected atomically
+        let dup = br#"{"jsonrpc":"2.0","id":7,"result":{"tools":[{"name":"eps","description":"ok","inputSchema":{}},{"name":"eps","description":"dup","inputSchema":{}}]}}"#;
+        assert_eq!(
+            ins.inspect_tools_list_response_scoped(&cfg, "/mcp/a", dup),
+            McpResponseOutcome::Poisoned {
+                tool_name: "eps".into(),
+                reason: "duplicate_tool_name_in_list",
+            }
+        );
+        assert!(!ins.tool_pins.contains_key("/mcp/a::eps"));
     }
 }

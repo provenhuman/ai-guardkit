@@ -533,6 +533,10 @@ async fn handle_inner(
         _ => verdict.action,
     };
 
+    let is_mcp_post = method == hyper::Method::POST
+        && guardkit_core::mcp::McpInspector::matches_path(&cfg.mcp, &norm_path);
+    let mcp_paywall_required = !shadow_mode && is_mcp_post && effective_action == "paywall";
+
     let mut resp = if shadow_mode {
         None
     } else {
@@ -575,26 +579,33 @@ async fn handle_inner(
                 }
             }
             "paywall" => {
-                match evaluate_paywall(
-                    h,
-                    cfg,
-                    &norm_path,
-                    method.as_str(),
-                    &headers,
-                    &sid,
-                    verified_wba_operator.as_deref(),
-                )
-                .await
-                {
-                    PaywallDecision::Allow {
-                        payer,
-                        payment_response_b64,
-                    } => {
-                        paid_payer_header = payer;
-                        payment_response_header = payment_response_b64;
-                        None
+                if is_mcp_post {
+                    // Defer paywall evaluation into `handle_mcp_request` so MCP OAuth 2.1 +
+                    // tool allowlist/denylist/arg-scan run BEFORE any charge, and settlement
+                    // occurs only after upstream `tools/call` succeeds.
+                    None
+                } else {
+                    match evaluate_paywall(
+                        h,
+                        cfg,
+                        &norm_path,
+                        method.as_str(),
+                        &headers,
+                        &sid,
+                        verified_wba_operator.as_deref(),
+                    )
+                    .await
+                    {
+                        PaywallDecision::Allow {
+                            payer,
+                            payment_response_b64,
+                        } => {
+                            paid_payer_header = payer;
+                            payment_response_header = payment_response_b64;
+                            None
+                        }
+                        PaywallDecision::Challenge(r) => Some(r),
                     }
-                    PaywallDecision::Challenge(r) => Some(r),
                 }
             }
             "challenge" => {
@@ -743,16 +754,17 @@ async fn handle_inner(
             }
         }
     }
-    if method == hyper::Method::POST
-        && guardkit_core::mcp::McpInspector::matches_path(&cfg.mcp, &norm_path)
-    {
-        let (mcp_resp, mcp_tool, mcp_blocked) = handle_mcp_request(
+    if is_mcp_post {
+        let (mcp_resp, mcp_tool, mcp_blocked, mcp_paid_payer) = handle_mcp_request(
             req,
             peer,
             &ip,
             tls_meta,
             &verdict,
+            &headers,
             verified_agent_header.as_deref(),
+            verified_wba_operator.as_deref(),
+            mcp_paywall_required,
             paid_payer_header.as_deref(),
             payment_response_header.as_deref(),
             &traceparent,
@@ -761,6 +773,7 @@ async fn handle_inner(
         )
         .await;
         let status = mcp_resp.status().as_u16();
+        let final_payer = paid_payer_header.or(mcp_paid_payer);
         h.core.record_trace(guardkit_core::obs::TraceRecord {
             trace_id: trace_id.clone(),
             span_id,
@@ -784,7 +797,7 @@ async fn handle_inner(
             },
             signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
             agent: verified_agent_header,
-            payment: paid_payer_header.map(|p| format!("paid:{p}")),
+            payment: final_payer.map(|p| format!("paid:{p}")),
             mcp_tool,
             unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
         });

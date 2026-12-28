@@ -708,17 +708,29 @@ impl GuardCore {
             .state_save_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let snap = self.export_state();
-        let data = serde_json::to_vec(&snap)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&data)?;
-            f.sync_all()?;
+        let res = (|| -> std::io::Result<()> {
+            let snap = self.export_state();
+            let data = serde_json::to_vec(&snap)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let tmp = path.with_extension("tmp");
+            {
+                let mut f = std::fs::File::create(&tmp)?;
+                f.write_all(&data)?;
+                f.sync_all()?;
+            }
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.lock().stats.state_last_saved_s = now_s();
+                Ok(())
+            }
+            Err(e) => {
+                self.lock().stats.state_save_errors_total += 1;
+                Err(e)
+            }
         }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
     }
 
     /// Load and merge state from a JSON file on disk.
@@ -1193,7 +1205,12 @@ impl GuardCore {
         };
         if let Some(c_ts) = effective_consent_s {
             let (probe_after, probe_ambig) = if probe_tripped {
-                self.probe_evidence_after_consent(&sid, c_ts, consent_granted_ms)
+                self.probe_evidence_after_consent(
+                    &sid,
+                    c_ts,
+                    consent_granted_ms,
+                    cfg.evidence_grace_ms,
+                )
             } else {
                 (false, false)
             };
@@ -1453,10 +1470,14 @@ impl GuardCore {
     }
 
     /// Returns `(strictly_after, same_second_ambiguous)` for un-beaconed probe hits relative to consent.
-    fn probe_evidence_after_consent(&self, sid: &str, consent_s: u64, consent_ms: u64) -> (bool, bool) {
-        let cfg = self.config();
+    fn probe_evidence_after_consent(
+        &self,
+        sid: &str,
+        consent_s: u64,
+        consent_ms: u64,
+        grace: u64,
+    ) -> (bool, bool) {
         let now = now_ms();
-        let grace = cfg.evidence_grace_ms;
         self.sessions.with_session(sid, |opt| {
             let Some(st) = opt else {
                 return (false, false);
