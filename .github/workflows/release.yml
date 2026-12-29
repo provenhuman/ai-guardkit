@@ -11,6 +11,11 @@ on:
         required: false
         default: false
         type: boolean
+      release_tag:
+        description: "Optional existing release tag (e.g. v0.5.3) to attach the macOS arm64 artifact to"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -62,8 +67,12 @@ jobs:
           path: dist/${{ matrix.archive }}
 
   build-macos:
+    needs: [publish-release]
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.publish-release.result == 'success')) }}
     permissions:
-      contents: read
+      contents: write
+      id-token: write
+      attestations: write
     runs-on: macos-latest
     timeout-minutes: 15
     continue-on-error: true
@@ -77,19 +86,39 @@ jobs:
       - name: Build release binary
         run: cargo build -p guardkit-proxy --release --locked --target aarch64-apple-darwin
 
-      - name: Package macOS archive
+      - name: Package macOS archive and checksum
         run: |
           mkdir -p dist
           tar -czf dist/guardkit-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release guardkit
+          cd dist
+          shasum -a 256 guardkit-macos-arm64.tar.gz > guardkit-macos-arm64.tar.gz.sha256
+
+      - name: Attest macOS build provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/guardkit-macos-arm64.tar.gz"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: guardkit-macos-arm64.tar.gz
-          path: dist/guardkit-macos-arm64.tar.gz
+          path: |
+            dist/guardkit-macos-arm64.tar.gz
+            dist/guardkit-macos-arm64.tar.gz.sha256
+
+      - name: Attach macOS artifact to GitHub Release
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+        run: |
+          gh release upload "$TARGET_TAG" \
+            dist/guardkit-macos-arm64.tar.gz \
+            dist/guardkit-macos-arm64.tar.gz.sha256 \
+            --clobber
 
   publish-release:
-    needs: [build-binaries, build-macos]
-    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build-binaries.result == 'success' }}
+    needs: build-binaries
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     permissions:
       contents: write
       id-token: write
