@@ -61,6 +61,11 @@ pub struct PaywallCfg {
     pub topup_pack_credits: u64,
     /// Price in USD for one hybrid `POST /__ghp/topup` credit pack (e.g. `"0.10"`).
     pub topup_price_usd: String,
+    /// When `true`, strictly require the x402 v2 `accepted` PaymentRequirements object inside
+    /// `PAYMENT-SIGNATURE` (recommended for production x402 v2 SDK interop; default `false`
+    /// allows simplified compatibility payloads in local test setups).
+    #[serde(default)]
+    pub strict_x402_v2: bool,
 }
 
 impl Default for PaywallCfg {
@@ -87,6 +92,7 @@ impl Default for PaywallCfg {
             facilitator_timeout_ms: 5_000,
             topup_pack_credits: 100,
             topup_price_usd: "0.10".to_string(),
+            strict_x402_v2: false,
         }
     }
 }
@@ -221,6 +227,8 @@ pub struct SettlementJournalEntry {
     pub intent_hash: String,
     pub resource: String,
     pub amount_atomic: String,
+    #[serde(default)]
+    pub asset: Option<String>,
     #[serde(default)]
     pub payer: Option<String>,
     #[serde(default)]
@@ -485,6 +493,63 @@ impl PaywallEngine {
             .get(claim_key)
             .filter(|e| e.expires_s > now)
             .cloned()
+    }
+
+    /// Atomically transition a `Pending` journal entry to `Settled` (and optionally grant
+    /// `topup` credits once) under a single lock, clearing cached response bytes after extraction.
+    /// Returns `Some((cached_body, cached_ct, new_balance))` ONLY for the single winning caller;
+    /// any concurrent or subsequent caller receives `None` and MUST NOT double-grant or double-deliver.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_confirm_pending_settlement(
+        &mut self,
+        claim_key: &str,
+        payer: String,
+        network: String,
+        transaction: Option<String>,
+        payment_response_b64: String,
+        topup_grant: Option<(&str, u64)>,
+    ) -> Option<(Option<String>, Option<String>, Option<u64>)> {
+        let now = now_s();
+        let entry = self.settlement_journal.get_mut(claim_key)?;
+        if entry.expires_s <= now
+            || entry.status != SettlementJournalStatus::Pending
+            || entry.delivered
+        {
+            return None;
+        }
+        let cached_body = entry.cached_result_body.take();
+        let cached_ct = entry.cached_result_content_type.take();
+        entry.status = SettlementJournalStatus::Settled;
+        entry.payer = Some(payer);
+        entry.network = Some(network);
+        entry.transaction = transaction;
+        entry.payment_response_b64 = Some(payment_response_b64);
+        entry.delivered = true;
+        entry.updated_s = now;
+        let exp = entry.expires_s;
+        self.seen_nonces.insert(claim_key.to_string(), exp);
+        self.uncertain_settlements.remove(claim_key);
+
+        let new_bal = topup_grant.map(|(sid, credits)| self.add_credits(sid, credits));
+        Some((cached_body, cached_ct, new_bal))
+    }
+
+    /// Atomically transition a `Pending` journal entry to `Rejected` (single winner).
+    pub fn try_reject_pending_settlement(&mut self, claim_key: &str) -> bool {
+        let now = now_s();
+        let Some(entry) = self.settlement_journal.get_mut(claim_key) else {
+            return false;
+        };
+        if entry.expires_s <= now || entry.status != SettlementJournalStatus::Pending {
+            return false;
+        }
+        entry.status = SettlementJournalStatus::Rejected;
+        entry.cached_result_body = None;
+        entry.cached_result_content_type = None;
+        entry.updated_s = now;
+        self.uncertain_settlements.remove(claim_key);
+        self.seen_nonces.remove(claim_key);
+        true
     }
 
     pub fn upsert_settlement_journal(&mut self, entry: SettlementJournalEntry) {
@@ -1029,11 +1094,13 @@ pub fn validate_external_payment_payload(raw_sig: &str) -> Result<serde_json::Va
     Ok(val)
 }
 
-/// Validate an external x402 v2 `PAYMENT-SIGNATURE` payload AND verify that any declared
-/// `accepted` PaymentRequirements (or top-level `scheme`/`network`) match the server's exact offer.
-pub fn validate_external_payment_payload_for(
+/// Validate an external x402 v2 `PAYMENT-SIGNATURE` payload AND verify that `accepted`
+/// PaymentRequirements (required when `strict_accepted == true`, validated whenever present)
+/// match the server's exact offer.
+pub fn validate_external_payment_payload_strict(
     raw_sig: &str,
     expected_reqs: &serde_json::Value,
+    strict_accepted: bool,
 ) -> Result<serde_json::Value, &'static str> {
     let val = validate_external_payment_payload(raw_sig)?;
     let obj = val.as_object().ok_or("invalid_payment_payload")?;
@@ -1065,8 +1132,10 @@ pub fn validate_external_payment_payload_for(
         if acc.get("amount").and_then(|v| v.as_str()) != Some(exp_amount) {
             return Err("payment_requirements_mismatch");
         }
+    } else if strict_accepted {
+        return Err("missing_payment_accepted");
     } else {
-        // Optional top-level scheme/network shorthand validation
+        // Compatibility mode: optional top-level scheme/network shorthand validation
         if let Some(s) = obj.get("scheme").and_then(|v| v.as_str()) {
             if s != exp_scheme {
                 return Err("payment_requirements_mismatch");
@@ -1079,6 +1148,14 @@ pub fn validate_external_payment_payload_for(
         }
     }
     Ok(val)
+}
+
+/// Compatibility wrapper calling `validate_external_payment_payload_strict(..., false)`.
+pub fn validate_external_payment_payload_for(
+    raw_sig: &str,
+    expected_reqs: &serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    validate_external_payment_payload_strict(raw_sig, expected_reqs, false)
 }
 
 fn try_build_challenge_with_price(
@@ -1119,7 +1196,11 @@ pub fn build_facilitator_request_json(
     raw_payment_signature: &str,
 ) -> Result<String, &'static str> {
     let requirements = build_x402_payment_requirements(cfg, amount_decimal)?;
-    let decoded_payload = validate_external_payment_payload_for(raw_payment_signature, &requirements)?;
+    let decoded_payload = validate_external_payment_payload_strict(
+        raw_payment_signature,
+        &requirements,
+        cfg.strict_x402_v2,
+    )?;
     let resource_url = canonical_resource_url(cfg, path);
 
     Ok(serde_json::json!({
@@ -1131,6 +1212,30 @@ pub fn build_facilitator_request_json(
         }
     })
     .to_string())
+}
+
+/// Build a base64 x402 v2 `PAYMENT-RESPONSE` header strictly from persisted/agreed atomic terms
+/// (never recomputed from current config price after a price change or restart).
+pub fn build_facilitator_response_from_atomic_b64(
+    network: &str,
+    asset: &str,
+    resource_url: &str,
+    amount_atomic: &str,
+    payer: &str,
+    tx_hash: Option<&str>,
+) -> String {
+    let resp_json = serde_json::json!({
+        "x402Version": 2,
+        "success": true,
+        "network": canonical_x402_network(network),
+        "transaction": tx_hash,
+        "payer": payer,
+        "amount": amount_atomic,
+        "asset": asset,
+        "resource": resource_url,
+    })
+    .to_string();
+    base64_std_encode(resp_json.as_bytes())
 }
 
 /// Build a base64 x402 v2 `PAYMENT-RESPONSE` header for an externally settled facilitator transaction.
@@ -1145,18 +1250,14 @@ pub fn build_facilitator_response_b64(
         decimal_to_atomic_units(amount_decimal, cfg.asset_decimals).unwrap_or_else(|_| amount_decimal.to_string());
     let network = canonical_x402_network(&cfg.network);
     let resource_url = canonical_resource_url(cfg, path);
-    let resp_json = serde_json::json!({
-        "x402Version": 2,
-        "success": true,
-        "network": network,
-        "transaction": tx_hash,
-        "payer": payer,
-        "amount": atomic_amount,
-        "asset": cfg.asset,
-        "resource": resource_url,
-    })
-    .to_string();
-    base64_std_encode(resp_json.as_bytes())
+    build_facilitator_response_from_atomic_b64(
+        &network,
+        &cfg.asset,
+        &resource_url,
+        &atomic_amount,
+        payer,
+        tx_hash,
+    )
 }
 
 /// Extract raw `PAYMENT-SIGNATURE` (or legacy `X-Payment`) header from a request header map.
@@ -1405,6 +1506,17 @@ mod tests {
             build_facilitator_request_json(&cfg, "/mcp", "0.05", &bad_accepted),
             Err("payment_requirements_mismatch")
         );
+
+        // Strict x402 v2 mode requires `accepted` object while compatibility mode allows shorthand
+        let no_accepted = base64_std_encode(br#"{"x402Version":2,"payload":{"signature":"0xabc"}}"#);
+        assert!(build_facilitator_request_json(&cfg, "/mcp", "0.05", &no_accepted).is_ok());
+        let mut strict_cfg = cfg.clone();
+        strict_cfg.strict_x402_v2 = true;
+        assert_eq!(
+            build_facilitator_request_json(&strict_cfg, "/mcp", "0.05", &no_accepted),
+            Err("missing_payment_accepted")
+        );
+        assert!(build_facilitator_request_json(&strict_cfg, "/mcp", "0.05", &std_b64_sig).is_ok());
 
         // Invalid PaywallCfg fails validation & try_build_challenge never emits amount="0"
         let mut bad_cfg = cfg.clone();

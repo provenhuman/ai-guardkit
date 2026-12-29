@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use guardkit_core::paywall::{
-    build_facilitator_request_json, build_facilitator_response_b64, canonical_x402_network,
-    PaywallCfg, SettlementJournalEntry,
+    build_facilitator_request_json, build_facilitator_response_b64,
+    build_facilitator_response_from_atomic_b64, canonical_x402_network, PaywallCfg,
+    SettlementJournalEntry,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{header, Request, Uri};
@@ -238,11 +239,13 @@ pub async fn settle_payment(
 
 /// Reconcile an existing `settlement_pending` journal entry against the facilitator without
 /// re-running `/verify`, `/settle`, or upstream tool execution.
+/// Builds `PAYMENT-RESPONSE` strictly from the original agreed terms persisted in `entry`
+/// (amount_atomic, asset, network, resource) and verifies returned `transaction`/`network`.
 pub async fn reconcile_pending_settlement(
     client: &Client<UpstreamConnector, Full<Bytes>>,
     cfg: &PaywallCfg,
-    path: &str,
-    amount: &str,
+    _path: &str,
+    _amount: &str,
     entry: &SettlementJournalEntry,
 ) -> ReconcileOutcome {
     let Some(base_url) = cfg
@@ -253,7 +256,7 @@ pub async fn reconcile_pending_settlement(
     else {
         return ReconcileOutcome::StillPending;
     };
-    let Some(ref tx) = entry.transaction.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(expected_tx) = entry.transaction.as_deref().filter(|s| !s.is_empty()) else {
         return ReconcileOutcome::StillPending;
     };
     let base = base_url.trim_end_matches('/');
@@ -262,7 +265,7 @@ pub async fn reconcile_pending_settlement(
     let res = request_json(
         client,
         "GET",
-        &format!("{base}/status/{tx}"),
+        &format!("{base}/status/{expected_tx}"),
         cfg.facilitator_auth_bearer.as_deref(),
         None,
         timeout,
@@ -285,6 +288,32 @@ pub async fn reconcile_pending_settlement(
         || matches!(status_str.as_deref(), Some("settled" | "confirmed" | "finalized"));
 
     if confirmed {
+        // Verify returned transaction & network match the original pending journal record
+        if let Some(ret_tx) = json
+            .get("transaction")
+            .or_else(|| json.get("txHash"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if ret_tx != expected_tx {
+                return ReconcileOutcome::StillPending;
+            }
+        }
+        let expected_net = entry
+            .network
+            .as_deref()
+            .map(canonical_x402_network)
+            .unwrap_or_else(|| canonical_x402_network(&cfg.network));
+        if let Some(ret_net) = json
+            .get("network")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if canonical_x402_network(ret_net) != expected_net {
+                return ReconcileOutcome::StillPending;
+            }
+        }
+
         let payer = json
             .get("payer")
             .and_then(|v| v.as_str())
@@ -292,26 +321,19 @@ pub async fn reconcile_pending_settlement(
             .map(str::to_string)
             .or_else(|| entry.payer.clone())
             .unwrap_or_else(|| "x402-payer".to_string());
-        let network = json
-            .get("network")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(canonical_x402_network)
-            .or_else(|| entry.network.clone())
-            .unwrap_or_else(|| canonical_x402_network(&cfg.network));
-        let tx_final = json
-            .get("transaction")
-            .or_else(|| json.get("txHash"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| entry.transaction.clone());
-        let payment_response_b64 =
-            build_facilitator_response_b64(cfg, path, amount, &payer, tx_final.as_deref());
+        let asset = entry.asset.as_deref().unwrap_or(&cfg.asset);
+        let payment_response_b64 = build_facilitator_response_from_atomic_b64(
+            &expected_net,
+            asset,
+            &entry.resource,
+            &entry.amount_atomic,
+            &payer,
+            Some(expected_tx),
+        );
         return ReconcileOutcome::Confirmed(FacilitatorSettlement {
             payer,
-            network,
-            transaction: tx_final,
+            network: expected_net,
+            transaction: Some(expected_tx.to_string()),
             payment_response_b64,
         });
     }

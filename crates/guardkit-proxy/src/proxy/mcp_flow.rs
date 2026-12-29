@@ -165,13 +165,13 @@ pub(crate) async fn handle_mcp_request(
         .or_else(|| oauth_principal.as_ref().map(|p| p.agent_label()));
     let effective_agent = effective_agent_owned.as_deref();
 
-    // 2) Read-only MCP policy, version, arguments, and quota pre-check (NEVER consumes quota yet!)
-    let (rpc_method, rpc_id, tool_name) = match h.core.check_mcp_request_with_cfg(
+    // 2) Read-only MCP policy, version, and argument pre-check (NEVER consumes or rejects quota yet
+    //    so pending-settlement confirmation retries can still retrieve already-executed cached results!)
+    let (rpc_method, rpc_id, tool_name) = match h.core.check_mcp_policy_only_with_cfg(
         cfg,
         &path,
         &req_bytes,
         &verdict.session_id,
-        Some(client_ip_str),
         effective_agent,
         mcp_method_hdr,
         mcp_name_hdr,
@@ -270,6 +270,7 @@ pub(crate) async fn handle_mcp_request(
                 payment_response_b64,
                 cached_body,
                 cached_content_type,
+                persist_status,
             } => {
                 let body_out = cached_body.unwrap_or_else(|| {
                     serde_json::json!({
@@ -286,6 +287,7 @@ pub(crate) async fn handle_mcp_request(
                     .header(header::CACHE_CONTROL, "no-store")
                     .header("payment-response", payment_response_b64)
                     .header("x-guard-payment-status", PaymentStatus::Settled.as_str())
+                    .header("x-guard-persist-status", persist_status)
                     .body(full_body(body_out))
                     .unwrap();
                 return (resp, tool_name, false, Some(payer));
@@ -294,6 +296,31 @@ pub(crate) async fn handle_mcp_request(
                 let is_block = r.status().as_u16() >= 400;
                 return (r, tool_name, is_block, None);
             }
+        }
+
+        // New billable call: check execution quota BEFORE authorizing payment so an exhausted
+        // caller receives 429 without touching /verify or reserving credits!
+        if let Err(reason) = h.core.check_mcp_quota_with_cfg(
+            cfg,
+            &path,
+            tool_name.as_deref(),
+            &verdict.session_id,
+            Some(client_ip_str),
+            effective_agent,
+        ) {
+            let err_json = guardkit_core::mcp::jsonrpc_error_body(&rpc_id, -32001, reason);
+            return (
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("x-guard-reason", reason)
+                    .body(full_body(err_json))
+                    .unwrap(),
+                tool_name,
+                true,
+                None,
+            );
         }
 
         match authorize_paywall(
@@ -846,6 +873,7 @@ pub(crate) async fn handle_mcp_request(
                 payer: settled_payer,
                 method: settled_method,
                 payment_response_b64,
+                persist_status,
             } => {
                 if let Some(pay_resp) = payment_response_b64 {
                     if let Ok(v) = HeaderValue::from_str(&pay_resp) {
@@ -857,6 +885,10 @@ pub(crate) async fn handle_mcp_request(
                 res_parts.headers.insert(
                     HeaderName::from_static("x-guard-payment-status"),
                     HeaderValue::from_static(PaymentStatus::Settled.as_str()),
+                );
+                res_parts.headers.insert(
+                    HeaderName::from_static("x-guard-persist-status"),
+                    HeaderValue::from_static(persist_status),
                 );
                 if let Some(pm) = settled_method {
                     res_parts.headers.insert(

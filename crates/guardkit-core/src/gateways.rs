@@ -190,6 +190,82 @@ impl GuardCore {
         out
     }
 
+    /// Read-only MCP policy, version, and argument check WITHOUT checking execution quota.
+    /// Allows pending-settlement confirmation retries to retrieve already-executed cached results
+    /// even when the original call consumed the caller's final quota unit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_mcp_policy_only_with_cfg(
+        &self,
+        cfg: &Config,
+        path: &str,
+        body: &[u8],
+        sid: &str,
+        verified_agent: Option<&str>,
+        mcp_method_hdr: Option<&str>,
+        mcp_name_hdr: Option<&str>,
+        protocol_version_hdr: Option<&str>,
+    ) -> mcp::McpRequestOutcome {
+        let out = self.lock_mcp().check_request_policy_only(
+            &cfg.mcp,
+            body,
+            verified_agent,
+            mcp_method_hdr,
+            mcp_name_hdr,
+            protocol_version_hdr,
+        );
+        if let mcp::McpRequestOutcome::Block {
+            ref tool_name,
+            reason,
+            ..
+        } = out
+        {
+            self.lock().stats.mcp_calls_blocked += 1;
+            self.enqueue_audit(
+                "mcp_policy",
+                sid,
+                "POST",
+                path,
+                100,
+                "block",
+                vec![reason.to_string()],
+                verified_agent.map(str::to_string),
+                tool_name.clone().or_else(|| Some(reason.to_string())),
+            );
+        }
+        out
+    }
+
+    /// Read-only quota check for a brand-new `tools/call` invocation (never increments counters).
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_mcp_quota_with_cfg(
+        &self,
+        cfg: &Config,
+        path: &str,
+        tool_name: Option<&str>,
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let res = self
+            .lock_mcp()
+            .check_call_quota_readonly(&cfg.mcp, sid, client_ip, verified_agent);
+        if let Err(reason) = res {
+            self.lock().stats.mcp_calls_blocked += 1;
+            self.enqueue_audit(
+                "mcp_policy",
+                sid,
+                "POST",
+                path,
+                100,
+                "block",
+                vec![reason.to_string()],
+                verified_agent.map(str::to_string),
+                tool_name.map(str::to_string).or_else(|| Some(reason.to_string())),
+            );
+        }
+        res
+    }
+
     /// Read-only MCP policy check using the request's immutable config snapshot (does NOT increment
     /// execution quota or `mcp_calls_allowed` until `commit_mcp_execution_with_cfg` runs).
     #[allow(clippy::too_many_arguments)]

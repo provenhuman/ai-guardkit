@@ -209,6 +209,23 @@ pub struct McpCatalogRecord {
     pub history: Vec<McpCatalogSnapshot>,
     #[serde(default)]
     pub revoked: bool,
+    /// Monotonic version allocator per scope so version IDs never repeat after restore or re-approve.
+    #[serde(default)]
+    pub next_version: u64,
+}
+
+impl McpCatalogRecord {
+    fn alloc_next_version(&mut self) -> u64 {
+        let mut max_seen = self.approved.as_ref().map(|a| a.version).unwrap_or(0);
+        for h in &self.history {
+            if h.version > max_seen {
+                max_seen = h.version;
+            }
+        }
+        let v = self.next_version.max(max_seen.saturating_add(1)).max(1);
+        self.next_version = v.saturating_add(1);
+        v
+    }
 }
 
 /// In-flight multi-page `tools/list` accumulator bound to `(sid, scope_key)` so an isolated final
@@ -324,22 +341,26 @@ impl McpInspector {
         out
     }
 
-    /// Explicitly promote a scope's `pending` observed catalog to `approved` (updating `tool_pins`
-    /// and archiving the previous approved snapshot into `history`).
+    /// Explicitly promote a scope's `pending` observed catalog to `approved` (or explicitly
+    /// re-approve a revoked baseline when `pending` is empty), assigning a strictly monotonic
+    /// unique version ID and archiving the previous approved snapshot into `history`.
     pub fn approve_pending_catalog(&mut self, scope_key: &str) -> Result<u64, &'static str> {
         let Some(rec) = self.catalogs.get_mut(scope_key) else {
             return Err("catalog_scope_not_found");
         };
-        let Some(mut pending) = rec.pending.take() else {
+        let mut next_snap = if let Some(pending) = rec.pending.take() {
+            pending
+        } else if rec.revoked {
+            let Some(cur) = rec.approved.clone() else {
+                return Err("no_pending_catalog");
+            };
+            cur
+        } else {
             return Err("no_pending_catalog");
         };
-        let next_ver = rec
-            .approved
-            .as_ref()
-            .map(|a| a.version.saturating_add(1))
-            .unwrap_or(1);
-        pending.version = next_ver;
-        if let Some(prev) = rec.approved.replace(pending.clone()) {
+        let next_ver = rec.alloc_next_version();
+        next_snap.version = next_ver;
+        if let Some(prev) = rec.approved.replace(next_snap.clone()) {
             rec.history.push(prev);
             if rec.history.len() > MAX_CATALOG_HISTORY {
                 let drop_n = rec.history.len() - MAX_CATALOG_HISTORY;
@@ -347,11 +368,12 @@ impl McpInspector {
             }
         }
         rec.revoked = false;
-        self.replace_scope_pins(scope_key, &pending.tools_v1);
+        self.replace_scope_pins(scope_key, &next_snap.tools_v1);
         Ok(next_ver)
     }
 
-    /// Restore a previously approved catalog snapshot version from `history`.
+    /// Restore the tool definitions of a previously approved catalog version from `history`
+    /// as a brand-new monotonic revision so version identifiers NEVER collide or repeat.
     pub fn restore_catalog_version(
         &mut self,
         scope_key: &str,
@@ -360,10 +382,21 @@ impl McpInspector {
         let Some(rec) = self.catalogs.get_mut(scope_key) else {
             return Err("catalog_scope_not_found");
         };
-        let Some(pos) = rec.history.iter().position(|h| h.version == target_version) else {
+        let mut restored = if let Some(h) = rec.history.iter().find(|h| h.version == target_version)
+        {
+            h.clone()
+        } else if rec.revoked
+            && rec
+                .approved
+                .as_ref()
+                .is_some_and(|a| a.version == target_version)
+        {
+            rec.approved.clone().unwrap()
+        } else {
             return Err("catalog_version_not_found");
         };
-        let restored = rec.history.remove(pos);
+        let next_ver = rec.alloc_next_version();
+        restored.version = next_ver;
         if let Some(prev) = rec.approved.replace(restored.clone()) {
             rec.history.push(prev);
             if rec.history.len() > MAX_CATALOG_HISTORY {
@@ -494,6 +527,60 @@ impl McpInspector {
         out
     }
 
+    /// Read-only MCP policy, protocol version, and argument check WITHOUT checking execution quota.
+    /// Allows pending-settlement confirmation retries to retrieve already-executed cached results
+    /// even when the prior execution used the caller's final quota unit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_request_policy_only(
+        &self,
+        cfg: &McpCfg,
+        body: &[u8],
+        verified_agent: Option<&str>,
+        mcp_method_hdr: Option<&str>,
+        mcp_name_hdr: Option<&str>,
+        protocol_version_hdr: Option<&str>,
+    ) -> McpRequestOutcome {
+        self.check_request_internal(
+            cfg,
+            body,
+            "",
+            None,
+            verified_agent,
+            mcp_method_hdr,
+            mcp_name_hdr,
+            protocol_version_hdr,
+            false,
+        )
+    }
+
+    /// Read-only quota check for a new `tools/call` invocation (never increments counters).
+    pub fn check_call_quota_readonly(
+        &self,
+        cfg: &McpCfg,
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if cfg.max_calls_per_session > 0 {
+            let cur = self.session_calls.get(sid).map(|(c, _)| *c).unwrap_or(0);
+            if cur >= cfg.max_calls_per_session {
+                return Err("mcp_call_quota_exceeded");
+            }
+        }
+        let principal_key = verified_agent
+            .map(|a| format!("agent:{a}"))
+            .or_else(|| client_ip.map(|ip| format!("ip:{ip}")));
+        if cfg.max_calls_per_ip > 0 {
+            if let Some(ref pk) = principal_key {
+                let cur = self.ip_calls.get(pk).map(|(c, _)| *c).unwrap_or(0);
+                if cur >= cfg.max_calls_per_ip {
+                    return Err("mcp_ip_quota_exceeded");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Read-only MCP policy, protocol version, argument, and quota check (NEVER increments
     /// execution quota counters; call `commit_call_execution` only after per-tool OAuth scopes
     /// and paywall admission succeed).
@@ -508,6 +595,32 @@ impl McpInspector {
         mcp_method_hdr: Option<&str>,
         mcp_name_hdr: Option<&str>,
         protocol_version_hdr: Option<&str>,
+    ) -> McpRequestOutcome {
+        self.check_request_internal(
+            cfg,
+            body,
+            sid,
+            client_ip,
+            verified_agent,
+            mcp_method_hdr,
+            mcp_name_hdr,
+            protocol_version_hdr,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_request_internal(
+        &self,
+        cfg: &McpCfg,
+        body: &[u8],
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+        mcp_method_hdr: Option<&str>,
+        mcp_name_hdr: Option<&str>,
+        protocol_version_hdr: Option<&str>,
+        enforce_quota: bool,
     ) -> McpRequestOutcome {
         let parsed: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
@@ -662,32 +775,17 @@ impl McpInspector {
                 }
             }
 
-            // Check per-session quota first (read-only), then per-IP / per-agent quota before incrementing
-            if cfg.max_calls_per_session > 0 {
-                let cur = self.session_calls.get(sid).map(|(c, _)| *c).unwrap_or(0);
-                if cur >= cfg.max_calls_per_session {
+            // Check per-session & per-IP/agent quota only when evaluating a new execution
+            if enforce_quota {
+                if let Err(reason) =
+                    self.check_call_quota_readonly(cfg, sid, client_ip, verified_agent)
+                {
                     return McpRequestOutcome::Block {
                         rpc_id,
                         tool_name,
-                        reason: "mcp_call_quota_exceeded",
+                        reason,
                         quota_exceeded: true,
                     };
-                }
-            }
-            let principal_key = verified_agent
-                .map(|a| format!("agent:{a}"))
-                .or_else(|| client_ip.map(|ip| format!("ip:{ip}")));
-            if cfg.max_calls_per_ip > 0 {
-                if let Some(ref pk) = principal_key {
-                    let cur = self.ip_calls.get(pk).map(|(c, _)| *c).unwrap_or(0);
-                    if cur >= cfg.max_calls_per_ip {
-                        return McpRequestOutcome::Block {
-                            rpc_id,
-                            tool_name,
-                            reason: "mcp_ip_quota_exceeded",
-                            quota_exceeded: true,
-                        };
-                    }
                 }
             }
 
@@ -891,6 +989,7 @@ impl McpInspector {
         let mut page_tools_v2: BTreeMap<String, String> = BTreeMap::new();
         let mut resp_next_cursor: Option<String> = None;
         let mut saw_tools_array = false;
+        let mut first_pin_mismatch: Option<String> = None;
 
         let mut envelopes: Vec<&Value> = Vec::new();
         for p in payloads {
@@ -963,6 +1062,9 @@ impl McpInspector {
                 }
 
                 // 2) Pin verification against existing approved pins (staged, zero writes!)
+                // Record pin mismatch without aborting catalog assembly so a complete, non-poisoned
+                // changed catalog can still be staged into `rec.pending` for explicit admin approval
+                // while keeping `rec.approved` and `tool_pins` intact and blocking delivery.
                 if cfg.pin_tool_definitions {
                     let h1 = hash_tool_definition(tool);
                     let h2 = hash_tool_definition_v2(tool);
@@ -976,12 +1078,8 @@ impl McpInspector {
                         .get(&store_key)
                         .or_else(|| self.tool_pins.get(&name));
                     if let Some(ex) = existing {
-                        if ex != &h1 {
-                            self.pending_scans.remove(&scan_key);
-                            return McpResponseOutcome::Poisoned {
-                                tool_name: name,
-                                reason: "tool_definition_pin_mismatch",
-                            };
+                        if ex != &h1 && first_pin_mismatch.is_none() {
+                            first_pin_mismatch = Some(name.clone());
                         }
                     }
                     page_tools_v1.insert(name.clone(), h1);
@@ -1091,12 +1189,16 @@ impl McpInspector {
         if let Some(rec) = self.catalogs.get_mut(scope) {
             rec.observed = Some(snap.clone());
             if let Some(ref approved) = rec.approved {
-                if approved.catalog_sha256 != catalog_sha256 {
+                if approved.catalog_sha256 != catalog_sha256 || first_pin_mismatch.is_some() {
                     // Detect exact changed/added/removed tool without replacing approved baseline!
-                    let changed_tool = full_v2
-                        .iter()
-                        .find(|(k, v)| approved.tools_v2.get(*k) != Some(*v))
-                        .map(|(k, _)| k.clone())
+                    let changed_tool = first_pin_mismatch
+                        .clone()
+                        .or_else(|| {
+                            full_v2
+                                .iter()
+                                .find(|(k, v)| approved.tools_v2.get(*k) != Some(*v))
+                                .map(|(k, _)| k.clone())
+                        })
                         .or_else(|| {
                             approved
                                 .tools_v2
@@ -1105,10 +1207,11 @@ impl McpInspector {
                                 .cloned()
                         })
                         .unwrap_or_else(|| "catalog".to_string());
-                    let is_existing_mutation = approved
-                        .tools_v2
-                        .get(&changed_tool)
-                        .is_some_and(|old_h| full_v2.get(&changed_tool).is_some_and(|nh| nh != old_h));
+                    let is_existing_mutation = first_pin_mismatch.is_some()
+                        || approved
+                            .tools_v2
+                            .get(&changed_tool)
+                            .is_some_and(|old_h| full_v2.get(&changed_tool).is_some_and(|nh| nh != old_h));
                     rec.pending = Some(snap);
                     return McpResponseOutcome::Poisoned {
                         tool_name: changed_tool,
@@ -1123,6 +1226,12 @@ impl McpInspector {
                     pinned_count: total_tools,
                 };
             }
+        } else if let Some(mismatched) = first_pin_mismatch {
+            // Legacy manual pin via `set_pin` without a catalog record: fail closed without committing
+            return McpResponseOutcome::Poisoned {
+                tool_name: mismatched,
+                reason: "tool_definition_pin_mismatch",
+            };
         }
 
         // First complete observation for this scope (atomic TOFU commit)
@@ -1143,6 +1252,7 @@ impl McpInspector {
                 pending: None,
                 history: Vec::new(),
                 revoked: false,
+                next_version: 2,
             },
         );
 
@@ -1902,8 +2012,49 @@ mod tests {
 
         let restored = ins.restore_catalog_version(&ctx_read.scope_key(), 1).unwrap();
         assert_eq!(restored.catalog_sha256, hash_split_ab);
+        assert_eq!(restored.version, 3, "restore must allocate a new unique monotonic version");
         assert_eq!(
             ins.inspect_tools_list_response_with_context(&cfg, &ctx_read, "s6", None, single_rev),
+            McpResponseOutcome::Clean { pinned_count: 2 }
+        );
+
+        // 6) Editing description of an existing tool blocks delivery AND stages complete `pending` candidate for approval
+        let desc_edited = br#"{"jsonrpc":"2.0","id":6,"result":{"tools":[{"name":"alpha","description":"Alpha UPDATED","inputSchema":{},"annotations":{"readOnlyHint":true}},{"name":"beta","description":"Beta","inputSchema":{},"outputSchema":{"type":"object"}}]}}"#;
+        assert_eq!(
+            ins.inspect_tools_list_response_with_context(&cfg, &ctx_read, "s7", None, desc_edited),
+            McpResponseOutcome::Poisoned {
+                tool_name: "alpha".into(),
+                reason: "tool_definition_pin_mismatch",
+            }
+        );
+        let v4 = ins.approve_pending_catalog(&ctx_read.scope_key()).unwrap();
+        assert_eq!(v4, 4);
+        assert!(
+            ins.catalogs[&ctx_read.scope_key()]
+                .history
+                .iter()
+                .all(|h| h.version != v4),
+            "version IDs in history must never collide with latest approved version"
+        );
+
+        // 7) Revoking initial v1 catalog blocks traffic and allows explicit admin re-approval without global reset
+        let mut ins_rev = McpInspector::new();
+        let ctx_init = McpCatalogContext::from_parts("/mcp", Some("oauth:mcp:init"), Some("2026-07-28"));
+        assert_eq!(
+            ins_rev.inspect_tools_list_response_with_context(&cfg, &ctx_init, "r1", None, single_rev),
+            McpResponseOutcome::Clean { pinned_count: 2 }
+        );
+        ins_rev.revoke_catalog_scope(&ctx_init.scope_key()).unwrap();
+        assert_eq!(
+            ins_rev.inspect_tools_list_response_with_context(&cfg, &ctx_init, "r2", None, single_rev),
+            McpResponseOutcome::Poisoned {
+                tool_name: ctx_init.scope_key(),
+                reason: "catalog_scope_revoked",
+            }
+        );
+        assert_eq!(ins_rev.approve_pending_catalog(&ctx_init.scope_key()), Ok(2));
+        assert_eq!(
+            ins_rev.inspect_tools_list_response_with_context(&cfg, &ctx_init, "r3", None, single_rev),
             McpResponseOutcome::Clean { pinned_count: 2 }
         );
     }

@@ -171,19 +171,22 @@ pub(crate) async fn try_guard_route(
                                     .clone()
                                     .unwrap_or_else(|| sid.clone());
                                 let grant_credits = entry.topup_credits.unwrap_or(added);
-                                let mut updated = entry.clone();
-                                updated.status =
-                                    guardkit_core::paywall::SettlementJournalStatus::Settled;
-                                updated.payer = Some(s.payer.clone());
-                                updated.network = Some(s.network.clone());
-                                updated.transaction = s.transaction.clone();
-                                updated.payment_response_b64 = Some(s.payment_response_b64.clone());
-                                updated.delivered = true;
-                                updated.updated_s = guardkit_core::now_s();
-                                let bal = {
-                                    let mut pw = core.lock_paywall();
-                                    pw.upsert_settlement_journal(updated);
-                                    pw.add_credits(&target_sid, grant_credits)
+                                // Atomic CAS: only ONE concurrent confirmation transitions Pending -> Settled
+                                // and grants the credit pack! Concurrent duplicates receive 402 payment_replay.
+                                let cas = core.lock_paywall().try_confirm_pending_settlement(
+                                    &ck,
+                                    s.payer.clone(),
+                                    s.network.clone(),
+                                    s.transaction.clone(),
+                                    s.payment_response_b64.clone(),
+                                    Some((&target_sid, grant_credits)),
+                                );
+                                let Some((_, _, Some(bal))) = cas else {
+                                    return Some(super::paywall_flow::build_topup_402_or_500(
+                                        &cfg.paywall,
+                                        &topup_path,
+                                        "payment_replay",
+                                    ));
                                 };
                                 core.record_paywall_settlement(
                                     &topup_path,
@@ -194,16 +197,10 @@ pub(crate) async fn try_guard_route(
                                     s.transaction.as_deref(),
                                 );
                                 let (persisted, persist_status, persist_error) =
-                                    match core.flush_state_if_configured() {
-                                        Ok(true) => (true, "persisted", None),
-                                        Ok(false) => (false, "not_configured", None),
-                                        Err(e) => {
-                                            eprintln!(
-                                                "warning: immediate state flush after pending topup confirmation failed: {e}"
-                                            );
-                                            (false, "error", Some(e.to_string()))
-                                        }
-                                    };
+                                    super::paywall_flow::flush_state_with_status(
+                                        core,
+                                        "pending_topup_confirm",
+                                    );
                                 let body = serde_json::json!({
                                     "settled": true,
                                     "status": "settled",
@@ -223,6 +220,7 @@ pub(crate) async fn try_guard_route(
                                         .header(header::CONTENT_TYPE, "application/json")
                                         .header(header::CACHE_CONTROL, "no-store")
                                         .header("payment-response", s.payment_response_b64)
+                                        .header("x-guard-persist-status", persist_status)
                                         .header(
                                             "x-guard-payment-status",
                                             guardkit_core::paywall::PaymentStatus::Settled.as_str(),
@@ -237,16 +235,17 @@ pub(crate) async fn try_guard_route(
                                         &topup_path,
                                         entry.transaction.as_deref(),
                                         entry.network.as_deref(),
+                                        None,
                                     ),
                                 );
                             }
                             crate::x402::ReconcileOutcome::Rejected => {
-                                let mut updated = entry;
-                                updated.status =
-                                    guardkit_core::paywall::SettlementJournalStatus::Rejected;
-                                updated.updated_s = guardkit_core::now_s();
-                                core.lock_paywall().upsert_settlement_journal(updated);
-                                let _ = core.flush_state_if_configured();
+                                if core.lock_paywall().try_reject_pending_settlement(&ck) {
+                                    let _ = super::paywall_flow::flush_state_with_status(
+                                        core,
+                                        "pending_topup_reject",
+                                    );
+                                }
                                 return Some(super::paywall_flow::build_topup_402_or_500(
                                     &cfg.paywall,
                                     &topup_path,
@@ -379,8 +378,12 @@ pub(crate) async fn try_guard_route(
                                 claim_key: ck,
                                 status: guardkit_core::paywall::SettlementJournalStatus::Settled,
                                 intent_hash: topup_intent,
-                                resource: topup_path.clone(),
+                                resource: guardkit_core::paywall::canonical_resource_url(
+                                    &cfg.paywall,
+                                    &topup_path,
+                                ),
                                 amount_atomic: topup_atomic,
+                                asset: Some(cfg.paywall.asset.clone()),
                                 payer: Some(payer.clone()),
                                 network,
                                 transaction: tx_hash.clone(),
@@ -455,8 +458,12 @@ pub(crate) async fn try_guard_route(
                         claim_key,
                         status: guardkit_core::paywall::SettlementJournalStatus::Pending,
                         intent_hash: topup_intent,
-                        resource: topup_path.clone(),
+                        resource: guardkit_core::paywall::canonical_resource_url(
+                            &cfg.paywall,
+                            &topup_path,
+                        ),
                         amount_atomic: topup_atomic,
+                        asset: Some(cfg.paywall.asset.clone()),
                         payer,
                         network: network.clone(),
                         transaction: transaction.clone(),
@@ -471,11 +478,13 @@ pub(crate) async fn try_guard_route(
                         expires_s: now.saturating_add(86_400),
                     },
                 );
-                let _ = core.flush_state_if_configured();
+                let persist_info =
+                    super::paywall_flow::flush_state_with_status(core, "topup_pending");
                 let mut resp = super::paywall_flow::build_pending_settlement_response(
                     &topup_path,
                     transaction.as_deref(),
                     network.as_deref(),
+                    Some(persist_info),
                 );
                 if let Some(ck) = set_sid_cookie {
                     if let Ok(hv) = hyper::header::HeaderValue::from_str(&ck) {
@@ -491,10 +500,16 @@ pub(crate) async fn try_guard_route(
                         claim_key,
                         status: guardkit_core::paywall::SettlementJournalStatus::Uncertain,
                         intent_hash: topup_intent,
-                        resource: topup_path.clone(),
+                        resource: guardkit_core::paywall::canonical_resource_url(
+                            &cfg.paywall,
+                            &topup_path,
+                        ),
                         amount_atomic: topup_atomic,
+                        asset: Some(cfg.paywall.asset.clone()),
                         payer: None,
-                        network: None,
+                        network: Some(guardkit_core::paywall::canonical_x402_network(
+                            &cfg.paywall.network,
+                        )),
                         transaction: None,
                         payment_response_b64: None,
                         cached_result_body: None,
@@ -507,9 +522,11 @@ pub(crate) async fn try_guard_route(
                         expires_s: now.saturating_add(86_400),
                     },
                 );
-                let _ = core.flush_state_if_configured();
+                let persist_info =
+                    super::paywall_flow::flush_state_with_status(core, "topup_uncertain");
                 return Some(super::paywall_flow::build_uncertain_settlement_response(
                     &topup_path,
+                    Some(persist_info),
                 ));
             }
             TopupOutcome::Rejected(reason) => {

@@ -124,6 +124,7 @@ pub(crate) enum JournalReplayOutcome {
         payment_response_b64: String,
         cached_body: Option<String>,
         cached_content_type: Option<String>,
+        persist_status: &'static str,
     },
     /// Return an immediate HTTP response (`202 Pending`, `402 Replay`, `402 Rejected`, etc.).
     Immediate(Response<ProxyBody>),
@@ -135,6 +136,7 @@ pub(crate) enum FinalizePaywallOutcome {
         payer: Option<String>,
         method: Option<&'static str>,
         payment_response_b64: Option<String>,
+        persist_status: &'static str,
     },
     /// Facilitator returned `settlement_pending` — caller must persist cached result and return `202`.
     Pending(Response<ProxyBody>),
@@ -142,6 +144,17 @@ pub(crate) enum FinalizePaywallOutcome {
     Uncertain(Response<ProxyBody>),
     /// Explicit rejection before transfer — returns `402`.
     Rejected(Response<ProxyBody>),
+}
+
+pub(crate) fn flush_state_with_status(core: &GuardCore, context: &str) -> (bool, &'static str, Option<String>) {
+    match core.flush_state_if_configured() {
+        Ok(true) => (true, "persisted", None),
+        Ok(false) => (false, "not_configured", None),
+        Err(e) => {
+            eprintln!("warning: state flush failed during {context}: {e}");
+            (false, "error", Some(e.to_string()))
+        }
+    }
 }
 
 /// Check the durable `settlement_journal` for an existing external `PAYMENT-SIGNATURE` BEFORE
@@ -191,16 +204,30 @@ pub(crate) async fn check_settlement_journal_retry(
             .await
             {
                 ReconcileOutcome::Confirmed(s) => {
-                    let now = now_s();
-                    let mut updated = entry.clone();
-                    updated.status = SettlementJournalStatus::Settled;
-                    updated.payer = Some(s.payer.clone());
-                    updated.network = Some(s.network.clone());
-                    updated.transaction = s.transaction.clone();
-                    updated.payment_response_b64 = Some(s.payment_response_b64.clone());
-                    updated.delivered = true;
-                    updated.updated_s = now;
-                    h.core.lock_paywall().upsert_settlement_journal(updated);
+                    // Atomic CAS: only ONE concurrent confirmation wins Pending -> Settled!
+                    let cas = h.core.lock_paywall().try_confirm_pending_settlement(
+                        &claim_key,
+                        s.payer.clone(),
+                        s.network.clone(),
+                        s.transaction.clone(),
+                        s.payment_response_b64.clone(),
+                        None,
+                    );
+                    let Some((cached_body, cached_ct, _)) = cas else {
+                        // Another concurrent request already confirmed and delivered this result!
+                        h.core.record_paywall_challenged(
+                            norm_path,
+                            method,
+                            sid,
+                            None,
+                            "payment_replay",
+                        );
+                        return JournalReplayOutcome::Immediate(build_402_response(
+                            &cfg.paywall,
+                            norm_path,
+                            "payment_replay",
+                        ));
+                    };
                     h.core.record_paywall_settlement(
                         norm_path,
                         method,
@@ -209,12 +236,14 @@ pub(crate) async fn check_settlement_journal_retry(
                         "x402_facilitator",
                         s.transaction.as_deref(),
                     );
-                    let _ = h.core.flush_state_if_configured();
+                    let (_, persist_status, _) =
+                        flush_state_with_status(&h.core, "pending_settlement_confirm");
                     JournalReplayOutcome::ConfirmedCached {
                         payer: s.payer,
                         payment_response_b64: s.payment_response_b64,
-                        cached_body: entry.cached_result_body,
-                        cached_content_type: entry.cached_result_content_type,
+                        cached_body,
+                        cached_content_type: cached_ct,
+                        persist_status,
                     }
                 }
                 ReconcileOutcome::StillPending => {
@@ -222,14 +251,16 @@ pub(crate) async fn check_settlement_journal_retry(
                         norm_path,
                         entry.transaction.as_deref(),
                         entry.network.as_deref(),
+                        None,
                     ))
                 }
                 ReconcileOutcome::Rejected => {
-                    let mut updated = entry;
-                    updated.status = SettlementJournalStatus::Rejected;
-                    updated.updated_s = now_s();
-                    h.core.lock_paywall().upsert_settlement_journal(updated);
-                    let _ = h.core.flush_state_if_configured();
+                    if h.core
+                        .lock_paywall()
+                        .try_reject_pending_settlement(&claim_key)
+                    {
+                        let _ = flush_state_with_status(&h.core, "pending_settlement_reject");
+                    }
                     h.core.record_paywall_challenged(
                         norm_path,
                         method,
@@ -409,6 +440,7 @@ pub(crate) async fn finalize_authorized_paywall(
             payer: None,
             method: None,
             payment_response_b64: None,
+            persist_status: "not_applicable",
         },
         AuthorizedPaymentInner::PrepaidReserved { payer } => {
             let outcome = h
@@ -433,6 +465,7 @@ pub(crate) async fn finalize_authorized_paywall(
                         payer: Some(payer),
                         method: Some(settled_via),
                         payment_response_b64: Some(payment_response_b64),
+                        persist_status: "deferred_poll",
                     }
                 }
                 _ => FinalizePaywallOutcome::Rejected(build_402_response(
@@ -465,6 +498,7 @@ pub(crate) async fn finalize_authorized_paywall(
                         payer: Some(payer),
                         method: Some(settled_via),
                         payment_response_b64: Some(payment_response_b64),
+                        persist_status: "deferred_poll",
                     }
                 }
                 _ => FinalizePaywallOutcome::Rejected(build_402_response(
@@ -483,6 +517,8 @@ pub(crate) async fn finalize_authorized_paywall(
             let amount_atomic =
                 decimal_to_atomic_units(amount_decimal, cfg.paywall.asset_decimals)
                     .unwrap_or_else(|_| amount_decimal.clone());
+            let resource_url =
+                guardkit_core::paywall::canonical_resource_url(&cfg.paywall, norm_path);
             match crate::x402::settle_payment(
                 &h.buffered_client,
                 &cfg.paywall,
@@ -500,8 +536,9 @@ pub(crate) async fn finalize_authorized_paywall(
                             claim_key: claim_key.clone(),
                             status: SettlementJournalStatus::Settled,
                             intent_hash: intent_hash.clone(),
-                            resource: norm_path.to_string(),
+                            resource: resource_url,
                             amount_atomic,
+                            asset: Some(cfg.paywall.asset.clone()),
                             payer: Some(s.payer.clone()),
                             network: Some(s.network.clone()),
                             transaction: s.transaction.clone(),
@@ -523,11 +560,13 @@ pub(crate) async fn finalize_authorized_paywall(
                         "x402_facilitator",
                         s.transaction.as_deref(),
                     );
-                    let _ = h.core.flush_state_if_configured();
+                    let (_, persist_status, _) =
+                        flush_state_with_status(&h.core, "external_settlement_settled");
                     FinalizePaywallOutcome::Settled {
                         payer: Some(s.payer),
                         method: Some("x402_facilitator"),
                         payment_response_b64: Some(s.payment_response_b64),
+                        persist_status,
                     }
                 }
                 Err(FacilitatorError::SettlePending {
@@ -546,8 +585,9 @@ pub(crate) async fn finalize_authorized_paywall(
                             claim_key: claim_key.clone(),
                             status: SettlementJournalStatus::Pending,
                             intent_hash: intent_hash.clone(),
-                            resource: norm_path.to_string(),
+                            resource: resource_url,
                             amount_atomic,
+                            asset: Some(cfg.paywall.asset.clone()),
                             payer,
                             network: network.clone(),
                             transaction: transaction.clone(),
@@ -561,11 +601,13 @@ pub(crate) async fn finalize_authorized_paywall(
                             updated_s: now,
                             expires_s: now.saturating_add(86_400),
                         });
-                    let _ = h.core.flush_state_if_configured();
+                    let persist_info =
+                        flush_state_with_status(&h.core, "external_settlement_pending");
                     FinalizePaywallOutcome::Pending(build_pending_settlement_response(
                         norm_path,
                         transaction.as_deref(),
                         network.as_deref(),
+                        Some(persist_info),
                     ))
                 }
                 Err(FacilitatorError::SettleUncertain) => {
@@ -576,10 +618,13 @@ pub(crate) async fn finalize_authorized_paywall(
                             claim_key: claim_key.clone(),
                             status: SettlementJournalStatus::Uncertain,
                             intent_hash: intent_hash.clone(),
-                            resource: norm_path.to_string(),
+                            resource: resource_url,
                             amount_atomic,
+                            asset: Some(cfg.paywall.asset.clone()),
                             payer: verified.payer_hint.clone(),
-                            network: None,
+                            network: Some(guardkit_core::paywall::canonical_x402_network(
+                                &cfg.paywall.network,
+                            )),
                             transaction: None,
                             payment_response_b64: None,
                             cached_result_body: None,
@@ -598,9 +643,11 @@ pub(crate) async fn finalize_authorized_paywall(
                         verified_wba_operator,
                         "facilitator_settle_uncertain",
                     );
-                    let _ = h.core.flush_state_if_configured();
+                    let persist_info =
+                        flush_state_with_status(&h.core, "external_settlement_uncertain");
                     FinalizePaywallOutcome::Uncertain(build_uncertain_settlement_response(
                         norm_path,
+                        Some(persist_info),
                     ))
                 }
                 Err(fac_err) => {
@@ -693,6 +740,7 @@ pub(crate) async fn evaluate_paywall(
                     payer,
                     method: pm,
                     payment_response_b64,
+                    ..
                 } => PaywallDecision::Allow {
                     payer,
                     payment_method: pm,
@@ -738,7 +786,12 @@ pub(crate) fn build_pending_settlement_response(
     norm_path: &str,
     transaction: Option<&str>,
     network: Option<&str>,
+    persist_info: Option<(bool, &'static str, Option<String>)>,
 ) -> Response<ProxyBody> {
+    let (persisted, persist_status, persist_error) = match persist_info {
+        Some(p) => p,
+        None => (false, "not_applicable", None),
+    };
     let body = serde_json::json!({
         "status": "pending",
         "error": "settlement_pending",
@@ -746,6 +799,9 @@ pub(crate) fn build_pending_settlement_response(
         "transaction": transaction,
         "network": network,
         "retryable": true,
+        "persisted": persisted,
+        "persist_status": persist_status,
+        "persist_error": persist_error,
         "message": "Facilitator settlement is pending confirmation; retry the identical request with the same PAYMENT-SIGNATURE to retrieve the result without re-executing or double-settling.",
     })
     .to_string();
@@ -755,15 +811,26 @@ pub(crate) fn build_pending_settlement_response(
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-guard-reason", "settlement_pending")
         .header("x-guard-payment-status", PaymentStatus::Pending.as_str())
+        .header("x-guard-persist-status", persist_status)
         .body(full_body(body))
         .unwrap()
 }
 
-pub(crate) fn build_uncertain_settlement_response(norm_path: &str) -> Response<ProxyBody> {
+pub(crate) fn build_uncertain_settlement_response(
+    norm_path: &str,
+    persist_info: Option<(bool, &'static str, Option<String>)>,
+) -> Response<ProxyBody> {
+    let (persisted, persist_status, persist_error) = match persist_info {
+        Some(p) => p,
+        None => (false, "not_applicable", None),
+    };
     let body = serde_json::json!({
         "status": "pending",
         "error": "facilitator_settle_uncertain",
         "resource": norm_path,
+        "persisted": persisted,
+        "persist_status": persist_status,
+        "persist_error": persist_error,
         "message": "Facilitator settlement outcome is uncertain; payment claim remains locked to prevent duplicate settlement.",
     })
     .to_string();
@@ -773,6 +840,7 @@ pub(crate) fn build_uncertain_settlement_response(norm_path: &str) -> Response<P
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-guard-reason", "facilitator_settle_uncertain")
         .header("x-guard-payment-status", PaymentStatus::Pending.as_str())
+        .header("x-guard-persist-status", persist_status)
         .body(full_body(body))
         .unwrap()
 }
