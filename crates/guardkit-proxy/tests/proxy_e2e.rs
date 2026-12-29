@@ -5338,3 +5338,354 @@ async fn pending_settlement_concurrent_confirm_price_change_last_quota_and_flush
 
     let _ = std::fs::remove_file(&state_path);
 }
+
+#[tokio::test]
+async fn pending_confirmation_write_failure_rolls_back_and_recovers_same_process_and_after_restart() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::mcp_oauth::mint_ed25519_jwt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let upstream_calls = Arc::new(AtomicUsize::new(0));
+    let up_c_bg = upstream_calls.clone();
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            let up_c = up_c_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let up_c = up_c.clone();
+                            async move {
+                                up_c.fetch_add(1, Ordering::SeqCst);
+                                let b = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let v: serde_json::Value =
+                                    serde_json::from_slice(&b).unwrap_or_default();
+                                let out = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": v["id"],
+                                    "result": {"content": [{"type": "text", "text": "expensive-result"}]}
+                                })
+                                .to_string();
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(out)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let settle_calls = Arc::new(AtomicUsize::new(0));
+    let tx_confirmed = Arc::new(AtomicBool::new(false));
+    let vc_bg = verify_calls.clone();
+    let sc_bg = settle_calls.clone();
+    let tc_bg = tx_confirmed.clone();
+    let fac_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = fac_listener.accept().await else {
+                break;
+            };
+            let vc = vc_bg.clone();
+            let sc = sc_bg.clone();
+            let tc = tc_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let vc = vc.clone();
+                            let sc = sc.clone();
+                            let tc = tc.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let _ = req.into_body().collect().await;
+                                let body = if path.ends_with("/verify") {
+                                    vc.fetch_add(1, Ordering::SeqCst);
+                                    r#"{"isValid":true,"payer":"0xpend-buyer"}"#
+                                } else if path.ends_with("/settle") {
+                                    let n = sc.fetch_add(1, Ordering::SeqCst) + 1;
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(header::CONTENT_TYPE, "application/json")
+                                            .body(Full::new(Bytes::from(format!(
+                                                r#"{{"success":false,"errorReason":"settlement_pending","network":"eip155:8453","transaction":"0xpend-tx-{n}","payer":"0xpend-buyer"}}"#
+                                            ))))
+                                            .unwrap(),
+                                    );
+                                } else if let Some(tx) = path.strip_prefix("/status/") {
+                                    if tc.load(Ordering::SeqCst) {
+                                        return Ok(Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(header::CONTENT_TYPE, "application/json")
+                                            .body(Full::new(Bytes::from(format!(
+                                                r#"{{"settled":true,"status":"settled","payer":"0xpend-buyer","network":"eip155:8453","transaction":"{tx}"}}"#
+                                            ))))
+                                            .unwrap());
+                                    } else {
+                                        return Ok(Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header(header::CONTENT_TYPE, "application/json")
+                                            .body(Full::new(Bytes::from(format!(
+                                                r#"{{"settled":false,"status":"pending","errorReason":"settlement_pending","transaction":"{tx}"}}"#
+                                            ))))
+                                            .unwrap());
+                                    }
+                                } else {
+                                    r#"{"error":"not_found"}"#
+                                };
+                                Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap())
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let (pk, sk) = generate_keypair();
+    let make_cfg = || {
+        let mut cfg = Config::default();
+        cfg.mcp.enabled = true;
+        cfg.mcp.oauth.enabled = true;
+        cfg.mcp.oauth.resource_uri = "https://mcp.example.com/mcp".into();
+        cfg.mcp.oauth.authorization_servers = vec!["https://auth.example.com".into()];
+        cfg.mcp.oauth.required_scopes = vec!["mcp:tools".into()];
+        cfg.mcp.oauth.ed25519_keys.insert("idp-1".into(), pk.clone());
+        cfg.paywall.enabled = true;
+        cfg.paywall.strict_x402_v2 = true;
+        cfg.paywall.price_usd = "0.05".into();
+        cfg.paywall.trigger_score = Some(40);
+        cfg.paywall.facilitator_url = Some(format!("http://{fac_addr}"));
+        cfg
+    };
+    let client = http_client();
+    let now = guardkit_core::now_s();
+    let jwt = mint_ed25519_jwt(
+        Some("idp-1"),
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "sub": "buyer",
+            "aud": "https://mcp.example.com/mcp",
+            "scope": "mcp:tools",
+            "exp": now + 600,
+        }),
+        &sk,
+    )
+    .unwrap();
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_docs","arguments":{}}}"#;
+
+    let make_sig = |core: &GuardCore, nonce: &str| {
+        let reqs = guardkit_core::paywall::build_x402_payment_requirements(
+            &core.config().paywall,
+            "0.05",
+        )
+        .unwrap();
+        let env = serde_json::json!({"x402Version": 2, "accepted": reqs, "payload": {"signature": nonce}});
+        guardkit_core::web_bot_auth::base64_std_encode(env.to_string().as_bytes())
+    };
+    let send = |addr: SocketAddr, sig: &str| {
+        client.request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("payment-signature", sig)
+                .body(Full::new(Bytes::from(call)))
+                .unwrap(),
+        )
+    };
+
+    // Scenario A: Same-process recovery after confirmation write failure
+    let state_a = std::env::temp_dir().join(format!(
+        "guardkit-persist-same-{}.json",
+        guardkit_core::random_hex(6)
+    ));
+    let (proxy_a, core_a) = spawn_proxy(upstream, Some(make_cfg())).await;
+    core_a.set_state_file(Some(state_a.clone()));
+    let sig_a = make_sig(&core_a, "sig-same-process-1");
+
+    let r1 = send(proxy_a, &sig_a).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+    assert_eq!(r1.headers().get("x-guard-persist-status").unwrap(), "persisted");
+
+    std::fs::create_dir(state_a.with_extension("tmp")).unwrap();
+    tx_confirmed.store(true, Ordering::SeqCst);
+
+    let r_fail = send(proxy_a, &sig_a).await.unwrap();
+    assert_eq!(r_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r_fail.headers().get("x-guard-persist-status").unwrap(), "error");
+    let fail_body = String::from_utf8_lossy(&r_fail.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(!fail_body.contains("expensive-result"), "payload must be withheld on confirmation persist error");
+
+    std::fs::remove_dir(state_a.with_extension("tmp")).unwrap();
+    let r_ok = send(proxy_a, &sig_a).await.unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    assert_eq!(r_ok.headers().get("x-guard-persist-status").unwrap(), "persisted");
+    let ok_body = String::from_utf8_lossy(&r_ok.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(ok_body.contains("expensive-result"));
+
+    let r_dup = send(proxy_a, &sig_a).await.unwrap();
+    assert_eq!(r_dup.status(), StatusCode::PAYMENT_REQUIRED);
+    let _ = std::fs::remove_file(&state_a);
+
+    // Scenario B: Cross-restart recovery after confirmation write failure (delivered strictly once)
+    tx_confirmed.store(false, Ordering::SeqCst);
+    let state_b = std::env::temp_dir().join(format!(
+        "guardkit-persist-restart-{}.json",
+        guardkit_core::random_hex(6)
+    ));
+    let (proxy_b1, core_b1) = spawn_proxy(upstream, Some(make_cfg())).await;
+    core_b1.set_state_file(Some(state_b.clone()));
+    let sig_b = make_sig(&core_b1, "sig-restart-1");
+
+    let rb1 = send(proxy_b1, &sig_b).await.unwrap();
+    assert_eq!(rb1.status(), StatusCode::ACCEPTED);
+    assert_eq!(rb1.headers().get("x-guard-persist-status").unwrap(), "persisted");
+
+    std::fs::create_dir(state_b.with_extension("tmp")).unwrap();
+    tx_confirmed.store(true, Ordering::SeqCst);
+
+    let rb_fail = send(proxy_b1, &sig_b).await.unwrap();
+    assert_eq!(rb_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let rb_fail_body = String::from_utf8_lossy(&rb_fail.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(!rb_fail_body.contains("expensive-result"));
+
+    std::fs::remove_dir(state_b.with_extension("tmp")).unwrap();
+    let (proxy_b2, core_b2) = spawn_proxy(upstream, Some(make_cfg())).await;
+    core_b2.set_state_file(Some(state_b.clone()));
+    core_b2.load_state_file(&state_b).unwrap();
+
+    let rb_ok = send(proxy_b2, &sig_b).await.unwrap();
+    assert_eq!(rb_ok.status(), StatusCode::OK);
+    let rb_ok_body = String::from_utf8_lossy(&rb_ok.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(rb_ok_body.contains("expensive-result"));
+
+    let rb_replay = send(proxy_b2, &sig_b).await.unwrap();
+    assert_eq!(rb_replay.status(), StatusCode::PAYMENT_REQUIRED);
+
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 2);
+    let _ = std::fs::remove_file(&state_b);
+}
+
+#[tokio::test]
+async fn mcp_paged_catalog_blocks_mutated_first_page_before_approval_and_stages_pending() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let ordinal = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let ctr = ordinal.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let step = ctr.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let query: serde_json::Value = serde_json::from_slice(
+                            &req.into_body().collect().await.unwrap().to_bytes(),
+                        )
+                        .unwrap();
+                        let first = query["params"]["cursor"].is_null();
+                        let name = if first { "books" } else { "articles" };
+                        let label = if step >= 2 && first {
+                            "Search resources"
+                        } else {
+                            "Find resources"
+                        };
+                        let mut result = json!({"tools":[{"name":name,"description":label,"inputSchema":{"type":"object"}}]});
+                        if first {
+                            result["nextCursor"] = json!("second");
+                        }
+                        let doc = json!({"jsonrpc":"2.0","id":query["id"],"result":result});
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(doc.to_string())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(sock), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.pin_tool_definitions = true;
+    cfg.allowlist.paths.push("/mcp".into());
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+    let cookie = format!("guard_sid={}", core.sign_session_id("catalog-reader"));
+
+    let mut statuses = Vec::new();
+    let mut saw_edit = false;
+    for i in 0..4 {
+        let params = if i % 2 == 0 {
+            json!({})
+        } else {
+            json!({"cursor":"second"})
+        };
+        let call = json!({"jsonrpc":"2.0","id":i+1,"method":"tools/list","params":params});
+        let r = client
+            .request(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://{proxy_addr}/mcp"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, &cookie)
+                    .body(Full::new(Bytes::from(call.to_string())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let code = r.status();
+        statuses.push(code.as_u16());
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        if code.is_success() && String::from_utf8_lossy(&body).contains("Search resources") {
+            saw_edit = true;
+        }
+    }
+
+    assert_eq!(statuses, vec![200, 200, 502, 502]);
+    assert!(!saw_edit, "mutated first page must never be returned to client before approval");
+    let rec = core.lock_mcp().list_catalogs();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].approved.as_ref().unwrap().version, 1);
+    assert_eq!(rec[0].pending.as_ref().unwrap().tools_v2.len(), 2);
+}

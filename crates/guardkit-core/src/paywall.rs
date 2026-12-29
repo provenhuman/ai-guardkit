@@ -534,6 +534,36 @@ impl PaywallEngine {
         Some((cached_body, cached_ct, new_bal))
     }
 
+    /// Roll back an in-memory `Pending -> Settled` transition if synchronous `--state-file`
+    /// persistence failed BEFORE delivering the payload to the caller. Keeps the cached result
+    /// intact (and reverts any topup credit grant) so a retry after storage recovery or process
+    /// restart completes durable confirmation and delivers the payload strictly once.
+    pub fn revert_pending_confirmation(
+        &mut self,
+        claim_key: &str,
+        cached_body: Option<String>,
+        cached_ct: Option<String>,
+        revert_topup_grant: Option<(&str, u64)>,
+    ) {
+        if let Some((sid, credits)) = revert_topup_grant {
+            if let Some(bal) = self.credits.get_mut(sid) {
+                *bal = bal.saturating_sub(credits);
+            }
+        }
+        if let Some(entry) = self.settlement_journal.get_mut(claim_key) {
+            entry.status = SettlementJournalStatus::Pending;
+            entry.delivered = false;
+            entry.payment_response_b64 = None;
+            entry.cached_result_body = cached_body;
+            entry.cached_result_content_type = cached_ct;
+            entry.updated_s = now_s();
+            let exp = entry.expires_s;
+            self.seen_nonces.insert(claim_key.to_string(), exp);
+            self.uncertain_settlements
+                .insert(claim_key.to_string(), exp);
+        }
+    }
+
     /// Atomically transition a `Pending` journal entry to `Rejected` (single winner).
     pub fn try_reject_pending_settlement(&mut self, claim_key: &str) -> bool {
         let now = now_s();

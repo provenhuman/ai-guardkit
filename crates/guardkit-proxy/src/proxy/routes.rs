@@ -188,6 +188,26 @@ pub(crate) async fn try_guard_route(
                                         "payment_replay",
                                     ));
                                 };
+                                let (persisted, persist_status, persist_error) =
+                                    super::paywall_flow::flush_state_with_status(
+                                        core,
+                                        "pending_topup_confirm",
+                                    );
+                                if persist_status == "error" {
+                                    core.lock_paywall().revert_pending_confirmation(
+                                        &ck,
+                                        None,
+                                        None,
+                                        Some((&target_sid, grant_credits)),
+                                    );
+                                    return Some(
+                                        super::paywall_flow::build_persist_failure_retry_response(
+                                            &topup_path,
+                                            s.transaction.as_deref(),
+                                            persist_error.as_deref(),
+                                        ),
+                                    );
+                                }
                                 core.record_paywall_settlement(
                                     &topup_path,
                                     "POST",
@@ -196,11 +216,6 @@ pub(crate) async fn try_guard_route(
                                     "x402_facilitator",
                                     s.transaction.as_deref(),
                                 );
-                                let (persisted, persist_status, persist_error) =
-                                    super::paywall_flow::flush_state_with_status(
-                                        core,
-                                        "pending_topup_confirm",
-                                    );
                                 let body = serde_json::json!({
                                     "settled": true,
                                     "status": "settled",

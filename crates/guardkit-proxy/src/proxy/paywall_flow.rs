@@ -228,6 +228,27 @@ pub(crate) async fn check_settlement_journal_retry(
                             "payment_replay",
                         ));
                     };
+                    let (_, persist_status, persist_error) =
+                        flush_state_with_status(&h.core, "pending_settlement_confirm");
+                    if persist_status == "error" {
+                        // Fail-closed for single-delivery guarantee when --state-file is configured:
+                        // revert in-memory Pending state (keeping cached payload intact) and return 503
+                        // without leaking the payload, so retry after storage recovery or restart
+                        // completes durable confirmation and delivers strictly once.
+                        h.core.lock_paywall().revert_pending_confirmation(
+                            &claim_key,
+                            cached_body,
+                            cached_ct,
+                            None,
+                        );
+                        return JournalReplayOutcome::Immediate(
+                            build_persist_failure_retry_response(
+                                norm_path,
+                                s.transaction.as_deref(),
+                                persist_error.as_deref(),
+                            ),
+                        );
+                    }
                     h.core.record_paywall_settlement(
                         norm_path,
                         method,
@@ -236,8 +257,6 @@ pub(crate) async fn check_settlement_journal_retry(
                         "x402_facilitator",
                         s.transaction.as_deref(),
                     );
-                    let (_, persist_status, _) =
-                        flush_state_with_status(&h.core, "pending_settlement_confirm");
                     JournalReplayOutcome::ConfirmedCached {
                         payer: s.payer,
                         payment_response_b64: s.payment_response_b64,
@@ -841,6 +860,34 @@ pub(crate) fn build_uncertain_settlement_response(
         .header("x-guard-reason", "facilitator_settle_uncertain")
         .header("x-guard-payment-status", PaymentStatus::Pending.as_str())
         .header("x-guard-persist-status", persist_status)
+        .body(full_body(body))
+        .unwrap()
+}
+
+pub(crate) fn build_persist_failure_retry_response(
+    norm_path: &str,
+    transaction: Option<&str>,
+    persist_error: Option<&str>,
+) -> Response<ProxyBody> {
+    let body = serde_json::json!({
+        "status": "pending",
+        "error": "state_persist_failed",
+        "resource": norm_path,
+        "transaction": transaction,
+        "retryable": true,
+        "persisted": false,
+        "persist_status": "error",
+        "persist_error": persist_error,
+        "message": "Settlement confirmed by facilitator, but durable state persistence failed; payload withheld until state file is writable. Retry the identical request without re-paying.",
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-guard-reason", "state_persist_failed")
+        .header("x-guard-payment-status", PaymentStatus::Pending.as_str())
+        .header("x-guard-persist-status", "error")
         .body(full_body(body))
         .unwrap()
 }
