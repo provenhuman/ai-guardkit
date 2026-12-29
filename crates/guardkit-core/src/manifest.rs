@@ -63,6 +63,10 @@ pub struct ManifestCfg {
     /// Optional explicit routes included for the `x402` profile.
     #[serde(default)]
     pub x402_routes: Vec<String>,
+    /// Optional allowlist of MCP access profiles (e.g. `["public"]`) to include in the manifest.
+    /// When empty, all approved non-revoked MCP catalog scopes are published distinctly.
+    #[serde(default)]
+    pub allowed_mcp_profiles: Vec<String>,
 }
 
 impl Default for ManifestCfg {
@@ -77,6 +81,7 @@ impl Default for ManifestCfg {
             previous_keys: Vec::new(),
             max_history: default_max_history(),
             x402_routes: Vec::new(),
+            allowed_mcp_profiles: Vec::new(),
         }
     }
 }
@@ -355,6 +360,24 @@ pub enum ObservationEventCode {
     CatalogIncomplete,
     NoHistory,
     Incomparable,
+}
+
+impl ObservationEventCode {
+    /// Canonical `SCREAMING_SNAKE_CASE` wire code matching the JSON schema.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PayeeChanged => "PAYEE_CHANGED",
+            Self::PriceChanged => "PRICE_CHANGED",
+            Self::ToolDefinitionChanged => "TOOL_DEFINITION_CHANGED",
+            Self::ToolAdded => "TOOL_ADDED",
+            Self::ToolRemoved => "TOOL_REMOVED",
+            Self::ManifestMismatch => "MANIFEST_MISMATCH",
+            Self::ObservationStale => "OBSERVATION_STALE",
+            Self::CatalogIncomplete => "CATALOG_INCOMPLETE",
+            Self::NoHistory => "NO_HISTORY",
+            Self::Incomparable => "INCOMPARABLE",
+        }
+    }
 }
 
 /// Single verifiable change or caveat event inside a verifier observation.
@@ -766,6 +789,16 @@ pub struct ManifestStore {
     origin: String,
     max_history: usize,
     ephemeral_key: bool,
+    boot_auto_published: bool,
+}
+
+fn extract_mcp_profile_tag(scope_key: &str) -> &str {
+    for seg in scope_key.split('|').skip(1) {
+        if let Some(p) = seg.strip_prefix("p=") {
+            return p;
+        }
+    }
+    "default"
 }
 
 impl ManifestStore {
@@ -803,7 +836,14 @@ impl ManifestStore {
             origin,
             max_history: cfg.max_history.clamp(1, 256),
             ephemeral_key,
+            boot_auto_published: false,
         }
+    }
+
+    /// Mark the initial revision created during `GuardCore::new` as replaceable by persisted
+    /// state loaded immediately after construction.
+    pub fn mark_boot_auto_published(&mut self) {
+        self.boot_auto_published = true;
     }
 
     pub fn is_ephemeral_key(&self) -> bool {
@@ -855,23 +895,17 @@ impl ManifestStore {
         }
     }
 
-    /// Publish a fresh signed manifest revision strictly from APPROVED runtime state.
-    /// Never includes `pending` or `revoked` MCP catalog drafts.
-    pub fn publish_from_state(
-        &mut self,
+    /// Build the canonical unsigned manifest payload (`origin`, `profiles`, `endpoints`)
+    /// strictly from approved, non-revoked runtime state in deterministic order.
+    pub fn build_manifest_payload(
         cfg: &Config,
         catalogs: &[McpCatalogRecord],
-    ) -> Result<SignedPublisherManifest, String> {
-        if !cfg.manifest.enabled {
-            return Err("manifest.enabled is false".to_string());
-        }
+    ) -> Result<(String, Vec<String>, Vec<ManifestEndpointEntry>), String> {
         let origin = cfg.manifest.resolved_origin(&cfg.paywall)?;
-        self.origin = origin.clone();
 
-        let mut by_route: BTreeMap<String, (Option<X402ManifestProfile>, Option<McpManifestProfile>, &'static str)> =
+        // 1) Independent opt-in MCP profiles grouped by route and sorted by full scope_key
+        let mut mcp_by_route: BTreeMap<String, BTreeMap<String, McpManifestProfile>> =
             BTreeMap::new();
-
-        // 1) Independent opt-in MCP profile (STRICTLY approved & non-revoked baselines!)
         if cfg.manifest.include_mcp && cfg.mcp.enabled {
             for rec in catalogs {
                 if rec.revoked {
@@ -880,6 +914,17 @@ impl ManifestStore {
                 let Some(ref approved) = rec.approved else {
                     continue;
                 };
+                if !cfg.manifest.allowed_mcp_profiles.is_empty() {
+                    let tag = extract_mcp_profile_tag(&rec.scope_key);
+                    let allowed = cfg
+                        .manifest
+                        .allowed_mcp_profiles
+                        .iter()
+                        .any(|p| p == &rec.scope_key || p == tag);
+                    if !allowed {
+                        continue;
+                    }
+                }
                 let route_part = rec
                     .scope_key
                     .split('|')
@@ -888,13 +933,15 @@ impl ManifestStore {
                     .to_string();
                 let profile =
                     build_mcp_profile(&rec.scope_key, approved, &cfg.mcp.allowed_protocol_versions);
-                let entry_key = format!("POST {route_part}");
-                let slot = by_route.entry(entry_key).or_insert((None, None, "POST"));
-                slot.1 = Some(profile);
+                mcp_by_route
+                    .entry(route_part)
+                    .or_default()
+                    .insert(rec.scope_key.clone(), profile);
             }
         }
 
-        // 2) Independent opt-in x402 profile
+        // 2) Independent opt-in x402 profiles keyed by normalized route
+        let mut x402_by_route: BTreeMap<String, X402ManifestProfile> = BTreeMap::new();
         if cfg.manifest.include_x402 && cfg.paywall.enabled {
             let routes: Vec<String> = if !cfg.manifest.x402_routes.is_empty() {
                 cfg.manifest.x402_routes.clone()
@@ -930,48 +977,100 @@ impl ManifestStore {
                 // Endpoint x402 offer contains ONLY the endpoint's own `main` offer so its
                 // `challenge_sha256` and `pay_to_sha256` match the live HTTP 402 response byte-for-byte.
                 let x402_prof = build_x402_profile(&cfg.paywall, &norm_r, false)?;
-                let post_key = format!("POST {norm_r}");
-                if let Some(slot) = by_route.get_mut(&post_key) {
-                    slot.0 = Some(x402_prof);
-                } else {
-                    let method = if cfg.mcp.enabled && norm_r.contains("mcp") {
-                        "POST"
-                    } else {
-                        "GET"
-                    };
-                    let key = format!("{method} {norm_r}");
-                    let slot = by_route.entry(key).or_insert((None, None, method));
-                    slot.0 = Some(x402_prof);
-                }
+                x402_by_route.insert(norm_r, x402_prof);
             }
         }
 
         let mut endpoints = Vec::new();
         let mut active_profiles = BTreeSet::new();
-        for (scope_key, (x402, mcp, method)) in by_route {
-            let route = scope_key
-                .split_once(' ')
-                .map(|(_, r)| r.to_string())
-                .unwrap_or_else(|| "/".to_string());
-            let mut ep_profiles = Vec::new();
-            if x402.is_some() {
-                ep_profiles.push("x402".to_string());
-                active_profiles.insert("x402".to_string());
-            }
-            if mcp.is_some() {
-                ep_profiles.push("mcp".to_string());
+
+        for (route_part, mcp_profiles) in mcp_by_route {
+            let x402_opt = x402_by_route.remove(&route_part);
+            let multi = mcp_profiles.len() > 1;
+            for (full_scope_key, profile) in mcp_profiles {
+                let scope = if multi {
+                    format!("POST {origin}{full_scope_key}")
+                } else {
+                    format!("POST {origin}{route_part}")
+                };
+                let mut ep_profiles = vec!["mcp".to_string()];
                 active_profiles.insert("mcp".to_string());
+                if x402_opt.is_some() {
+                    ep_profiles.push("x402".to_string());
+                    active_profiles.insert("x402".to_string());
+                }
+                ep_profiles.sort();
+                endpoints.push(ManifestEndpointEntry {
+                    scope,
+                    method: "POST".to_string(),
+                    route: route_part.clone(),
+                    profiles: ep_profiles,
+                    x402: x402_opt.clone(),
+                    mcp: Some(profile),
+                });
             }
-            ep_profiles.sort();
+        }
+
+        for (route_part, x402_prof) in x402_by_route {
+            let method = if cfg.mcp.enabled && route_part.contains("mcp") {
+                "POST"
+            } else {
+                "GET"
+            };
+            active_profiles.insert("x402".to_string());
             endpoints.push(ManifestEndpointEntry {
-                scope: format!("{method} {origin}{route}"),
+                scope: format!("{method} {origin}{route_part}"),
                 method: method.to_string(),
-                route,
-                profiles: ep_profiles,
-                x402,
-                mcp,
+                route: route_part,
+                profiles: vec!["x402".to_string()],
+                x402: Some(x402_prof),
+                mcp: None,
             });
         }
+
+        endpoints.sort_by(|a, b| {
+            let ka = (
+                a.scope.as_str(),
+                a.mcp.as_ref().map(|m| m.scope_key.as_str()).unwrap_or(""),
+            );
+            let kb = (
+                b.scope.as_str(),
+                b.mcp.as_ref().map(|m| m.scope_key.as_str()).unwrap_or(""),
+            );
+            ka.cmp(&kb)
+        });
+
+        Ok((origin, active_profiles.into_iter().collect(), endpoints))
+    }
+
+    /// Returns `true` if the currently published manifest matches the approved runtime state.
+    pub fn matches_runtime_state(&self, cfg: &Config, catalogs: &[McpCatalogRecord]) -> bool {
+        if !cfg.manifest.enabled {
+            return self.history.is_empty();
+        }
+        let Some(cur) = self.history.last() else {
+            return false;
+        };
+        let Ok((origin, profiles, endpoints)) = Self::build_manifest_payload(cfg, catalogs) else {
+            return false;
+        };
+        cur.manifest.origin == origin
+            && cur.manifest.profiles == profiles
+            && cur.manifest.endpoints == endpoints
+    }
+
+    /// Publish a fresh signed manifest revision strictly from APPROVED runtime state.
+    /// Never includes `pending` or `revoked` MCP catalog drafts.
+    pub fn publish_from_state(
+        &mut self,
+        cfg: &Config,
+        catalogs: &[McpCatalogRecord],
+    ) -> Result<SignedPublisherManifest, String> {
+        if !cfg.manifest.enabled {
+            return Err("manifest.enabled is false".to_string());
+        }
+        let (origin, profiles, endpoints) = Self::build_manifest_payload(cfg, catalogs)?;
+        self.origin = origin.clone();
 
         let now = now_s();
         let (revision, prev_manifest_digest) = match self.history.last() {
@@ -984,7 +1083,7 @@ impl ManifestStore {
             revision,
             updated_at: format_rfc3339_utc(now),
             updated_s: now,
-            profiles: active_profiles.into_iter().collect(),
+            profiles,
             prev_manifest_digest,
             endpoints,
         };
@@ -994,6 +1093,7 @@ impl ManifestStore {
             let drop_n = self.history.len() - self.max_history;
             self.history.drain(0..drop_n);
         }
+        self.boot_auto_published = false;
         Ok(signed)
     }
 
@@ -1086,19 +1186,23 @@ impl ManifestStore {
             }
         }
         if !incoming_history.is_empty() {
-            let mut by_rev: BTreeMap<u64, SignedPublisherManifest> = BTreeMap::new();
-            for h in self.history.drain(..) {
-                by_rev.insert(h.manifest.revision, h);
-            }
+            let mut inc_by_rev: BTreeMap<u64, SignedPublisherManifest> = BTreeMap::new();
             for h in incoming_history {
-                by_rev.entry(h.manifest.revision).or_insert(h);
+                inc_by_rev.insert(h.manifest.revision, h);
             }
-            let mut merged: Vec<SignedPublisherManifest> = by_rev.into_values().collect();
-            if merged.len() > self.max_history {
-                let drop_n = merged.len() - self.max_history;
-                merged.drain(0..drop_n);
+            let mut inc_sorted: Vec<SignedPublisherManifest> = inc_by_rev.into_values().collect();
+            let inc_last_rev = inc_sorted.last().map(|m| m.manifest.revision).unwrap_or(0);
+            let cur_last_rev = self.history.last().map(|m| m.manifest.revision).unwrap_or(0);
+
+            // Never interleave an unpersisted boot-time revision with persisted history.
+            if self.history.is_empty() || self.boot_auto_published || inc_last_rev > cur_last_rev {
+                if inc_sorted.len() > self.max_history {
+                    let drop_n = inc_sorted.len() - self.max_history;
+                    inc_sorted.drain(0..drop_n);
+                }
+                self.history = inc_sorted;
+                self.boot_auto_published = false;
             }
-            self.history = merged;
         }
     }
 }
@@ -1272,5 +1376,152 @@ mod tests {
         let signed_obs = sign_verifier_observation(obs, &obs_sk, &obs_pk.kid);
         verify_verifier_observation(&signed_obs, &obs_pk.public_hex).unwrap();
         assert!(verify_verifier_observation(&signed_obs, &new_key.public_hex).is_err());
+    }
+
+    #[test]
+    fn multiple_approved_mcp_profiles_on_same_route_are_deterministic_and_filterable() {
+        let mut cfg = Config::default();
+        cfg.mcp.enabled = true;
+        cfg.manifest.enabled = true;
+        cfg.manifest.origin = Some("https://api.example.com".into());
+        cfg.manifest.signing_key_hex = Some("11".repeat(32));
+        cfg.manifest.include_mcp = true;
+        cfg.manifest.include_x402 = false;
+
+        let make_rec = |scope: &str, tool: &str| {
+            let mut tools = BTreeMap::new();
+            tools.insert(tool.to_string(), "b".repeat(64));
+            let snap = McpCatalogSnapshot {
+                schema_version: 2,
+                version: 1,
+                catalog_sha256: hash_catalog_canonical(&tools),
+                tools_v1: BTreeMap::new(),
+                tools_v2: tools,
+                observed_s: 1_767_005_000,
+            };
+            McpCatalogRecord {
+                scope_key: scope.to_string(),
+                approved: Some(snap),
+                observed: None,
+                pending: None,
+                revoked: false,
+                history: Vec::new(),
+                next_version: 2,
+            }
+        };
+
+        let a = make_rec("/mcp|p=public|v=2025-06-18", "public_search");
+        let b = make_rec("/mcp|p=staff|v=2025-06-18", "staff_search");
+
+        let mut store = ManifestStore::new(&cfg.manifest, &cfg.paywall);
+        let fwd = store.publish_from_state(&cfg, &[a.clone(), b.clone()]).unwrap();
+        let rev = store.publish_from_state(&cfg, &[b.clone(), a.clone()]).unwrap();
+        let ids = |m: &SignedPublisherManifest| {
+            m.manifest
+                .endpoints
+                .iter()
+                .map(|e| e.mcp.as_ref().unwrap().scope_key.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&fwd).len(), 2);
+        assert_eq!(ids(&fwd), ids(&rev));
+        assert_ne!(fwd.manifest.endpoints[0].scope, fwd.manifest.endpoints[1].scope);
+
+        // Optional allowlist filters strictly to requested profile tag
+        cfg.manifest.allowed_mcp_profiles = vec!["public".into()];
+        let filtered = store.publish_from_state(&cfg, &[a, b]).unwrap();
+        assert_eq!(ids(&filtered), vec!["/mcp|p=public|v=2025-06-18"]);
+    }
+
+    #[test]
+    fn restart_and_reload_preserve_manifest_history_chain_and_exclude_pending() {
+        let mut cfg = Config::default();
+        cfg.paywall.enabled = true;
+        cfg.paywall.price_usd = "0.05".into();
+        cfg.paywall.asset_decimals = 6;
+        cfg.paywall.pay_to = format!("0x{}", "11".repeat(20));
+        cfg.paywall.public_origin = Some("https://api.example.com".into());
+        cfg.mcp.enabled = true;
+        cfg.manifest.enabled = true;
+        cfg.manifest.origin = cfg.paywall.public_origin.clone();
+        cfg.manifest.signing_key_hex = Some("11".repeat(32));
+        cfg.manifest.include_x402 = true;
+        cfg.manifest.include_mcp = true;
+        cfg.manifest.x402_routes = vec!["/data".into()];
+
+        let first = crate::GuardCore::new(Some(cfg.clone()));
+        let pub_rev2 = first.publish_manifest_if_enabled().unwrap().unwrap();
+        assert_eq!(pub_rev2.manifest.revision, 2);
+        let snap = first.export_state();
+
+        // 1) Restart with unchanged config -> keeps persisted chain without spurious rev 3
+        let same = crate::GuardCore::new(Some(cfg.clone()));
+        same.import_state(snap.clone());
+        {
+            let ms = same.lock_manifest();
+            assert_eq!(ms.history().len(), 2);
+            assert_eq!(ms.current().unwrap().manifest_digest, pub_rev2.manifest_digest);
+            verify_manifest_history_chain(
+                ms.history(),
+                &ms.key_directory().keys,
+                Some("https://api.example.com"),
+            )
+            .unwrap();
+        }
+
+        // 2) Restart with changed paywall -> preserves rev 1..2 and appends valid rev 3
+        let mut changed = cfg.clone();
+        changed.paywall.price_usd = "0.06".into();
+        let after = crate::GuardCore::new(Some(changed.clone()));
+        after.import_state(snap);
+        {
+            let ms = after.lock_manifest();
+            assert_eq!(ms.history().len(), 3);
+            assert_eq!(ms.current().unwrap().manifest.revision, 3);
+            verify_manifest_history_chain(
+                ms.history(),
+                &ms.key_directory().keys,
+                Some("https://api.example.com"),
+            )
+            .unwrap();
+        }
+
+        // 3) Hot-reload updates published manifest immediately while keeping pending drafts excluded
+        after.lock_mcp().catalogs.insert(
+            "/mcp".into(),
+            McpCatalogRecord {
+                scope_key: "/mcp".into(),
+                approved: None,
+                observed: None,
+                pending: Some(McpCatalogSnapshot {
+                    schema_version: 2,
+                    version: 1,
+                    catalog_sha256: "f".repeat(64),
+                    tools_v1: BTreeMap::new(),
+                    tools_v2: BTreeMap::new(),
+                    observed_s: 1_767_005_010,
+                }),
+                revoked: false,
+                history: Vec::new(),
+                next_version: 2,
+            },
+        );
+        changed.paywall.price_usd = "0.07".into();
+        after.try_reload_config(changed.clone()).unwrap();
+        let expected_x402 = build_x402_profile(&changed.paywall, "/data", false).unwrap();
+        let ms = after.lock_manifest();
+        let cur = ms.current().unwrap();
+        assert_eq!(cur.manifest.revision, 4);
+        assert!(cur.manifest.endpoints.iter().all(|e| e.mcp.is_none()));
+        assert_eq!(
+            cur.manifest.endpoints[0].x402.as_ref().unwrap().challenge_sha256,
+            expected_x402.challenge_sha256
+        );
+        verify_manifest_history_chain(
+            ms.history(),
+            &ms.key_directory().keys,
+            Some("https://api.example.com"),
+        )
+        .unwrap();
     }
 }

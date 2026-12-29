@@ -62,6 +62,8 @@ impl BuyerDecision {
 pub struct BuyerPolicyCfg {
     /// Maximum acceptable observation age in seconds before `OBSERVATION_STALE` triggers.
     pub max_observation_age_s: u64,
+    /// Maximum acceptable future clock skew in seconds before an observer timestamp is rejected.
+    pub max_clock_skew_s: u64,
     /// Require a valid verified publisher manifest.
     pub require_manifest: bool,
     /// Require complete MCP `tools/list` scan when MCP profile is present.
@@ -78,6 +80,7 @@ impl Default for BuyerPolicyCfg {
     fn default() -> Self {
         Self {
             max_observation_age_s: 3600,
+            max_clock_skew_s: 60,
             require_manifest: false,
             require_complete_mcp: true,
             allow_first_contact_go_small: false,
@@ -143,6 +146,8 @@ pub struct BuyerVerificationReport {
     pub observer_summaries: Vec<ObserverCheckSummary>,
     pub discrepancies: Vec<String>,
     pub events: Vec<ObservationEvent>,
+    #[serde(default)]
+    pub baseline_compared: bool,
 }
 
 fn decode_payment_required_json(raw_b64: &str) -> Result<Value, String> {
@@ -226,11 +231,16 @@ pub fn parse_x402_challenge(
             .or_else(|| top_resource.clone())
             .unwrap_or_default();
 
-        let key = if idx == 0 {
+        let key = if accepts.len() == 1 {
             "main".to_string()
         } else {
-            format!("offer_{idx}")
+            format!("{scheme}:{network}:{asset}")
         };
+        if offers.contains_key(&key) {
+            return Err(format!(
+                "ambiguous duplicate offer key '{key}' in HTTP 402 'accepts' array"
+            ));
+        }
         offers.insert(
             key,
             CanonicalX402Offer {
@@ -261,17 +271,21 @@ pub fn assemble_mcp_tools_list_pages(
     }
     let mut tools_v2 = BTreeMap::new();
     let mut has_trailing_cursor = false;
+    let mut malformed = false;
 
     for (idx, page) in pages.iter().enumerate() {
         let Some(res) = page.get("result") else {
-            return (None, ProfileCompleteness::Incomplete);
+            malformed = true;
+            break;
         };
-        if let Some(arr) = res.get("tools").and_then(Value::as_array) {
-            for tool in arr {
-                if let Some(name) = tool.get("name").and_then(Value::as_str) {
-                    if !name.trim().is_empty() {
-                        tools_v2.insert(name.to_string(), hash_tool_definition_v2(tool));
-                    }
+        let Some(arr) = res.get("tools").and_then(Value::as_array) else {
+            malformed = true;
+            break;
+        };
+        for tool in arr {
+            if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                if !name.trim().is_empty() {
+                    tools_v2.insert(name.to_string(), hash_tool_definition_v2(tool));
                 }
             }
         }
@@ -283,6 +297,10 @@ pub fn assemble_mcp_tools_list_pages(
         }
     }
 
+    if malformed && tools_v2.is_empty() {
+        return (None, ProfileCompleteness::Incomplete);
+    }
+
     let snap = McpCatalogSnapshot {
         schema_version: 2,
         version: 1,
@@ -292,7 +310,7 @@ pub fn assemble_mcp_tools_list_pages(
         observed_s: 0,
     };
     let profile = build_mcp_profile(scope_key, &snap, protocol_versions);
-    let completeness = if truncated || has_trailing_cursor {
+    let completeness = if malformed || truncated || has_trailing_cursor {
         ProfileCompleteness::Incomplete
     } else {
         ProfileCompleteness::Complete
@@ -551,16 +569,9 @@ pub fn build_observation(
         });
     }
 
-    // 2) Compare against verified publisher manifest (when present)
+    // 2) Compare against verified publisher manifest (when present, strictly matching scope)
     if let Some(pm) = publisher_manifest {
-        let ep_opt = pm.manifest.endpoints.iter().find(|e| e.scope == scope).or_else(|| {
-            if pm.manifest.endpoints.len() == 1 {
-                pm.manifest.endpoints.first()
-            } else {
-                None
-            }
-        });
-        if let Some(ep) = ep_opt {
+        if let Some(ep) = pm.manifest.endpoints.iter().find(|e| e.scope == scope) {
             if let (Some(mx), Some(ox)) = (&ep.x402, &observed_x402) {
                 if mx.challenge_sha256 != ox.challenge_sha256 {
                     events.push(ObservationEvent {
@@ -638,6 +649,7 @@ pub fn evaluate_buyer_policy(
     let mut hard_stop = false;
     let mut needs_retry = false;
     let mut needs_review = false;
+    let mut baseline_compared = false;
 
     // 1) Independently verify publisher manifest
     let mut manifest_valid_ref: Option<&SignedPublisherManifest> = None;
@@ -669,11 +681,13 @@ pub fn evaluate_buyer_policy(
 
     // 2) Independently verify every directory/observer signed observation (no brand branching!)
     let mut valid_fresh_obs: Vec<&VerifierObservation> = Vec::new();
-    let mut valid_any_obs: Vec<&VerifierObservation> = Vec::new();
+    let mut valid_same_scope_obs: Vec<&VerifierObservation> = Vec::new();
     for signed in observations {
         let obs = &signed.observation;
         let age_s = now_s.saturating_sub(obs.checked_s);
-        let stale = age_s > policy.max_observation_age_s;
+        let clock_ahead_s = obs.checked_s.saturating_sub(now_s);
+        let future_skew = clock_ahead_s > policy.max_clock_skew_s;
+        let stale = age_s > policy.max_observation_age_s || future_skew;
         let sig_valid = policy
             .trusted_observers
             .get(&obs.observer_id)
@@ -703,8 +717,42 @@ pub fn evaluate_buyer_policy(
             ));
             continue;
         }
-        valid_any_obs.push(obs);
-        if stale {
+        if obs.scope != scope {
+            hard_stop = true;
+            reasons.push(format!(
+                "observer '{}' scope '{}' does not match target scope '{}'",
+                obs.observer_id, obs.scope, scope
+            ));
+            events.push(ObservationEvent {
+                code: ObservationEventCode::Incomparable,
+                scope: scope.to_string(),
+                field_or_tool: format!("observer:{}.scope", obs.observer_id),
+                compared_to: ComparisonBase::ObserverPrev,
+                before: Some(scope.to_string()),
+                after: Some(obs.scope.clone()),
+                first_seen_at: Some(evaluated_at.clone()),
+            });
+            continue;
+        }
+        valid_same_scope_obs.push(obs);
+        if future_skew {
+            events.push(ObservationEvent {
+                code: ObservationEventCode::ObservationStale,
+                scope: scope.to_string(),
+                field_or_tool: format!("observer:{}", obs.observer_id),
+                compared_to: ComparisonBase::ObserverPrev,
+                before: Some(obs.checked_at.clone()),
+                after: Some(format!(
+                    "clock_ahead={}s > max={}s",
+                    clock_ahead_s, policy.max_clock_skew_s
+                )),
+                first_seen_at: Some(evaluated_at.clone()),
+            });
+            reasons.push(format!(
+                "observer '{}' timestamp is ahead of local clock by {}s",
+                obs.observer_id, clock_ahead_s
+            ));
+        } else if stale {
             events.push(ObservationEvent {
                 code: ObservationEventCode::ObservationStale,
                 scope: scope.to_string(),
@@ -733,7 +781,28 @@ pub fn evaluate_buyer_policy(
         }
     }
 
-    if let Some(live) = local_live {
+    let local_live_valid = match local_live {
+        Some(live) if live.scope != scope => {
+            hard_stop = true;
+            reasons.push(format!(
+                "local live probe scope '{}' does not match target scope '{}'",
+                live.scope, scope
+            ));
+            events.push(ObservationEvent {
+                code: ObservationEventCode::Incomparable,
+                scope: scope.to_string(),
+                field_or_tool: "local_live.scope".to_string(),
+                compared_to: ComparisonBase::ObserverPrev,
+                before: Some(scope.to_string()),
+                after: Some(live.scope.clone()),
+                first_seen_at: Some(evaluated_at.clone()),
+            });
+            None
+        }
+        other => other,
+    };
+
+    if let Some(live) = local_live_valid {
         for (prof, comp) in &live.completeness {
             completeness
                 .entry(prof.clone())
@@ -749,150 +818,357 @@ pub fn evaluate_buyer_policy(
         }
     }
 
-    // 3) Check cross-observer unanimity across valid observations (never average trust!)
-    if valid_any_obs.len() > 1 {
-        let first = valid_any_obs[0];
-        for other in &valid_any_obs[1..] {
-            if let (Some(a), Some(b)) = (&first.observed_x402, &other.observed_x402) {
-                if a.pay_to_sha256 != b.pay_to_sha256 {
-                    discrepancies.push(format!(
-                        "pay_to_sha256 mismatch between '{}' ({}) and '{}' ({})",
-                        first.observer_id, first.checked_at, other.observer_id, other.checked_at
-                    ));
-                } else if a.challenge_sha256 != b.challenge_sha256 {
-                    discrepancies.push(format!(
-                        "challenge_sha256 mismatch between '{}' ({}) and '{}' ({})",
-                        first.observer_id, first.checked_at, other.observer_id, other.checked_at
-                    ));
-                }
-            }
-            if let (Some(a), Some(b)) = (&first.observed_mcp, &other.observed_mcp) {
-                let comp_a = first.completeness.get("mcp").copied().unwrap_or(ProfileCompleteness::Unavailable);
-                let comp_b = other.completeness.get("mcp").copied().unwrap_or(ProfileCompleteness::Unavailable);
-                if comp_a == ProfileCompleteness::Complete
-                    && comp_b == ProfileCompleteness::Complete
-                    && a.catalog_sha256 != b.catalog_sha256
-                {
-                    discrepancies.push(format!(
-                        "catalog_sha256 mismatch between '{}' ({}) and '{}' ({})",
-                        first.observer_id, first.checked_at, other.observer_id, other.checked_at
-                    ));
-                }
-            }
-            if first.manifest_digest.is_some()
-                && other.manifest_digest.is_some()
-                && first.manifest_digest != other.manifest_digest
-            {
-                discrepancies.push(format!(
-                    "manifest_digest mismatch between '{}' ({}) and '{}' ({})",
-                    first.observer_id, first.checked_at, other.observer_id, other.checked_at
-                ));
+    // 3) Order-independent cross-source unanimity check (includes local_live and every same-scope observer)
+    let mut all_sources: Vec<&VerifierObservation> = valid_same_scope_obs.clone();
+    if let Some(live) = local_live_valid {
+        all_sources.push(live);
+    }
+
+    let record_discrepancy = |label: &str, groups: BTreeMap<String, Vec<String>>, out: &mut Vec<String>| {
+        if groups.len() > 1 {
+            let mut parts: Vec<String> = groups
+                .into_iter()
+                .map(|(val, mut srcs)| {
+                    srcs.sort();
+                    format!("{val} reported by [{}]", srcs.join(", "))
+                })
+                .collect();
+            parts.sort();
+            out.push(format!("{label} mismatch across sources: {}", parts.join(" vs ")));
+        }
+    };
+
+    let mut pay_to_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut challenge_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut catalog_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut manifest_digest_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut manifest_rev_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    if let Some(m) = manifest_valid_ref {
+        let src_tag = format!("publisher_manifest ({})", m.manifest.updated_at);
+        manifest_digest_groups
+            .entry(m.manifest_digest.clone())
+            .or_default()
+            .push(src_tag.clone());
+        manifest_rev_groups
+            .entry(format!("rev {}", m.manifest.revision))
+            .or_default()
+            .push(src_tag);
+    }
+
+    for src in &all_sources {
+        let src_tag = format!("{} ({})", src.observer_id, src.checked_at);
+        if let Some(ref x) = src.observed_x402 {
+            pay_to_groups
+                .entry(x.pay_to_sha256.clone())
+                .or_default()
+                .push(src_tag.clone());
+            challenge_groups
+                .entry(x.challenge_sha256.clone())
+                .or_default()
+                .push(src_tag.clone());
+        }
+        if let Some(ref m) = src.observed_mcp {
+            let comp = src
+                .completeness
+                .get("mcp")
+                .copied()
+                .unwrap_or(ProfileCompleteness::Unavailable);
+            if comp == ProfileCompleteness::Complete {
+                catalog_groups
+                    .entry(m.catalog_sha256.clone())
+                    .or_default()
+                    .push(src_tag.clone());
             }
         }
+        if let Some(ref md) = src.manifest_digest {
+            manifest_digest_groups
+                .entry(md.clone())
+                .or_default()
+                .push(src_tag.clone());
+        }
+        if let Some(mr) = src.manifest_revision {
+            manifest_rev_groups
+                .entry(format!("rev {mr}"))
+                .or_default()
+                .push(src_tag);
+        }
     }
+
+    let pay_to_conflict = pay_to_groups.len() > 1;
+    record_discrepancy("pay_to_sha256", pay_to_groups, &mut discrepancies);
+    if !pay_to_conflict {
+        record_discrepancy("challenge_sha256", challenge_groups, &mut discrepancies);
+    }
+    record_discrepancy("catalog_sha256", catalog_groups, &mut discrepancies);
+    record_discrepancy("manifest_digest", manifest_digest_groups, &mut discrepancies);
+    if manifest_valid_ref.is_some() {
+        record_discrepancy("manifest_revision", manifest_rev_groups, &mut discrepancies);
+    }
+
     if !discrepancies.is_empty() && policy.require_unanimous_observers {
         hard_stop = true;
-        reasons.push("conflicting observations across independent observers".to_string());
+        reasons.push("conflicting observations across independent sources".to_string());
     }
 
-    // 4) Determine effective subject observation (prefer local_live, else first fresh valid obs)
-    let subject_opt: Option<&VerifierObservation> = local_live
-        .or_else(|| valid_fresh_obs.first().copied())
-        .or_else(|| valid_any_obs.first().copied());
+    // 4) Determine effective subject observation (prefer local_live, else richest fresh valid obs)
+    let subject_opt: Option<&VerifierObservation> = local_live_valid.or_else(|| {
+        valid_fresh_obs
+            .iter()
+            .copied()
+            .max_by_key(|o| {
+                (o.observed_x402.is_some() as u8) + (o.observed_mcp.is_some() as u8)
+            })
+    });
 
-    // Any stale observer when there is no fresh local live check requires retry
+    // Any stale/future-skew observer when there is no fresh local live check requires retry
     let any_stale = observer_summaries.iter().any(|s| s.signature_valid && s.stale);
-    if !observations.is_empty() && valid_fresh_obs.is_empty() && local_live.is_none() && any_stale {
+    if !observations.is_empty() && valid_fresh_obs.is_empty() && local_live_valid.is_none() && any_stale {
         needs_retry = true;
-        reasons.push("all verified observations are stale".to_string());
+        reasons.push("all verified observations are stale or outside clock-skew tolerance".to_string());
     }
 
-    // 5) Check against publisher manifest & buyer approved baseline
-    if let Some(subject) = subject_opt {
-        if let Some(m) = manifest_valid_ref {
-            let ep_opt = m.manifest.endpoints.iter().find(|e| e.scope == scope).or_else(|| {
-                if m.manifest.endpoints.len() == 1 {
-                    m.manifest.endpoints.first()
-                } else {
-                    None
-                }
+    // Check buyer_approved scope binding and manifest revision rollback before profile comparisons
+    let approved_scope_ok = match buyer_approved {
+        Some(approved) if approved.scope != scope => {
+            hard_stop = true;
+            reasons.push(format!(
+                "approved baseline scope '{}' does not match target scope '{}'",
+                approved.scope, scope
+            ));
+            events.push(ObservationEvent {
+                code: ObservationEventCode::Incomparable,
+                scope: scope.to_string(),
+                field_or_tool: "approved.scope".to_string(),
+                compared_to: ComparisonBase::BuyerApproved,
+                before: Some(approved.scope.clone()),
+                after: Some(scope.to_string()),
+                first_seen_at: Some(evaluated_at.clone()),
             });
-            if let Some(ep) = ep_opt {
-                if let (Some(mx), Some(ox)) = (&ep.x402, &subject.observed_x402) {
-                    if mx.pay_to_sha256 != ox.pay_to_sha256 || mx.challenge_sha256 != ox.challenge_sha256 {
-                        hard_stop = true;
-                        reasons.push("live/observed x402 terms do not match verified publisher manifest".to_string());
-                        if !events.iter().any(|e| {
-                            e.code == ObservationEventCode::ManifestMismatch && e.field_or_tool == "x402"
-                        }) {
+            false
+        }
+        Some(_) => true,
+        None => false,
+    };
+
+    if approved_scope_ok {
+        if let (Some(approved), Some(m)) = (buyer_approved, manifest_valid_ref) {
+            if let Some(app_rev) = approved.manifest_revision {
+                if m.manifest.revision < app_rev {
+                    hard_stop = true;
+                    let msg = format!(
+                        "manifest revision rollback: approved rev {app_rev}, got rev {}",
+                        m.manifest.revision
+                    );
+                    discrepancies.push(msg.clone());
+                    reasons.push(msg);
+                    events.push(ObservationEvent {
+                        code: ObservationEventCode::ManifestMismatch,
+                        scope: scope.to_string(),
+                        field_or_tool: "manifest.revision".to_string(),
+                        compared_to: ComparisonBase::BuyerApproved,
+                        before: Some(format!("rev {app_rev}")),
+                        after: Some(format!("rev {}", m.manifest.revision)),
+                        first_seen_at: Some(evaluated_at.clone()),
+                    });
+                } else if m.manifest.revision == app_rev {
+                    if let Some(ref app_dig) = approved.manifest_digest {
+                        if app_dig != &m.manifest_digest {
+                            hard_stop = true;
+                            let msg = format!(
+                                "manifest digest mismatch for approved revision {app_rev}"
+                            );
+                            discrepancies.push(msg.clone());
+                            reasons.push(msg);
                             events.push(ObservationEvent {
                                 code: ObservationEventCode::ManifestMismatch,
                                 scope: scope.to_string(),
-                                field_or_tool: "x402".to_string(),
-                                compared_to: ComparisonBase::PublisherManifest,
-                                before: Some(mx.challenge_sha256.clone()),
-                                after: Some(ox.challenge_sha256.clone()),
+                                field_or_tool: "manifest.digest".to_string(),
+                                compared_to: ComparisonBase::BuyerApproved,
+                                before: Some(app_dig.clone()),
+                                after: Some(m.manifest_digest.clone()),
                                 first_seen_at: Some(evaluated_at.clone()),
                             });
                         }
                     }
                 }
-                if let (Some(mm), Some(om)) = (&ep.mcp, &subject.observed_mcp) {
-                    let comp = completeness.get("mcp").copied().unwrap_or(ProfileCompleteness::Unavailable);
-                    if comp == ProfileCompleteness::Complete && mm.catalog_sha256 != om.catalog_sha256 {
-                        hard_stop = true;
-                        reasons.push("live/observed MCP catalog does not match verified publisher manifest".to_string());
+            }
+        }
+    }
+
+    // 5) Check against publisher manifest & buyer approved baseline
+    if let Some(subject) = subject_opt {
+        if let Some(m) = manifest_valid_ref {
+            if let Some(ep) = m.manifest.endpoints.iter().find(|e| e.scope == scope) {
+                if let Some(ref mx) = ep.x402 {
+                    if let Some(ref ox) = subject.observed_x402 {
+                        if mx.pay_to_sha256 != ox.pay_to_sha256 || mx.challenge_sha256 != ox.challenge_sha256 {
+                            hard_stop = true;
+                            reasons.push("live/observed x402 terms do not match verified publisher manifest".to_string());
+                            if !events.iter().any(|e| {
+                                e.code == ObservationEventCode::ManifestMismatch && e.field_or_tool == "x402"
+                            }) {
+                                events.push(ObservationEvent {
+                                    code: ObservationEventCode::ManifestMismatch,
+                                    scope: scope.to_string(),
+                                    field_or_tool: "x402".to_string(),
+                                    compared_to: ComparisonBase::PublisherManifest,
+                                    before: Some(mx.challenge_sha256.clone()),
+                                    after: Some(ox.challenge_sha256.clone()),
+                                    first_seen_at: Some(evaluated_at.clone()),
+                                });
+                            }
+                        }
+                    } else {
+                        match completeness.get("x402").copied().unwrap_or(ProfileCompleteness::Unavailable) {
+                            ProfileCompleteness::Unavailable => {
+                                needs_retry = true;
+                                reasons.push("expected x402 profile declared in manifest is unavailable".to_string());
+                            }
+                            _ => {
+                                needs_review = true;
+                                reasons.push("expected x402 profile declared in manifest was not observed".to_string());
+                            }
+                        }
                     }
                 }
+                if let Some(ref mm) = ep.mcp {
+                    let comp = completeness.get("mcp").copied().unwrap_or(ProfileCompleteness::Unavailable);
+                    if let Some(ref om) = subject.observed_mcp {
+                        if comp == ProfileCompleteness::Complete && mm.catalog_sha256 != om.catalog_sha256 {
+                            hard_stop = true;
+                            reasons.push("live/observed MCP catalog does not match verified publisher manifest".to_string());
+                        }
+                    } else {
+                        match comp {
+                            ProfileCompleteness::Unavailable => {
+                                needs_retry = true;
+                                reasons.push("expected MCP catalog declared in manifest is unavailable".to_string());
+                            }
+                            ProfileCompleteness::Incomplete => {
+                                needs_review = true;
+                                reasons.push("MCP catalog scan is incomplete".to_string());
+                            }
+                            _ => {
+                                needs_review = true;
+                                reasons.push("expected MCP catalog declared in manifest was not observed".to_string());
+                            }
+                        }
+                    }
+                }
+            } else if scope != "unknown" {
+                hard_stop = true;
+                reasons.push(format!("scope '{scope}' is not declared in verified publisher manifest"));
+                events.push(ObservationEvent {
+                    code: ObservationEventCode::ManifestMismatch,
+                    scope: scope.to_string(),
+                    field_or_tool: "manifest.endpoints".to_string(),
+                    compared_to: ComparisonBase::PublisherManifest,
+                    before: Some(scope.to_string()),
+                    after: Some("missing_endpoint".to_string()),
+                    first_seen_at: Some(evaluated_at.clone()),
+                });
             }
         }
 
         if let Some(approved) = buyer_approved {
-            if let (Some(ax), Some(ox)) = (&approved.x402, &subject.observed_x402) {
-                let x_diffs = diff_x402_profiles(
-                    scope,
-                    ComparisonBase::BuyerApproved,
-                    ax,
-                    ox,
-                    Some(&subject.checked_at),
-                );
-                for d in x_diffs {
-                    if d.code == ObservationEventCode::PayeeChanged {
-                        hard_stop = true;
-                        reasons.push(format!("payee changed on {}", d.field_or_tool));
+            if approved_scope_ok {
+                let mut compared_any = false;
+                if let Some(ref ax) = approved.x402 {
+                    if let Some(ref ox) = subject.observed_x402 {
+                        compared_any = true;
+                        let x_diffs = diff_x402_profiles(
+                            scope,
+                            ComparisonBase::BuyerApproved,
+                            ax,
+                            ox,
+                            Some(&subject.checked_at),
+                        );
+                        for d in x_diffs {
+                            if d.code == ObservationEventCode::PayeeChanged {
+                                hard_stop = true;
+                                reasons.push(format!("payee changed on {}", d.field_or_tool));
+                            } else {
+                                needs_review = true;
+                                reasons.push(format!("x402 terms changed ({})", d.code.as_str()));
+                            }
+                            events.push(d);
+                        }
                     } else {
+                        match completeness.get("x402").copied().unwrap_or(ProfileCompleteness::Unavailable) {
+                            ProfileCompleteness::Unavailable => {
+                                needs_retry = true;
+                                reasons.push("expected x402 profile is unavailable".to_string());
+                            }
+                            _ => {
+                                needs_review = true;
+                                reasons.push("expected x402 profile was not observed".to_string());
+                            }
+                        }
+                    }
+                } else if subject.observed_x402.is_some() {
+                    reasons.push("observed x402 payment profile is not in local buyer-approved baseline".to_string());
+                    if policy.allow_first_contact_go_small {
                         needs_review = true;
-                        reasons.push(format!("x402 terms changed ({:?})", d.code));
+                    } else {
+                        hard_stop = true;
                     }
-                    events.push(d);
                 }
-            }
-            if let (Some(am), Some(om)) = (&approved.mcp, &subject.observed_mcp) {
-                let comp = completeness.get("mcp").copied().unwrap_or(ProfileCompleteness::Unavailable);
-                let m_diffs = diff_mcp_profiles(
-                    scope,
-                    ComparisonBase::BuyerApproved,
-                    am,
-                    om,
-                    comp,
-                    Some(&subject.checked_at),
-                );
-                for d in m_diffs {
-                    match d.code {
-                        ObservationEventCode::ToolDefinitionChanged
-                        | ObservationEventCode::ToolAdded
-                        | ObservationEventCode::ToolRemoved => {
-                            needs_review = true;
-                            reasons.push(format!("MCP tool change ({:?}): {}", d.code, d.field_or_tool));
+
+                if let Some(ref am) = approved.mcp {
+                    let comp = completeness.get("mcp").copied().unwrap_or(ProfileCompleteness::Unavailable);
+                    if let Some(ref om) = subject.observed_mcp {
+                        compared_any = true;
+                        let m_diffs = diff_mcp_profiles(
+                            scope,
+                            ComparisonBase::BuyerApproved,
+                            am,
+                            om,
+                            comp,
+                            Some(&subject.checked_at),
+                        );
+                        for d in m_diffs {
+                            match d.code {
+                                ObservationEventCode::ToolDefinitionChanged
+                                | ObservationEventCode::ToolAdded
+                                | ObservationEventCode::ToolRemoved => {
+                                    needs_review = true;
+                                    reasons.push(format!("MCP tool change ({}): {}", d.code.as_str(), d.field_or_tool));
+                                }
+                                ObservationEventCode::CatalogIncomplete if policy.require_complete_mcp => {
+                                    needs_review = true;
+                                    reasons.push("MCP catalog scan is incomplete".to_string());
+                                }
+                                _ => {}
+                            }
+                            events.push(d);
                         }
-                        ObservationEventCode::CatalogIncomplete if policy.require_complete_mcp => {
-                            needs_review = true;
-                            reasons.push("MCP catalog scan is incomplete".to_string());
+                    } else {
+                        match comp {
+                            ProfileCompleteness::Unavailable => {
+                                needs_retry = true;
+                                reasons.push("expected MCP catalog is unavailable".to_string());
+                            }
+                            ProfileCompleteness::Incomplete => {
+                                needs_review = true;
+                                reasons.push("MCP catalog scan is incomplete".to_string());
+                            }
+                            _ => {
+                                needs_review = true;
+                                reasons.push("expected MCP catalog was not observed".to_string());
+                            }
                         }
-                        _ => {}
                     }
-                    events.push(d);
+                } else if subject.observed_mcp.is_some() {
+                    reasons.push("observed MCP profile is not in local buyer-approved baseline".to_string());
+                    if policy.allow_first_contact_go_small {
+                        needs_review = true;
+                    } else {
+                        hard_stop = true;
+                    }
                 }
+
+                baseline_compared = compared_any;
             }
         } else {
             // First contact: NEVER auto-allow, even if multiple observers agree!
@@ -904,9 +1180,21 @@ pub fn evaluate_buyer_policy(
                 reasons.push("first contact: no local buyer-approved baseline yet".to_string());
             }
         }
-    } else if observations.is_empty() && manifest_valid_ref.is_none() {
+    } else if !needs_retry {
+        // Never allow on manifest-only input without live probe or verified observer evidence!
         hard_stop = true;
-        reasons.push("no verified observation or live probe data available".to_string());
+        reasons.push("no live probe or verified observer evidence available".to_string());
+        if !events.iter().any(|e| e.code == ObservationEventCode::NoHistory) {
+            events.push(ObservationEvent {
+                code: ObservationEventCode::NoHistory,
+                scope: scope.to_string(),
+                field_or_tool: "evidence".to_string(),
+                compared_to: ComparisonBase::ObserverPrev,
+                before: None,
+                after: Some("no_observation".to_string()),
+                first_seen_at: Some(evaluated_at.clone()),
+            });
+        }
     }
 
     // Event-level safety escalations (historical `ObserverPrev` events do not block once
@@ -920,7 +1208,7 @@ pub fn evaluate_buyer_policy(
             {
                 if !hard_stop {
                     hard_stop = true;
-                    reasons.push(format!("{:?} on {}", ev.code, ev.field_or_tool));
+                    reasons.push(format!("{} on {}", ev.code.as_str(), ev.field_or_tool));
                 }
             }
             ObservationEventCode::CatalogIncomplete => {
@@ -936,7 +1224,7 @@ pub fn evaluate_buyer_policy(
                 if is_current_baseline && !needs_review && !hard_stop =>
             {
                 needs_review = true;
-                reasons.push(format!("{:?} on {}", ev.code, ev.field_or_tool));
+                reasons.push(format!("{} on {}", ev.code.as_str(), ev.field_or_tool));
             }
             _ => {}
         }
@@ -970,6 +1258,65 @@ pub fn evaluate_buyer_policy(
         observer_summaries,
         discrepancies,
         events,
+        baseline_compared,
+    }
+}
+
+fn event_label_ru(code: ObservationEventCode) -> &'static str {
+    match code {
+        ObservationEventCode::PayeeChanged => "Смена получателя платежа",
+        ObservationEventCode::PriceChanged => "Изменение цены",
+        ObservationEventCode::ToolDefinitionChanged => "Изменение описания инструмента",
+        ObservationEventCode::ToolAdded => "Добавлен инструмент",
+        ObservationEventCode::ToolRemoved => "Удалён инструмент",
+        ObservationEventCode::ManifestMismatch => "Расхождение с манифестом",
+        ObservationEventCode::ObservationStale => "Устаревшее наблюдение",
+        ObservationEventCode::CatalogIncomplete => "Неполный каталог инструментов",
+        ObservationEventCode::NoHistory => "Нет истории наблюдений",
+        ObservationEventCode::Incomparable => "Несравнимые данные",
+    }
+}
+
+fn localize_reason_ru(reason: &str) -> String {
+    match reason {
+        "first contact with no local buyer-approved baseline" => {
+            "Первый контакт: нет локальной одобренной базы".to_string()
+        }
+        "first contact: no local buyer-approved baseline yet" => {
+            "Первый контакт: локальная одобренная база ещё не сохранена".to_string()
+        }
+        "no live probe or verified observer evidence available" => {
+            "Нет живой проверки или подтверждённых наблюдений (одного манифеста недостаточно)"
+                .to_string()
+        }
+        "conflicting observations across independent sources" => {
+            "Расхождение наблюдений между независимыми источниками".to_string()
+        }
+        "all verified observations are stale or outside clock-skew tolerance" => {
+            "Все проверенные наблюдения устарели или вышли за допуск рассинхрона часов".to_string()
+        }
+        "expected x402 profile is unavailable" => "Ожидаемый профиль x402 недоступен".to_string(),
+        "expected x402 profile was not observed" => {
+            "Ожидаемый профиль x402 не был получен".to_string()
+        }
+        "expected MCP catalog is unavailable" => "Ожидаемый каталог MCP недоступен".to_string(),
+        "expected MCP catalog was not observed" => {
+            "Ожидаемый каталог MCP не был получен".to_string()
+        }
+        "MCP catalog scan is incomplete" => "Скан каталога инструментов MCP неполон".to_string(),
+        "observed x402 payment profile is not in local buyer-approved baseline" => {
+            "Обнаруженный профиль оплаты x402 отсутствует в локальной одобренной базе".to_string()
+        }
+        "observed MCP profile is not in local buyer-approved baseline" => {
+            "Обнаруженный профиль MCP отсутствует в локальной одобренной базе".to_string()
+        }
+        "live/observed x402 terms do not match verified publisher manifest" => {
+            "Фактические условия x402 не совпадают с проверенным манифестом издателя".to_string()
+        }
+        "live/observed MCP catalog does not match verified publisher manifest" => {
+            "Фактический каталог MCP не совпадает с проверенным манифестом издателя".to_string()
+        }
+        other => other.to_string(),
     }
 }
 
@@ -984,10 +1331,19 @@ pub fn render_human_summary(report: &BuyerVerificationReport, lang: &str) -> Str
         BuyerDecision::Stop => "[STOP]",
     };
     let mut lines = Vec::new();
+    let manifest_label = if ru {
+        match report.manifest_status.as_str() {
+            "verified" => "проверен",
+            "missing" => "отсутствует",
+            other => other,
+        }
+    } else {
+        report.manifest_status.as_str()
+    };
     lines.push(format!(
-        "{tag} {} (manifest={}{})",
+        "{tag} {} ({}={manifest_label}{})",
         report.scope,
-        report.manifest_status,
+        if ru { "манифест" } else { "manifest" },
         report
             .manifest_revision
             .map(|r| format!(", rev={r}"))
@@ -998,7 +1354,13 @@ pub fn render_human_summary(report: &BuyerVerificationReport, lang: &str) -> Str
         let change_str = match (&ev.before, &ev.after) {
             (Some(b), Some(a)) => format!("{b} -> {a}"),
             (None, Some(a)) => a.clone(),
-            (Some(b), None) => format!("{b} -> removed"),
+            (Some(b), None) => {
+                if ru {
+                    format!("{b} -> удалён")
+                } else {
+                    format!("{b} -> removed")
+                }
+            }
             (None, None) => String::new(),
         };
         let seen = ev
@@ -1012,28 +1374,47 @@ pub fn render_human_summary(report: &BuyerVerificationReport, lang: &str) -> Str
                 }
             })
             .unwrap_or_default();
-        lines.push(format!(
-            "  - {:?} ({}: {change_str}){seen}",
-            ev.code, ev.field_or_tool
-        ));
+        if ru {
+            lines.push(format!(
+                "  - {} [{}] ({}: {change_str}){seen}",
+                event_label_ru(ev.code),
+                ev.code.as_str(),
+                ev.field_or_tool
+            ));
+        } else {
+            lines.push(format!(
+                "  - {} ({}: {change_str}){seen}",
+                ev.code.as_str(),
+                ev.field_or_tool
+            ));
+        }
     }
 
     for disc in &report.discrepancies {
         lines.push(if ru {
-            format!("  - Расхождение наблюдателей: {disc}")
+            format!("  - Расхождение источников: {disc}")
         } else {
-            format!("  - Observer discrepancy: {disc}")
+            format!("  - Source discrepancy: {disc}")
         });
     }
 
     if report.decision != BuyerDecision::Allow {
         for r in &report.reasons {
             lines.push(if ru {
-                format!("  - Причина: {r}")
+                format!("  - Причина: {}", localize_reason_ru(r))
             } else {
                 format!("  - Reason: {r}")
             });
         }
+    }
+
+    if !report.baseline_compared {
+        lines.push(if ru {
+            "  Нет сохранённой локальной одобренной базы для сравнения.".to_string()
+        } else {
+            "  No prior local approved baseline to compare against.".to_string()
+        });
+        return lines.join("\n");
     }
 
     let x402_complete = report.completeness.get("x402") == Some(&ProfileCompleteness::Complete);
@@ -1199,7 +1580,7 @@ mod tests {
         let rep1 = evaluate_buyer_policy(scope, now, &policy, None, None, None, &[obs_payee], None, Some(&approved));
         assert_eq!(rep1.decision, BuyerDecision::Stop);
         let txt1 = render_human_summary(&rep1, "ru");
-        assert!(txt1.contains("PayeeChanged"));
+        assert!(txt1.contains("PAYEE_CHANGED"));
 
         // 2) Incomplete MCP catalog -> GO_SMALL, never claims full catalog unchanged
         let obs_inc = make_obs("dir-a", &dir_a_sk, "da-1", now, x_old.clone(), m_v1.clone(), ProfileCompleteness::Incomplete);
@@ -1261,5 +1642,301 @@ mod tests {
         let rep5b = evaluate_buyer_policy(scope, now, &policy, Some(&m_rev2), Some(&[pub_pk]), Some("https://api.example.com"), &[obs_v2], None, Some(&approved_v2));
         assert_eq!(rep5b.decision, BuyerDecision::Allow);
         assert!(render_human_summary(&rep5b, "en").contains("Price and full tool catalog unchanged"));
+    }
+
+    #[test]
+    fn enforces_manifest_only_scope_profile_coverage_order_skew_rollback_and_multi_offer() {
+        let scope = "GET https://api.example.com/data";
+        let now = 1_767_005_000u64;
+        let pub_sk = parse_signing_key_hex(&"11".repeat(32)).unwrap();
+        let pub_pk = publisher_key_from_signing(&pub_sk, Some("pk-1"), KeyStatus::Active, now - 100);
+        let sk_a = parse_signing_key_hex(&"22".repeat(32)).unwrap();
+        let pk_a = publisher_key_from_signing(&sk_a, Some("a"), KeyStatus::Active, now - 100);
+        let sk_b = parse_signing_key_hex(&"33".repeat(32)).unwrap();
+        let pk_b = publisher_key_from_signing(&sk_b, Some("b"), KeyStatus::Active, now - 100);
+        let sk_c = parse_signing_key_hex(&"44".repeat(32)).unwrap();
+        let pk_c = publisher_key_from_signing(&sk_c, Some("c"), KeyStatus::Active, now - 100);
+
+        let mut policy = BuyerPolicyCfg::default();
+        policy.trusted_observers.insert("a".into(), pk_a.public_hex.clone());
+        policy.trusted_observers.insert("b".into(), pk_b.public_hex.clone());
+        policy.trusted_observers.insert("c".into(), pk_c.public_hex.clone());
+
+        let x_old = sample_x402("0xold", "50000");
+        let x_new = sample_x402("0xnew", "50000");
+        let m_v1 = sample_mcp("Search v1");
+
+        let make_m = |rev: u64| {
+            sign_publisher_manifest(
+                PublisherManifest {
+                    schema: PUBLISHER_MANIFEST_SCHEMA.into(),
+                    origin: "https://api.example.com".into(),
+                    revision: rev,
+                    updated_at: format_rfc3339_utc(now),
+                    updated_s: now,
+                    profiles: vec!["x402".into()],
+                    prev_manifest_digest: None,
+                    endpoints: vec![ManifestEndpointEntry {
+                        scope: scope.into(),
+                        method: "GET".into(),
+                        route: "/data".into(),
+                        profiles: vec!["x402".into()],
+                        x402: Some(x_old.clone()),
+                        mcp: None,
+                    }],
+                },
+                &pub_sk,
+                "pk-1",
+            )
+        };
+        let man1 = make_m(1);
+        let man2 = make_m(2);
+
+        // 1) Manifest alone without live/observer evidence -> Stop (never Allow)
+        let r_man_only = evaluate_buyer_policy(
+            scope,
+            now,
+            &policy,
+            Some(&man1),
+            Some(std::slice::from_ref(&pub_pk)),
+            Some("https://api.example.com"),
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(r_man_only.decision, BuyerDecision::Stop);
+        assert!(!r_man_only.baseline_compared);
+        assert!(!render_human_summary(&r_man_only, "ru").contains("без изменений"));
+
+        // 2) Order-independent 3-observer comparison (blank, normal, changed) & live vs dir conflict
+        let obs_blank = sign_verifier_observation(
+            build_observation(
+                "c",
+                "c",
+                scope,
+                now,
+                None,
+                None,
+                BTreeMap::from([("x402".into(), ProfileCompleteness::Unavailable)]),
+                None,
+                None,
+            ),
+            &sk_c,
+            "c",
+        );
+        let obs_a = sign_verifier_observation(
+            build_observation(
+                "a",
+                "a",
+                scope,
+                now,
+                Some(x_old.clone()),
+                None,
+                BTreeMap::from([("x402".into(), ProfileCompleteness::Complete)]),
+                None,
+                None,
+            ),
+            &sk_a,
+            "a",
+        );
+        let obs_b = sign_verifier_observation(
+            build_observation(
+                "b",
+                "b",
+                scope,
+                now,
+                Some(x_new.clone()),
+                None,
+                BTreeMap::from([("x402".into(), ProfileCompleteness::Complete)]),
+                None,
+                None,
+            ),
+            &sk_b,
+            "b",
+        );
+        let approved = BuyerApprovedState {
+            scope: scope.into(),
+            approved_at: format_rfc3339_utc(now - 30),
+            approved_s: now - 30,
+            manifest_revision: None,
+            manifest_digest: None,
+            x402: Some(x_old.clone()),
+            mcp: None,
+        };
+        let p1 = evaluate_buyer_policy(scope, now, &policy, None, None, None, &[obs_blank.clone(), obs_a.clone(), obs_b.clone()], None, Some(&approved));
+        let p2 = evaluate_buyer_policy(scope, now, &policy, None, None, None, &[obs_a.clone(), obs_b.clone(), obs_blank], None, Some(&approved));
+        assert_eq!(p1.decision, BuyerDecision::Stop);
+        assert_eq!(p2.decision, BuyerDecision::Stop);
+        assert!(!p1.discrepancies.is_empty());
+        assert_eq!(p1.discrepancies, p2.discrepancies);
+
+        let live_ok = build_observation(
+            "local",
+            "local",
+            scope,
+            now,
+            Some(x_old.clone()),
+            None,
+            BTreeMap::from([("x402".into(), ProfileCompleteness::Complete)]),
+            None,
+            None,
+        );
+        let r_live_vs_dir = evaluate_buyer_policy(scope, now, &policy, None, None, None, &[obs_b], Some(&live_ok), Some(&approved));
+        assert_eq!(r_live_vs_dir.decision, BuyerDecision::Stop);
+        assert!(!r_live_vs_dir.discrepancies.is_empty());
+
+        // 3) Future observer timestamp beyond max_clock_skew_s -> Retry; within skew -> Allow
+        let obs_future = sign_verifier_observation(
+            build_observation(
+                "a",
+                "a",
+                scope,
+                now + 86_400,
+                Some(x_old.clone()),
+                None,
+                BTreeMap::from([("x402".into(), ProfileCompleteness::Complete)]),
+                None,
+                None,
+            ),
+            &sk_a,
+            "a",
+        );
+        let r_future = evaluate_buyer_policy(scope, now, &policy, None, None, None, &[obs_future], None, Some(&approved));
+        assert_eq!(r_future.decision, BuyerDecision::Retry);
+
+        let obs_small_skew = sign_verifier_observation(
+            build_observation(
+                "a",
+                "a",
+                scope,
+                now + 30,
+                Some(x_old.clone()),
+                None,
+                BTreeMap::from([("x402".into(), ProfileCompleteness::Complete)]),
+                None,
+                None,
+            ),
+            &sk_a,
+            "a",
+        );
+        let r_skew_ok = evaluate_buyer_policy(scope, now, &policy, None, None, None, &[obs_small_skew], None, Some(&approved));
+        assert_eq!(r_skew_ok.decision, BuyerDecision::Allow);
+
+        // 4) Scope mismatch & unapproved profile coverage
+        let obs_other_scope = sign_verifier_observation(
+            build_observation(
+                "a",
+                "a",
+                "GET https://api.example.com/other",
+                now,
+                Some(x_old.clone()),
+                None,
+                BTreeMap::from([("x402".into(), ProfileCompleteness::Complete)]),
+                None,
+                None,
+            ),
+            &sk_a,
+            "a",
+        );
+        let r_bad_scope = evaluate_buyer_policy(scope, now, &policy, None, None, None, &[obs_other_scope], None, Some(&approved));
+        assert_eq!(r_bad_scope.decision, BuyerDecision::Stop);
+        assert!(r_bad_scope.events.iter().any(|e| e.code == ObservationEventCode::Incomparable));
+
+        let mcp_only_approved = BuyerApprovedState {
+            scope: scope.into(),
+            approved_at: format_rfc3339_utc(now - 30),
+            approved_s: now - 30,
+            manifest_revision: None,
+            manifest_digest: None,
+            x402: None,
+            mcp: Some(m_v1.clone()),
+        };
+        let live_both = build_observation(
+            "local",
+            "local",
+            scope,
+            now,
+            Some(x_old.clone()),
+            Some(m_v1),
+            BTreeMap::from([
+                ("x402".into(), ProfileCompleteness::Complete),
+                ("mcp".into(), ProfileCompleteness::Complete),
+            ]),
+            None,
+            None,
+        );
+        let r_unapproved_x402 = evaluate_buyer_policy(scope, now, &policy, None, None, None, &[], Some(&live_both), Some(&mcp_only_approved));
+        assert_eq!(r_unapproved_x402.decision, BuyerDecision::Stop);
+
+        // 5) Manifest revision rollback (approved rev 2, supplied rev 1 with identical terms) -> Stop
+        let approved_rev2 = BuyerApprovedState {
+            manifest_revision: Some(2),
+            manifest_digest: Some(man2.manifest_digest.clone()),
+            ..approved
+        };
+        let live_rev1 = build_observation(
+            "local",
+            "local",
+            scope,
+            now,
+            Some(x_old),
+            None,
+            BTreeMap::from([("x402".into(), ProfileCompleteness::Complete)]),
+            Some(&man1),
+            None,
+        );
+        let r_rollback = evaluate_buyer_policy(
+            scope,
+            now,
+            &policy,
+            Some(&man1),
+            Some(&[pub_pk]),
+            Some("https://api.example.com"),
+            &[],
+            Some(&live_rev1),
+            Some(&approved_rev2),
+        );
+        assert_eq!(r_rollback.decision, BuyerDecision::Stop);
+        assert!(r_rollback.events.iter().any(|e| e.code == ObservationEventCode::ManifestMismatch));
+
+        // 6) Reordered multi-offer x402 accepts yields zero diffs; duplicate key rejected
+        let off_a = serde_json::json!({"scheme":"exact","network":"eip155:8453","asset":"USDC","payTo":"0x11","amount":"50000"});
+        let off_b = serde_json::json!({"scheme":"exact","network":"eip155:1","asset":"USDC","payTo":"0x22","amount":"50000"});
+        let p_ab = parse_x402_challenge(
+            None,
+            serde_json::json!({"x402Version":2,"accepts":[off_a, off_b]}).to_string().as_bytes(),
+        )
+        .unwrap();
+        let p_ba = parse_x402_challenge(
+            None,
+            serde_json::json!({"x402Version":2,"accepts":[off_b, off_a]}).to_string().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(p_ab.challenge_sha256, p_ba.challenge_sha256);
+        assert!(diff_x402_profiles(scope, ComparisonBase::ObserverPrev, &p_ab, &p_ba, None).is_empty());
+        assert!(parse_x402_challenge(
+            None,
+            serde_json::json!({"x402Version":2,"accepts":[off_a, off_a]}).to_string().as_bytes(),
+        )
+        .is_err());
+
+        // 7) MCP result: {} without tools array -> Incomplete; explicit tools: [] -> Complete
+        let (p_miss, c_miss) = assemble_mcp_tools_list_pages(
+            &[serde_json::json!({"jsonrpc":"2.0","id":1,"result":{}})],
+            "/mcp",
+            &[],
+            false,
+        );
+        assert!(p_miss.is_none());
+        assert_eq!(c_miss, ProfileCompleteness::Incomplete);
+
+        let (p_empty, c_empty) = assemble_mcp_tools_list_pages(
+            &[serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"tools":[]}})],
+            "/mcp",
+            &[],
+            false,
+        );
+        assert!(p_empty.is_some());
+        assert_eq!(c_empty, ProfileCompleteness::Complete);
     }
 }

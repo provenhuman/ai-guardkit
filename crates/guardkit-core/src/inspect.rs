@@ -720,9 +720,17 @@ impl GuardCore {
                 }
             }
         }
-        if !snap.manifest_history.is_empty() || !snap.manifest_keys.is_empty() {
+        let had_manifest_history = !snap.manifest_history.is_empty();
+        if had_manifest_history || !snap.manifest_keys.is_empty() {
             self.lock_manifest()
                 .import_state(snap.manifest_history, snap.manifest_keys);
+        }
+        if had_manifest_history && cfg.manifest.enabled {
+            let catalogs = self.lock_mcp().list_catalogs();
+            let mut ms = self.lock_manifest();
+            if !ms.matches_runtime_state(&cfg, &catalogs) {
+                let _ = ms.publish_from_state(&cfg, &catalogs);
+            }
         }
         merged_sessions
     }

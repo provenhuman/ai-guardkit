@@ -23,10 +23,30 @@ All digests use lowercase SHA-256 with the `sha256:` prefix (`sha256:<64hex>`).
 - **Canonical JSON (`canonical_json_string`):** compact UTF-8 JSON with object keys sorted lexicographically at every nesting depth and zero extraneous whitespace.
 - **`pay_to_sha256`:** SHA-256 of canonical JSON map `{ "<offer_name>": { "asset": "...", "network": "<CAIP-2>", "pay_to": "..." } }`.
 - **`challenge_sha256`:** SHA-256 of canonical JSON map `{ "<offer_name>": <CanonicalX402Offer> }`.
+  - **Offer map keying:** when an HTTP `402` challenge contains a single offer in `accepts`, `<offer_name>` is `"main"`. When `accepts` contains multiple offers, `<offer_name>` is the order-independent protocol key `"{scheme}:{network}:{asset}"` (independent of `amount`, `payTo`, and array ordering). Duplicate `"{scheme}:{network}:{asset}"` keys within a single `accepts` array are rejected as ambiguous (`INCOMPARABLE`).
   - Note: when `pay_to` or `amount` changes, `challenge_sha256` naturally changes too. Downstream diffing MUST treat a `challenge_sha256` change caused by `PAYEE_CHANGED` or `PRICE_CHANGED` as a consequence rather than a second independent event.
-- **`tools_v2`:** sorted map of `tool_name -> sha256:<64hex>` where each tool hash covers `{schemaVersion: 2, name, description, inputSchema, outputSchema, annotations}` canonically.
-- **`catalog_sha256`:** SHA-256 over the sorted `(tool_name, tool_hash_v2)` pairs (invariant to JSON key order, whitespace, and `tools/list` pagination splits).
+- **Per-tool v2 hash (`tools_v2[tool_name]`):** lowercase `sha256:<64hex>` over:
+  ```text
+  canonical_json({
+    "annotations": <value | null>,
+    "description": <value | null>,
+    "inputSchema": <value | null>,
+    "name": <value | null>,
+    "outputSchema": <value | null>,
+    "schemaVersion": 2
+  })
+  ```
+  Absent fields MUST be serialized explicitly as `null`.
+- **`catalog_sha256`:** lowercase `sha256:<64hex>` over:
+  ```text
+  canonical_json({
+    "schemaVersion": 2,
+    "tools": [[tool_name, tool_hash_hex_without_sha256_prefix], ...]
+  })
+  ```
+  where `tools` entries are sorted lexicographically by `tool_name` and the `"sha256:"` prefix is stripped from each `tools_v2[tool_name]` value before hashing (invariant to JSON key order, whitespace, and `tools/list` pagination splits).
 - **`manifest_digest`:** SHA-256 of canonical JSON representation of the unsigned `manifest` object.
+- **Clock skew & revision rollback:** verifiers MUST reject observer timestamps ahead of local clock beyond `max_clock_skew_s` (default `60s`) as `OBSERVATION_STALE` (never auto-`allow`), and MUST reject any manifest whose `revision` is lower than a locally approved `manifest_revision` (or whose `manifest_digest` disagrees for the same approved revision) as `MANIFEST_MISMATCH` (`stop`).
 
 ---
 

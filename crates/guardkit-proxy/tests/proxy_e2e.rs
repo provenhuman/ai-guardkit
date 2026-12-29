@@ -6488,7 +6488,7 @@ async fn buyer_prepay_verifier_all_five_scenarios_and_multi_directory_e2e() {
         Some(&approved_v1),
     );
     assert_eq!(r_payee.decision, BuyerDecision::Stop);
-    assert!(render_human_summary(&r_payee, "en").contains("PayeeChanged"));
+    assert!(render_human_summary(&r_payee, "en").contains("PAYEE_CHANGED"));
 
     // Scenario 2: Incomplete paginated tools/list (truncated at max_pages=1 directly against paginated upstream) -> GO_SMALL, warns
     catalog_mode.store(1, std::sync::atomic::Ordering::SeqCst);
@@ -6665,4 +6665,214 @@ async fn buyer_prepay_verifier_all_five_scenarios_and_multi_directory_e2e() {
         Some(&approved_v2),
     );
     assert_eq!(r_v2_ok.decision, BuyerDecision::Allow);
+}
+
+#[tokio::test]
+async fn proxy_verify_cli_handles_outage_post_only_402_and_missing_tools_array() {
+    use guardkit_core::manifest::{format_rfc3339_utc, ProfileCompleteness};
+    use guardkit_core::verifier::{
+        build_observation, evaluate_buyer_policy, BuyerApprovedState, BuyerDecision, BuyerPolicyCfg,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    // 0 = normal, 1 = 503 outage, 2 = GET 405 / POST 402, 3 = missing tools array
+    let mode = Arc::new(AtomicU8::new(0));
+    let mode_srv = mode.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let target_url = format!("http://{addr}/mcp");
+    let target_url_srv = target_url.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mode_req = mode_srv.clone();
+            let t_url = target_url_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let mode_i = mode_req.load(Ordering::SeqCst);
+                    let u = t_url.clone();
+                    async move {
+                        if req.uri().path().starts_with("/.well-known/") {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::from("{}")))
+                                    .unwrap(),
+                            );
+                        }
+                        let offer = serde_json::json!({
+                            "x402Version": 2,
+                            "resource": { "url": u },
+                            "accepts": [{
+                                "scheme": "exact",
+                                "network": "eip155:8453",
+                                "asset": "USDC",
+                                "amount": "50000",
+                                "maxTimeoutSeconds": 60,
+                                "payTo": format!("0x{}", "11".repeat(20))
+                            }]
+                        })
+                        .to_string();
+                        let resp = match (req.method().as_str(), mode_i) {
+                            ("GET", 1) | ("POST", 1) => Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Full::new(Bytes::from(r#"{"status":"maintenance"}"#)))
+                                .unwrap(),
+                            ("GET", 2) => Response::builder()
+                                .status(StatusCode::METHOD_NOT_ALLOWED)
+                                .body(Full::new(Bytes::from(r#"{"error":"method not allowed"}"#)))
+                                .unwrap(),
+                            ("POST", 2) | ("GET", _) => Response::builder()
+                                .status(StatusCode::PAYMENT_REQUIRED)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(offer)))
+                                .unwrap(),
+                            ("POST", 3) => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(
+                                    r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+                                )))
+                                .unwrap(),
+                            _ => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(
+                                    r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search","description":"s","inputSchema":{"type":"object"}}]}}"#,
+                                )))
+                                .unwrap(),
+                        };
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let now = guardkit_core::now_s();
+    let policy = BuyerPolicyCfg::default();
+
+    // Baseline normal probe
+    let base_live =
+        guardkit_proxy::verify_cli::probe_endpoint_readonly(&target_url, None, true, 4, None)
+            .await
+            .unwrap();
+    let approved = BuyerApprovedState {
+        scope: base_live.scope.clone(),
+        approved_at: format_rfc3339_utc(now),
+        approved_s: now,
+        manifest_revision: None,
+        manifest_digest: None,
+        x402: base_live.observed_x402.clone(),
+        mcp: base_live.observed_mcp.clone(),
+    };
+
+    // 1) HTTP 503 outage -> Retry (never Allow)
+    mode.store(1, Ordering::SeqCst);
+    let out_live =
+        guardkit_proxy::verify_cli::probe_endpoint_readonly(&target_url, None, true, 4, None)
+            .await
+            .unwrap();
+    assert_eq!(out_live.completeness.get("x402"), Some(&ProfileCompleteness::Unavailable));
+    assert_eq!(out_live.completeness.get("mcp"), Some(&ProfileCompleteness::Unavailable));
+    assert!(!out_live.notes.is_empty());
+    let out_obs = build_observation(
+        "local",
+        "local",
+        &out_live.scope,
+        now,
+        out_live.observed_x402,
+        out_live.observed_mcp,
+        out_live.completeness,
+        None,
+        None,
+    );
+    let r_out = evaluate_buyer_policy(
+        &out_live.scope,
+        now,
+        &policy,
+        None,
+        None,
+        None,
+        &[],
+        Some(&out_obs),
+        Some(&approved),
+    );
+    assert_eq!(r_out.decision, BuyerDecision::Retry);
+
+    // 2) GET 405 / POST 402 -> parses x402 from POST response, marks mcp unavailable -> Retry
+    mode.store(2, Ordering::SeqCst);
+    let p402_live =
+        guardkit_proxy::verify_cli::probe_endpoint_readonly(&target_url, None, true, 4, None)
+            .await
+            .unwrap();
+    assert_eq!(p402_live.completeness.get("x402"), Some(&ProfileCompleteness::Complete));
+    assert!(p402_live.observed_x402.is_some());
+    assert_eq!(p402_live.completeness.get("mcp"), Some(&ProfileCompleteness::Unavailable));
+    let p402_obs = build_observation(
+        "local",
+        "local",
+        &p402_live.scope,
+        now,
+        p402_live.observed_x402,
+        p402_live.observed_mcp,
+        p402_live.completeness,
+        None,
+        None,
+    );
+    let r_p402 = evaluate_buyer_policy(
+        &p402_live.scope,
+        now,
+        &policy,
+        None,
+        None,
+        None,
+        &[],
+        Some(&p402_obs),
+        Some(&approved),
+    );
+    assert_ne!(r_p402.decision, BuyerDecision::Allow);
+
+    // 3) Missing `tools` array in `result: {}` -> Incomplete (never Complete)
+    mode.store(3, Ordering::SeqCst);
+    let mt_live =
+        guardkit_proxy::verify_cli::probe_endpoint_readonly(&target_url, None, true, 4, None)
+            .await
+            .unwrap();
+    assert_eq!(mt_live.completeness.get("mcp"), Some(&ProfileCompleteness::Incomplete));
+    assert!(mt_live.observed_mcp.is_none());
+    let mut comp = BTreeMap::new();
+    comp.insert("x402".to_string(), ProfileCompleteness::Complete);
+    comp.insert("mcp".to_string(), ProfileCompleteness::Incomplete);
+    let mt_obs = build_observation(
+        "local",
+        "local",
+        &mt_live.scope,
+        now,
+        mt_live.observed_x402,
+        None,
+        comp,
+        None,
+        None,
+    );
+    let r_mt = evaluate_buyer_policy(
+        &mt_live.scope,
+        now,
+        &policy,
+        None,
+        None,
+        None,
+        &[],
+        Some(&mt_obs),
+        Some(&approved),
+    );
+    assert_eq!(r_mt.decision, BuyerDecision::GoSmall);
 }

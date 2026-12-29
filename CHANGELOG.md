@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-29
+
+### Fixed & Hardened
+- **Pre-Pay Verifier (`guardkit_core::verifier`):**
+  - Manifest-only verification without live probe or verified observer evidence now fails closed (`stop` + `NO_HISTORY`) instead of returning `allow`.
+  - Enforced strict scope binding across `buyer_approved`, independent directory observations, and publisher manifest endpoint lookup (`INCOMPARABLE` / `MANIFEST_MISMATCH` -> `stop`).
+  - Enforced profile-coverage checks: active observed profiles missing from `buyer_approved` (`x402` / `mcp`) never auto-`allow`, and expected profiles marked `unavailable` / `incomplete` trigger `retry` / `go_small` instead of silently passing.
+  - Replaced pairwise-against-first observer checking with order-independent cross-source discrepancy detection across **all** verified same-scope sources (including `local_live`), producing deterministic sorted discrepancy lists.
+  - Added manifest revision rollback and same-revision digest conflict rejection (`approved.manifest_revision` / `manifest_digest`).
+  - Added `BuyerPolicyCfg.max_clock_skew_s` (default `60s`) so future-dated observer timestamps are flagged `OBSERVATION_STALE` (`retry`) rather than treated as fresh.
+  - Required explicit `"tools"` arrays on every MCP `tools/list` page (`result: {}` is `incomplete`, never an empty complete catalog; explicit `"tools": []` remains `complete`).
+  - Used order-independent `"{scheme}:{network}:{asset}"` offer map keys when an HTTP `402` challenge lists multiple offers in `accepts` (preserving `"main"` for single-offer challenges and rejecting duplicate ambiguous keys).
+  - Added `baseline_compared` to `BuyerVerificationReport`; localized `en`/`ru` summaries now report `"unchanged"` / `"без изменений"` **only** when a prior approved baseline was actually compared, and render canonical `SCREAMING_SNAKE_CASE` event codes alongside localized Russian explanations.
+- **Read-Only Live Prober (`guardkit_proxy::verify_cli`):**
+  - Maps `5xx`/`429`/network errors to `unavailable` (not `not_applicable`), parses HTTP `402` challenges returned on `POST` routes (`GET` `405`), and surfaces probe notes into `report.reasons` on non-`allow` verdicts.
+- **Publisher Manifest Lifecycle (`guardkit_core::manifest`, `lib.rs`, `inspect.rs`, `admin.rs`):**
+  - Preserves multiple approved MCP catalog scopes on the same route distinctly and deterministically regardless of input order; adds optional `manifest.allowed_mcp_profiles` allowlist for restricting which profiles appear publicly.
+  - Preserves monotonic `prev_manifest_digest` history chains cleanly across restarts (never interleaving unpersisted boot revisions with persisted history; chains a new revision only when active configuration changed).
+  - Automatically republishes the signed manifest revision on `try_reload_config` when active approved/paywall state changed (still strictly excluding `pending` MCP drafts), and exposes `manifest_stale` on `GET /manifest`.
+
+### Added
+- **Spec, Strict JSON Schema & Interop Tooling:** documented exact byte-level `catalog_sha256`, per-tool v2 `null` serialization, multi-offer keying, clock-skew, and rollback rules in `docs/VERIFIED_MANIFEST_SPEC.md`; tightened `specs/verifier-observation-v1.schema.json` with shared `$defs` for `observed_x402` and `observed_mcp`; added standalone Python interop verifier `tools/verify_manifest_interop.py`.
+
 ## [0.5.1] - 2026-12-29
 
 ### Added

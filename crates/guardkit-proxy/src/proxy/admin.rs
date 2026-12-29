@@ -826,11 +826,14 @@ async fn handle_admin(
                 .unwrap()
         }
         ("GET", "/manifest") => {
+            let catalogs = core.lock_mcp().list_catalogs();
             let ms = core.lock_manifest();
+            let manifest_stale = cfg.manifest.enabled && !ms.matches_runtime_state(&cfg, &catalogs);
             let payload = serde_json::json!({
                 "enabled": cfg.manifest.enabled,
                 "current": ms.current(),
                 "history_count": ms.history().len(),
+                "manifest_stale": manifest_stale,
                 "jwks": ms.key_directory(),
             });
             Response::builder()

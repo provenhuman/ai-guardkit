@@ -373,8 +373,10 @@ impl GuardCore {
             instance_id: random_hex(16),
         };
         if core.config().manifest.enabled {
-            if let Err(e) = core.publish_manifest_if_enabled() {
-                eprintln!("warning: initial manifest publish failed: {e}");
+            match core.publish_manifest_if_enabled() {
+                Ok(Some(_)) => core.lock_manifest().mark_boot_auto_published(),
+                Ok(None) => {}
+                Err(e) => eprintln!("warning: initial manifest publish failed: {e}"),
             }
         }
         core
@@ -620,6 +622,17 @@ impl GuardCore {
         drop(guard);
         self.lock_manifest()
             .sync_config(&manifest_sync_cfg.0, &manifest_sync_cfg.1);
+        if manifest_sync_cfg.0.enabled {
+            let cfg_now = self.config();
+            let catalogs = self.lock_mcp().list_catalogs();
+            let needs_publish = {
+                let ms = self.lock_manifest();
+                ms.current().is_none() || !ms.matches_runtime_state(&cfg_now, &catalogs)
+            };
+            if needs_publish {
+                let _ = self.lock_manifest().publish_from_state(&cfg_now, &catalogs);
+            }
+        }
         Ok(ReloadOutcome {
             config_version: next_ver,
             model_source,

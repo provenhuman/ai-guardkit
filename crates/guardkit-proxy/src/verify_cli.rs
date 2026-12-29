@@ -179,7 +179,7 @@ pub async fn probe_endpoint_readonly(
     };
 
     // 2) Read-only x402 probe (GET on target URL; NEVER sends PAYMENT-SIGNATURE or Authorization)
-    let observed_x402 = match fetch_limited(&client, uri.clone(), "GET", None).await {
+    let mut observed_x402 = match fetch_limited(&client, uri.clone(), "GET", None).await {
         Ok((StatusCode::PAYMENT_REQUIRED, hdrs, bytes)) => {
             let pr_hdr = hdrs.get("payment-required").and_then(|v| v.to_str().ok());
             match parse_x402_challenge(pr_hdr, &bytes) {
@@ -193,6 +193,18 @@ pub async fn probe_endpoint_readonly(
                     None
                 }
             }
+        }
+        Ok((StatusCode::METHOD_NOT_ALLOWED, _, _)) => {
+            if !want_mcp {
+                completeness.insert("x402".to_string(), ProfileCompleteness::Unavailable);
+                notes.push("x402 GET probe returned HTTP 405 Method Not Allowed".to_string());
+            }
+            None
+        }
+        Ok((st, _, _)) if st.is_server_error() || st == StatusCode::TOO_MANY_REQUESTS => {
+            completeness.insert("x402".to_string(), ProfileCompleteness::Unavailable);
+            notes.push(format!("x402 GET probe returned HTTP {st}"));
+            None
         }
         Ok((_other, _, _)) => {
             completeness.insert("x402".to_string(), ProfileCompleteness::NotApplicable);
@@ -230,39 +242,74 @@ pub async fn probe_endpoint_readonly(
             };
             let body_bytes = serde_json::to_vec(&payload).unwrap_or_default();
             match fetch_limited(&client, uri.clone(), "POST", Some(body_bytes)).await {
-                Ok((StatusCode::OK, _, bytes)) => match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(doc) => {
-                        let next = doc
-                            .get("result")
-                            .and_then(|r| r.get("nextCursor"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        pages.push(doc);
-                        match next {
-                            Some(nc) => {
-                                if !seen_cursors.insert(nc.clone()) || page_idx + 1 == cap {
-                                    truncated = true;
-                                    break;
+                Ok((StatusCode::OK, _, bytes)) => {
+                    completeness
+                        .entry("x402".to_string())
+                        .or_insert(ProfileCompleteness::NotApplicable);
+                    match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(doc) => {
+                            let next = doc
+                                .get("result")
+                                .and_then(|r| r.get("nextCursor"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            pages.push(doc);
+                            match next {
+                                Some(nc) => {
+                                    if !seen_cursors.insert(nc.clone()) || page_idx + 1 == cap {
+                                        truncated = true;
+                                        break;
+                                    }
+                                    cursor = Some(nc);
                                 }
-                                cursor = Some(nc);
+                                None => break,
                             }
-                            None => break,
+                        }
+                        Err(e) => {
+                            truncated = !pages.is_empty();
+                            notes.push(format!("invalid MCP tools/list JSON: {e}"));
+                            break;
                         }
                     }
-                    Err(e) => {
-                        truncated = !pages.is_empty();
-                        notes.push(format!("invalid MCP tools/list JSON: {e}"));
-                        break;
+                }
+                Ok((StatusCode::PAYMENT_REQUIRED, hdrs, bytes)) => {
+                    if observed_x402.is_none() {
+                        let pr_hdr = hdrs.get("payment-required").and_then(|v| v.to_str().ok());
+                        match parse_x402_challenge(pr_hdr, &bytes) {
+                            Ok(prof) => {
+                                completeness
+                                    .insert("x402".to_string(), ProfileCompleteness::Complete);
+                                observed_x402 = Some(prof);
+                            }
+                            Err(e) => {
+                                completeness
+                                    .insert("x402".to_string(), ProfileCompleteness::Incomplete);
+                                notes.push(format!(
+                                    "failed to parse HTTP 402 challenge on POST: {e}"
+                                ));
+                            }
+                        }
                     }
-                },
+                    truncated = !pages.is_empty();
+                    notes.push("MCP tools/list gated by HTTP 402 Payment Required".to_string());
+                    break;
+                }
                 Ok((st, _, _)) => {
+                    if st.is_server_error() || st == StatusCode::TOO_MANY_REQUESTS {
+                        completeness
+                            .entry("x402".to_string())
+                            .or_insert(ProfileCompleteness::Unavailable);
+                    }
                     truncated = !pages.is_empty();
                     notes.push(format!("MCP tools/list returned HTTP {st}"));
                     break;
                 }
                 Err(e) => {
+                    completeness
+                        .entry("x402".to_string())
+                        .or_insert(ProfileCompleteness::Unavailable);
                     truncated = !pages.is_empty();
                     notes.push(format!("MCP tools/list probe failed: {e}"));
                     break;
@@ -569,6 +616,7 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
 
     let policy = BuyerPolicyCfg {
         max_observation_age_s: max_age_s,
+        max_clock_skew_s: 60,
         require_manifest,
         require_complete_mcp: true,
         allow_first_contact_go_small,
@@ -576,7 +624,7 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
         trusted_observers,
     };
 
-    let report = evaluate_buyer_policy(
+    let mut report = evaluate_buyer_policy(
         &scope,
         now,
         &policy,
@@ -587,6 +635,16 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
         local_live_obs.as_ref(),
         approved.as_ref(),
     );
+
+    if report.decision != guardkit_core::verifier::BuyerDecision::Allow {
+        if let Some(ref live) = live_res {
+            for note in &live.notes {
+                if !report.reasons.contains(note) {
+                    report.reasons.push(note.clone());
+                }
+            }
+        }
+    }
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
