@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-29
+
+### Fixed & Stabilized
+- **Stable MCP Profile Identity & Explicit Verification Selection (`guardkit_core::manifest`, `verifier`, `verify_cli`):**
+  - `ManifestEndpointEntry.scope` for MCP endpoints is now always `POST {origin}{scope_key}` regardless of how many sibling profiles share the same route (`1 -> 2 -> 1` and reordering leave every profile's identity invariant; plain default `/mcp` remains `POST {origin}/mcp`).
+  - Added `BuyerPolicyCfg.mcp_profile` / `mcp_protocol_version`, `canonical_mcp_target_scope`, and `guardkit verify --mcp-profile PROFILE --mcp-protocol-version VER --scope SCOPE` (sending read-only `MCP-Protocol-Version` on `tools/list` when specified).
+  - Verifier refuses to guess when multiple MCP profiles share a plain route (`INCOMPARABLE` / `stop` with explicit selector guidance) and never transfers an approval from one profile (e.g. `public`) to another (e.g. `staff`).
+  - Documented the stable identity and disambiguation contract in `docs/VERIFIED_MANIFEST_SPEC.md`.
+- **Unified Config Validation, CLI Ergonomics & Diagnostics (`config.rs`, `lib.rs`, `main.rs`, `doctor.rs`, `ops_cli.rs`):**
+  - Added `Config::validate()` checking `mode` (`enforce`/`shadow`), `thresholds` (`<= 100`), `fp_guard` bounds, `policies`, `paywall`, and `manifest`; enforced on both startup and `POST /reload`.
+  - Added `-V` / `--version` printing `guardkit <version>`.
+  - Replaced silent exits on missing flag values across `replay-logs`, `explain`, `doctor`, and `verify` with explicit error messages, and validated `explain --limit` as a positive integer.
+  - Extended `guardkit doctor` to validate `config`, `--listen`, `--upstream`, inverted thresholds, and zero-address `paywall.pay_to` placeholders.
+  - Extended `guardkit explain` to parse and display `proto` and `h2fp`.
+- **Companion Adapter Parity & CI/Docs Consistency:**
+  - Python (`adapters/python/guardkit_adapter.py`) and Node.js (`adapters/node/index.js`) adapters now support constant-time `origin_token`/`originToken` verification (fail-closed `403` in middleware when missing/invalid), parse `X-Guard-JA4H`, `X-Guard-H2FP`, `X-Guard-Payment`, and `X-Guard-Payment-Status`, recognize both `verified:` and `web-bot-auth:`, and match proxy recon-scanner UA patterns.
+  - Java core adapter (`guardkit-java-core`) now exposes and parses `X-Guard-JA4H` and `X-Guard-H2FP`.
+  - Added `python3 tools/verify_manifest_interop.py` to `.github/workflows/ci.yml` and updated `README.md` and `examples/verified-manifest/README.md`.
+
 ## [0.5.2] - 2026-12-29
 
 ### Fixed & Hardened

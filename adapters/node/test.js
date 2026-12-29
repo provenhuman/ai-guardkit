@@ -129,3 +129,42 @@ test('shadow mode parity and trust boundary across Express and Fastify', async (
     [200, 200, 403, 403]
   );
 });
+
+test('originToken fail-closed and extended ja4h/h2fp/web-bot-auth headers', () => {
+  const hdrs = {
+    'x-guard-origin-token': 'secret-tok',
+    'x-guard-score': '0',
+    'x-guard-action': 'allow',
+    'x-guard-ja4h': 'ge11nn05enus_abc',
+    'x-guard-h2fp': 'h2_123456789abc',
+    'x-guard-agent': 'web-bot-auth:crawler-a',
+    'x-guard-payment': 'paid:0xabc',
+    'x-guard-payment-status': 'settled',
+  };
+  const ctx = parseGuardHeaders(hdrs, 'GET', { originToken: 'secret-tok' });
+  assert.equal(ctx.originVerified, true);
+  assert.equal(ctx.source, 'proxy');
+  assert.equal(ctx.isVerifiedAgent, true);
+  assert.equal(ctx.ja4h, 'ge11nn05enus_abc');
+  assert.equal(ctx.h2fp, 'h2_123456789abc');
+  assert.equal(ctx.paymentStatus, 'settled');
+
+  const forged = parseGuardHeaders(
+    { ...hdrs, 'x-guard-origin-token': 'bad-tok' },
+    'GET',
+    { originToken: 'secret-tok' }
+  );
+  assert.equal(forged.originVerified, false);
+  assert.equal(forged.source, 'local');
+  assert.equal(forged.isVerifiedAgent, false);
+
+  const resBad = { statusCode: 200, setHeader() {}, end() {} };
+  expressMiddleware({ originToken: 'secret-tok' })(
+    { headers: { 'x-guard-action': 'allow', 'x-guard-score': '0' }, method: 'GET' },
+    resBad,
+    () => {
+      assert.fail('next must not be called on missing origin token');
+    }
+  );
+  assert.equal(resBad.statusCode, 403);
+});

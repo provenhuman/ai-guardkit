@@ -6876,3 +6876,108 @@ async fn proxy_verify_cli_handles_outage_post_only_402_and_missing_tools_array()
     );
     assert_eq!(r_mt.decision, BuyerDecision::GoSmall);
 }
+
+#[tokio::test]
+async fn proxy_reload_rejects_invalid_mode_and_verify_cli_supports_mcp_profile_header() {
+    use guardkit_proxy::verify_cli::probe_endpoint_readonly_with_profile;
+    use std::sync::{Arc, Mutex};
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let core = GuardCore::new(None);
+    tokio::spawn(proxy::serve_admin_listener(admin_listener, core.clone()));
+    let client = http_client();
+    let before_ver = core.config_version();
+
+    // 1) POST /reload with invalid mode typo must fail closed (400) and keep active config intact
+    let bad_cfg = serde_json::json!({ "mode": "enforced" }).to_string();
+    let r_bad = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/reload"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(bad_cfg)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(core.config_version(), before_ver);
+    assert_eq!(core.config().mode, "enforce");
+
+    // 2) probe_endpoint_readonly_with_profile emits scoped target & MCP-Protocol-Version header
+    let seen_ver: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen_srv = seen_ver.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let s_req = seen_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let sv = s_req.clone();
+                    async move {
+                        if req.uri().path().starts_with("/.well-known/") {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::from("{}")))
+                                    .unwrap(),
+                            );
+                        }
+                        if req.method() == hyper::Method::POST {
+                            if let Some(v) = req
+                                .headers()
+                                .get("mcp-protocol-version")
+                                .and_then(|h| h.to_str().ok())
+                            {
+                                *sv.lock().unwrap() = Some(v.to_string());
+                            }
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(
+                                        r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"public_search","description":"ok","inputSchema":{"type":"object"}}]}}"#,
+                                    )))
+                                    .unwrap(),
+                            );
+                        }
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from("ok")))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let target = format!("http://{addr}/mcp");
+    let res = probe_endpoint_readonly_with_profile(
+        &target,
+        None,
+        true,
+        4,
+        None,
+        Some("public"),
+        Some("2025-06-18"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.scope, format!("POST http://{addr}/mcp|p=public|v=2025-06-18"));
+    assert_eq!(
+        res.observed_mcp.as_ref().unwrap().scope_key,
+        "/mcp|p=public|v=2025-06-18"
+    );
+    assert_eq!(seen_ver.lock().unwrap().as_deref(), Some("2025-06-18"));
+}

@@ -986,13 +986,9 @@ impl ManifestStore {
 
         for (route_part, mcp_profiles) in mcp_by_route {
             let x402_opt = x402_by_route.remove(&route_part);
-            let multi = mcp_profiles.len() > 1;
             for (full_scope_key, profile) in mcp_profiles {
-                let scope = if multi {
-                    format!("POST {origin}{full_scope_key}")
-                } else {
-                    format!("POST {origin}{route_part}")
-                };
+                // Keep endpoint scope stable regardless of how many sibling profiles share the route.
+                let scope = format!("POST {origin}{full_scope_key}");
                 let mut ep_profiles = vec!["mcp".to_string()];
                 active_profiles.insert("mcp".to_string());
                 if x402_opt.is_some() {
@@ -1429,8 +1425,26 @@ mod tests {
 
         // Optional allowlist filters strictly to requested profile tag
         cfg.manifest.allowed_mcp_profiles = vec!["public".into()];
-        let filtered = store.publish_from_state(&cfg, &[a, b]).unwrap();
+        let filtered = store.publish_from_state(&cfg, &[a.clone(), b.clone()]).unwrap();
         assert_eq!(ids(&filtered), vec!["/mcp|p=public|v=2025-06-18"]);
+
+        // 1 -> 2 -> 1 stability: public profile scope never changes when staff is added or removed
+        cfg.manifest.allowed_mcp_profiles.clear();
+        let one_a = store.publish_from_state(&cfg, std::slice::from_ref(&a)).unwrap();
+        let two_ab = store.publish_from_state(&cfg, &[a.clone(), b]).unwrap();
+        let one_again = store.publish_from_state(&cfg, &[a]).unwrap();
+        let pub_scope = |m: &SignedPublisherManifest| {
+            m.manifest
+                .endpoints
+                .iter()
+                .find(|e| e.mcp.as_ref().unwrap().scope_key.contains("p=public"))
+                .unwrap()
+                .scope
+                .clone()
+        };
+        assert_eq!(pub_scope(&one_a), "POST https://api.example.com/mcp|p=public|v=2025-06-18");
+        assert_eq!(pub_scope(&one_a), pub_scope(&two_ab));
+        assert_eq!(pub_scope(&two_ab), pub_scope(&one_again));
     }
 
     #[test]

@@ -45,11 +45,17 @@ fn usage_text() -> &'static str {
      \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries\n\
      \x20 --keygen                    Generate a fresh Ed25519 keypair (JSON) for agent mandates\n\
      \x20 --verify-audit FILE         Verify an exported /audit JSON hash-chain offline\n\
-     \x20 --verify-manifest FILE      Verify a signed publisher manifest JSON offline against --jwks"
+     \x20 --verify-manifest FILE      Verify a signed publisher manifest JSON offline against --jwks\n\
+     \x20 -V, --version               Print guardkit version and exit"
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    if matches!(args.get(1).map(String::as_str), Some("-V" | "--version")) {
+        println!("guardkit {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
 
     // Subcommand: `guardkit init --preset <name> [--output PATH]`
     if args.get(1).map(String::as_str) == Some("init") {
@@ -130,8 +136,18 @@ fn main() {
         let mut it = args.into_iter().skip(2);
         while let Some(arg) = it.next() {
             match arg.as_str() {
-                "--logs" => logs_path = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
-                "--config" => cfg_path = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--logs" => {
+                    logs_path = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --logs requires a path");
+                        std::process::exit(2);
+                    }));
+                }
+                "--config" => {
+                    cfg_path = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --config requires a path");
+                        std::process::exit(2);
+                    }));
+                }
                 "--json" => as_json = true,
                 "-h" | "--help" => {
                     println!("Usage: guardkit replay-logs --logs <ndjson-or-traces.json> --config <candidate.json> [--json]");
@@ -182,14 +198,32 @@ fn main() {
         let mut it = args.into_iter().skip(2);
         while let Some(arg) = it.next() {
             match arg.as_str() {
-                "--logs" => logs_path = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
-                "--trace-id" => trace_id = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--logs" => {
+                    logs_path = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --logs requires a path");
+                        std::process::exit(2);
+                    }));
+                }
+                "--trace-id" => {
+                    trace_id = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --trace-id requires a value");
+                        std::process::exit(2);
+                    }));
+                }
                 "--only-flagged" => only_flagged = true,
                 "--limit" => {
-                    limit = it
-                        .next()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(10);
+                    let raw = it.next().unwrap_or_else(|| {
+                        eprintln!("error: --limit requires a positive integer");
+                        std::process::exit(2);
+                    });
+                    limit = raw
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| n >= 1)
+                        .unwrap_or_else(|| {
+                            eprintln!("error: invalid --limit '{raw}' (expected positive integer)");
+                            std::process::exit(2);
+                        });
                 }
                 "-h" | "--help" => {
                     println!("Usage: guardkit explain --logs <ndjson-or-traces.json> [--trace-id ID] [--only-flagged] [--limit N]");
@@ -249,13 +283,48 @@ fn main() {
         let mut it = args.into_iter().skip(2);
         while let Some(arg) = it.next() {
             match arg.as_str() {
-                "--listen" => d_listen = it.next().unwrap_or_else(|| std::process::exit(2)),
-                "--upstream" => d_upstream = it.next().unwrap_or_else(|| std::process::exit(2)),
-                "--config" => d_config = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
-                "--tls-cert" => d_tls_cert = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
-                "--tls-key" => d_tls_key = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
-                "--admin-listen" => d_admin = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
-                "--admin-token" => d_admin_token = Some(it.next().unwrap_or_else(|| std::process::exit(2))),
+                "--listen" => {
+                    d_listen = it.next().unwrap_or_else(|| {
+                        eprintln!("error: --listen requires a value");
+                        std::process::exit(2);
+                    });
+                }
+                "--upstream" => {
+                    d_upstream = it.next().unwrap_or_else(|| {
+                        eprintln!("error: --upstream requires a value");
+                        std::process::exit(2);
+                    });
+                }
+                "--config" => {
+                    d_config = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --config requires a path");
+                        std::process::exit(2);
+                    }));
+                }
+                "--tls-cert" => {
+                    d_tls_cert = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --tls-cert requires a path");
+                        std::process::exit(2);
+                    }));
+                }
+                "--tls-key" => {
+                    d_tls_key = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --tls-key requires a path");
+                        std::process::exit(2);
+                    }));
+                }
+                "--admin-listen" => {
+                    d_admin = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --admin-listen requires a value");
+                        std::process::exit(2);
+                    }));
+                }
+                "--admin-token" => {
+                    d_admin_token = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --admin-token requires a value");
+                        std::process::exit(2);
+                    }));
+                }
                 "--trust-proxy" => d_trust_proxy = true,
                 "-h" | "--help" => {
                     println!("Usage: guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR] [--admin-token TOK] [--tls-cert PEM --tls-key PEM] [--trust-proxy]");
@@ -459,6 +528,10 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "-V" | "--version" => {
+                println!("guardkit {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "-h" | "--help" => {
                 println!("{}", usage_text());
                 return;
@@ -625,12 +698,8 @@ fn main() {
     }
 
     if let Some(ref cfg) = core_cfg {
-        if let Err(e) = cfg.paywall.validate() {
-            eprintln!("error: invalid paywall configuration: {e}");
-            std::process::exit(2);
-        }
-        if let Err(e) = cfg.manifest.validate(&cfg.paywall) {
-            eprintln!("error: invalid manifest configuration: {e}");
+        if let Err(e) = cfg.validate() {
+            eprintln!("error: invalid configuration: {e}");
             std::process::exit(2);
         }
     }

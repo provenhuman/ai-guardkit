@@ -15,10 +15,12 @@ use guardkit_core::manifest::{
     ProfileCompleteness, SignedPublisherManifest, SignedVerifierObservation, VerifierObservation,
     McpManifestProfile, X402ManifestProfile,
 };
+use guardkit_core::mcp::McpCatalogContext;
 use guardkit_core::now_s;
 use guardkit_core::verifier::{
-    assemble_mcp_tools_list_pages, build_observation, evaluate_buyer_policy, parse_x402_challenge,
-    render_human_summary, BuyerApprovedState, BuyerPolicyCfg,
+    assemble_mcp_tools_list_pages, build_observation, canonical_mcp_target_scope,
+    evaluate_buyer_policy, parse_x402_challenge, render_human_summary, BuyerApprovedState,
+    BuyerPolicyCfg,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::header;
@@ -51,6 +53,7 @@ async fn fetch_limited(
     uri: Uri,
     method: &str,
     body_bytes: Option<Vec<u8>>,
+    mcp_protocol_version: Option<&str>,
 ) -> Result<(StatusCode, hyper::HeaderMap, Vec<u8>), String> {
     let mut rb = Request::builder().method(method).uri(uri.clone());
     if let Some(auth) = uri.authority() {
@@ -59,6 +62,11 @@ async fn fetch_limited(
     rb = rb.header(header::USER_AGENT, "ai-guardkit-verifier/0.5");
     if body_bytes.is_some() {
         rb = rb.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(ver) = mcp_protocol_version.map(str::trim).filter(|s| !s.is_empty()) {
+        if ver != "default" {
+            rb = rb.header("mcp-protocol-version", ver);
+        }
     }
     let req = rb
         .body(Full::new(Bytes::from(body_bytes.unwrap_or_default())))
@@ -103,6 +111,28 @@ pub async fn probe_endpoint_readonly(
     max_pages: usize,
     upstream_ca_pem: Option<&[u8]>,
 ) -> Result<LiveProbeResult, String> {
+    probe_endpoint_readonly_with_profile(
+        url,
+        origin_override,
+        probe_mcp,
+        max_pages,
+        upstream_ca_pem,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Probe an HTTP / x402 / MCP endpoint with optional explicit MCP access profile and protocol version.
+pub async fn probe_endpoint_readonly_with_profile(
+    url: &str,
+    origin_override: Option<&str>,
+    probe_mcp: bool,
+    max_pages: usize,
+    upstream_ca_pem: Option<&[u8]>,
+    mcp_profile: Option<&str>,
+    mcp_protocol_version: Option<&str>,
+) -> Result<LiveProbeResult, String> {
     let uri: Uri = url
         .parse()
         .map_err(|e| format!("invalid --url '{url}': {e}"))?;
@@ -112,9 +142,20 @@ pub async fn probe_endpoint_readonly(
     };
     let route = uri.path().to_string();
     let route_norm = if route.is_empty() { "/".to_string() } else { route };
-    let want_mcp = probe_mcp || route_norm.to_ascii_lowercase().contains("mcp");
-    let method_label = if want_mcp { "POST" } else { "GET" };
-    let scope = format!("{method_label} {origin}{route_norm}");
+    let want_mcp = probe_mcp
+        || mcp_profile.is_some()
+        || mcp_protocol_version.is_some()
+        || route_norm.to_ascii_lowercase().contains("mcp");
+    let mcp_scope_key = if want_mcp && (mcp_profile.is_some() || mcp_protocol_version.is_some()) {
+        McpCatalogContext::from_parts(&route_norm, mcp_profile, mcp_protocol_version).scope_key()
+    } else {
+        route_norm.clone()
+    };
+    let scope = if want_mcp {
+        canonical_mcp_target_scope(&origin, &route_norm, mcp_profile, mcp_protocol_version)
+    } else {
+        format!("GET {origin}{route_norm}")
+    };
 
     let connector = UpstreamConnector::new(Duration::from_secs(5), upstream_ca_pem)?;
     let client: Client<UpstreamConnector, Full<Bytes>> =
@@ -125,7 +166,7 @@ pub async fn probe_endpoint_readonly(
 
     // 1) Fetch optional publisher manifest & JWKS (read-only GET, tolerates 404)
     let manifest = match format!("{origin}/.well-known/guardkit-manifest.json").parse::<Uri>() {
-        Ok(m_uri) => match fetch_limited(&client, m_uri, "GET", None).await {
+        Ok(m_uri) => match fetch_limited(&client, m_uri, "GET", None, None).await {
             Ok((StatusCode::OK, _, bytes)) => {
                 match serde_json::from_slice::<SignedPublisherManifest>(&bytes) {
                     Ok(m) => Some(m),
@@ -152,7 +193,7 @@ pub async fn probe_endpoint_readonly(
     };
 
     let jwks = match format!("{origin}/.well-known/guardkit-manifest/jwks.json").parse::<Uri>() {
-        Ok(j_uri) => match fetch_limited(&client, j_uri, "GET", None).await {
+        Ok(j_uri) => match fetch_limited(&client, j_uri, "GET", None, None).await {
             Ok((StatusCode::OK, _, bytes)) => {
                 match serde_json::from_slice::<ManifestKeyDirectory>(&bytes) {
                     Ok(d) => Some(d),
@@ -179,7 +220,7 @@ pub async fn probe_endpoint_readonly(
     };
 
     // 2) Read-only x402 probe (GET on target URL; NEVER sends PAYMENT-SIGNATURE or Authorization)
-    let mut observed_x402 = match fetch_limited(&client, uri.clone(), "GET", None).await {
+    let mut observed_x402 = match fetch_limited(&client, uri.clone(), "GET", None, None).await {
         Ok((StatusCode::PAYMENT_REQUIRED, hdrs, bytes)) => {
             let pr_hdr = hdrs.get("payment-required").and_then(|v| v.to_str().ok());
             match parse_x402_challenge(pr_hdr, &bytes) {
@@ -241,7 +282,15 @@ pub async fn probe_endpoint_readonly(
                 }),
             };
             let body_bytes = serde_json::to_vec(&payload).unwrap_or_default();
-            match fetch_limited(&client, uri.clone(), "POST", Some(body_bytes)).await {
+            match fetch_limited(
+                &client,
+                uri.clone(),
+                "POST",
+                Some(body_bytes),
+                mcp_protocol_version,
+            )
+            .await
+            {
                 Ok((StatusCode::OK, _, bytes)) => {
                     completeness
                         .entry("x402".to_string())
@@ -317,8 +366,13 @@ pub async fn probe_endpoint_readonly(
             }
         }
 
+        let proto_list: Vec<String> = mcp_protocol_version
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
         let (mcp_prof, mcp_comp) =
-            assemble_mcp_tools_list_pages(&pages, &route_norm, &[], truncated);
+            assemble_mcp_tools_list_pages(&pages, &mcp_scope_key, &proto_list, truncated);
         completeness.insert("mcp".to_string(), mcp_comp);
         mcp_prof
     } else {
@@ -346,6 +400,7 @@ fn read_json_str(path: &str, label: &str) -> Result<String, String> {
 fn print_verify_usage() {
     println!(
         "Usage: guardkit verify [--url URL] [--origin URL] [--probe-mcp] [--max-pages N]\n\
+         \x20                      [--mcp-profile PROFILE] [--mcp-protocol-version VER] [--scope SCOPE]\n\
          \x20                      [--upstream-ca PEM]\n\
          \x20                      [--manifest FILE] [--jwks FILE]\n\
          \x20                      [--observation FILE ...] [--trusted-observer ID=PUBHEX ...]\n\
@@ -365,6 +420,9 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
     let mut origin: Option<String> = None;
     let mut probe_mcp = false;
     let mut max_pages: usize = 16;
+    let mut mcp_profile: Option<String> = None;
+    let mut mcp_protocol_version: Option<String> = None;
+    let mut scope_override: Option<String> = None;
     let mut upstream_ca: Option<String> = None;
     let mut manifest_path: Option<String> = None;
     let mut jwks_path: Option<String> = None;
@@ -385,16 +443,49 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--url" => url = it.next().cloned(),
-            "--origin" => origin = it.next().cloned(),
+            "--url" => {
+                let Some(v) = it.next() else {
+                    eprintln!("error: --url requires a value");
+                    return 2;
+                };
+                url = Some(v.clone());
+            }
+            "--origin" => {
+                let Some(v) = it.next() else {
+                    eprintln!("error: --origin requires a value");
+                    return 2;
+                };
+                origin = Some(v.clone());
+            }
             "--probe-mcp" => probe_mcp = true,
             "--max-pages" => {
-                if let Some(v) = it.next().and_then(|s| s.parse().ok()) {
+                if let Some(v) = it.next().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1) {
                     max_pages = v;
                 } else {
                     eprintln!("error: --max-pages expects a positive integer");
                     return 2;
                 }
+            }
+            "--mcp-profile" => {
+                let Some(v) = it.next().filter(|s| !s.trim().is_empty()) else {
+                    eprintln!("error: --mcp-profile requires a non-empty profile name");
+                    return 2;
+                };
+                mcp_profile = Some(v.clone());
+            }
+            "--mcp-protocol-version" => {
+                let Some(v) = it.next().filter(|s| !s.trim().is_empty()) else {
+                    eprintln!("error: --mcp-protocol-version requires a non-empty version string");
+                    return 2;
+                };
+                mcp_protocol_version = Some(v.clone());
+            }
+            "--scope" => {
+                let Some(v) = it.next().filter(|s| !s.trim().is_empty()) else {
+                    eprintln!("error: --scope requires a non-empty scope string");
+                    return 2;
+                };
+                scope_override = Some(v.clone());
             }
             "--upstream-ca" => upstream_ca = it.next().cloned(),
             "--manifest" => manifest_path = it.next().cloned(),
@@ -475,12 +566,14 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
                 return 2;
             }
         };
-        match rt.block_on(probe_endpoint_readonly(
+        match rt.block_on(probe_endpoint_readonly_with_profile(
             target_url,
             origin.as_deref(),
             probe_mcp,
             max_pages,
             ca_pem.as_deref(),
+            mcp_profile.as_deref(),
+            mcp_protocol_version.as_deref(),
         )) {
             Ok(res) => Some(res),
             Err(e) => {
@@ -563,9 +656,8 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
         None => None,
     };
 
-    let scope = live_res
-        .as_ref()
-        .map(|l| l.scope.clone())
+    let scope = scope_override
+        .or_else(|| live_res.as_ref().map(|l| l.scope.clone()))
         .or_else(|| observations.first().map(|o| o.observation.scope.clone()))
         .or_else(|| approved.as_ref().map(|a| a.scope.clone()))
         .or_else(|| {
@@ -622,6 +714,8 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
         allow_first_contact_go_small,
         require_unanimous_observers: true,
         trusted_observers,
+        mcp_profile,
+        mcp_protocol_version,
     };
 
     let mut report = evaluate_buyer_policy(

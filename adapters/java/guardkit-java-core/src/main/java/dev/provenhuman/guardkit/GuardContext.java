@@ -33,6 +33,8 @@ public final class GuardContext {
     private final int score;
     private final String action;
     private final String ja4;
+    private final String ja4h;
+    private final String h2fp;
     private final Boolean tlsBrowser;
     private final String proto;
     private final String agent;
@@ -54,6 +56,8 @@ public final class GuardContext {
                 ? "allow"
                 : b.action.trim().toLowerCase(Locale.ROOT);
         this.ja4 = b.ja4;
+        this.ja4h = b.ja4h;
+        this.h2fp = b.h2fp;
         this.tlsBrowser = b.tlsBrowser;
         this.proto = b.proto;
         this.agent = b.agent;
@@ -86,6 +90,14 @@ public final class GuardContext {
 
     public Optional<String> ja4() {
         return Optional.ofNullable(ja4);
+    }
+
+    public Optional<String> ja4h() {
+        return Optional.ofNullable(ja4h);
+    }
+
+    public Optional<String> h2fp() {
+        return Optional.ofNullable(h2fp);
     }
 
     public Optional<Boolean> tlsBrowser() {
@@ -300,6 +312,8 @@ public final class GuardContext {
         private int score;
         private String action = "allow";
         private String ja4;
+        private String ja4h;
+        private String h2fp;
         private Boolean tlsBrowser;
         private String proto;
         private String agent;
@@ -327,6 +341,16 @@ public final class GuardContext {
 
         public Builder ja4(String ja4) {
             this.ja4 = ja4;
+            return this;
+        }
+
+        public Builder ja4h(String ja4h) {
+            this.ja4h = ja4h;
+            return this;
+        }
+
+        public Builder h2fp(String h2fp) {
+            this.h2fp = h2fp;
             return this;
         }
 

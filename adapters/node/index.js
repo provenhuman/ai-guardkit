@@ -1,15 +1,18 @@
 'use strict';
 
+const crypto = require('node:crypto');
+
 /**
- * Thin zero-dependency Node.js adapters for GuardKit (Gap G4).
+ * Thin zero-dependency Node.js adapters for AI GuardKit.
  *
  * Supports:
- * - Behind `guardkit-proxy` (recommended): reads authoritative `X-Guard-*` headers.
+ * - Behind `guardkit-proxy` (recommended): reads authoritative `X-Guard-*` headers
+ *   (optionally verified via constant-time `originToken` matching `proxy.origin_token`).
  * - Standalone fallback (`trustProxy: false`): mirrors `guardkit-core` header scoring.
  *
  * Exports:
  * - parseGuardHeaders(headers, method, opts)
- * - inspectLocal(headers, method)
+ * - inspectLocal(headers, method, opts)
  * - expressMiddleware(opts)   -> Express / Connect middleware (attaches `req.guardkit`)
  * - fastifyHook(opts)         -> Fastify `onRequest` hook (attaches `request.guardkit`)
  */
@@ -24,6 +27,16 @@ const UA_PATTERNS = [
   'bot',
   'httpie',
   'wget/',
+  'sqlmap',
+  'nikto',
+  'nuclei',
+  'ffuf',
+  'feroxbuster',
+  'gobuster',
+  'dirsearch',
+  'wpscan',
+  'zgrab',
+  'httpx',
 ];
 
 function ciGet(headers, name) {
@@ -38,7 +51,24 @@ function ciGet(headers, name) {
   return undefined;
 }
 
-function inspectLocal(headers, method = 'GET') {
+function verifyOriginToken(headers, expected) {
+  const got = ciGet(headers, 'x-guard-origin-token');
+  if (typeof got !== 'string' || !expected) return false;
+  const a = Buffer.from(got, 'utf8');
+  const b = Buffer.from(String(expected), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isVerifiedAgentHeader(agent) {
+  if (typeof agent !== 'string') return false;
+  return (
+    (agent.startsWith('verified:') && agent.length > 'verified:'.length) ||
+    (agent.startsWith('web-bot-auth:') && agent.length > 'web-bot-auth:'.length)
+  );
+}
+
+function inspectLocal(headers, method = 'GET', { originVerified = false } = {}) {
   let score = 0;
   const ua = String(ciGet(headers, 'user-agent') || '').toLowerCase();
   if (UA_PATTERNS.some((p) => ua.includes(p))) score += 25;
@@ -58,18 +88,34 @@ function inspectLocal(headers, method = 'GET') {
     score,
     action,
     ja4: null,
+    ja4h: null,
+    h2fp: null,
     tlsBrowser: null,
     agent: null,
+    payment: null,
+    paymentStatus: null,
     proto: null,
     unknowns: ['tls_unterminated', 'js_unobserved', 'timing_insufficient'],
     shadow: false,
+    originVerified,
     isVerifiedAgent: false,
     source: 'local',
   };
 }
 
-function parseGuardHeaders(headers, method = 'GET', { trustProxy = true } = {}) {
-  if (trustProxy) {
+function parseGuardHeaders(
+  headers,
+  method = 'GET',
+  { trustProxy = true, originToken = null } = {}
+) {
+  let originVerified = false;
+  let canTrust = trustProxy;
+  if (originToken !== null && originToken !== undefined) {
+    originVerified = verifyOriginToken(headers, originToken);
+    if (!originVerified) canTrust = false;
+  }
+
+  if (canTrust) {
     const rawAction = ciGet(headers, 'x-guard-action');
     const rawScore = ciGet(headers, 'x-guard-score');
     if (rawAction !== undefined && rawScore !== undefined) {
@@ -87,25 +133,39 @@ function parseGuardHeaders(headers, method = 'GET', { trustProxy = true } = {}) 
         score,
         action: String(rawAction).trim().toLowerCase(),
         ja4: ciGet(headers, 'x-guard-ja4') || null,
+        ja4h: ciGet(headers, 'x-guard-ja4h') || null,
+        h2fp: ciGet(headers, 'x-guard-h2fp') || null,
         tlsBrowser: tlsRaw === undefined ? null : String(tlsRaw).toLowerCase() === 'true',
         agent,
+        payment: ciGet(headers, 'x-guard-payment') || null,
+        paymentStatus: ciGet(headers, 'x-guard-payment-status') || null,
         proto: ciGet(headers, 'x-guard-proto') || null,
         unknowns,
         shadow,
-        isVerifiedAgent: Boolean(agent && String(agent).startsWith('verified:')),
+        originVerified,
+        isVerifiedAgent: isVerifiedAgentHeader(agent),
         source: 'proxy',
       };
     }
   }
-  return inspectLocal(headers, method);
+  return inspectLocal(headers, method, { originVerified });
 }
 
-function expressMiddleware({ trustProxy = true, blockActions = ['block'], honorShadow = true } = {}) {
+function expressMiddleware({
+  trustProxy = true,
+  originToken = null,
+  blockActions = ['block'],
+  honorShadow = true,
+} = {}) {
   const blocked = new Set(blockActions);
   return function guardkitExpress(req, res, next) {
-    const ctx = parseGuardHeaders(req.headers, req.method, { trustProxy });
+    const ctx = parseGuardHeaders(req.headers, req.method, { trustProxy, originToken });
     req.guardkit = ctx;
-    if (blocked.has(ctx.action) && !(honorShadow && ctx.source === 'proxy' && ctx.shadow)) {
+    const tokenFailed = originToken !== null && originToken !== undefined && !ctx.originVerified;
+    if (
+      tokenFailed ||
+      (blocked.has(ctx.action) && !(honorShadow && ctx.source === 'proxy' && ctx.shadow))
+    ) {
       res.statusCode = 403;
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
@@ -116,12 +176,21 @@ function expressMiddleware({ trustProxy = true, blockActions = ['block'], honorS
   };
 }
 
-function fastifyHook({ trustProxy = true, blockActions = ['block'], honorShadow = true } = {}) {
+function fastifyHook({
+  trustProxy = true,
+  originToken = null,
+  blockActions = ['block'],
+  honorShadow = true,
+} = {}) {
   const blocked = new Set(blockActions);
   return async function guardkitFastifyOnRequest(request, reply) {
-    const ctx = parseGuardHeaders(request.headers, request.method, { trustProxy });
+    const ctx = parseGuardHeaders(request.headers, request.method, { trustProxy, originToken });
     request.guardkit = ctx;
-    if (blocked.has(ctx.action) && !(honorShadow && ctx.source === 'proxy' && ctx.shadow)) {
+    const tokenFailed = originToken !== null && originToken !== undefined && !ctx.originVerified;
+    if (
+      tokenFailed ||
+      (blocked.has(ctx.action) && !(honorShadow && ctx.source === 'proxy' && ctx.shadow))
+    ) {
       reply.code(403).type('text/plain; charset=utf-8').header('Cache-Control', 'no-store').send('Forbidden');
       return reply;
     }

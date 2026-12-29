@@ -120,6 +120,8 @@ public final class GuardHeaderParser {
                             .score(score)
                             .action(rawAction)
                             .ja4(singleSanitized(lookup, GuardHeaders.JA4))
+                            .ja4h(singleSanitized(lookup, GuardHeaders.JA4H))
+                            .h2fp(singleSanitized(lookup, GuardHeaders.H2FP))
                             .tlsBrowser(tlsBrowser)
                             .proto(singleSanitized(lookup, GuardHeaders.PROTO))
                             .agent(singleSanitized(lookup, GuardHeaders.AGENT))

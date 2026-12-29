@@ -173,6 +173,40 @@ class TestGuardKitPythonAdapters(unittest.TestCase):
 
         self.assertEqual(asyncio.run(run_asgi()), [200, 200, 403, 403])
 
+    def test_origin_token_fail_closed_and_extended_headers(self):
+        hdrs = {
+            "X-Guard-Origin-Token": "secret-tok",
+            "X-Guard-Score": "0",
+            "X-Guard-Action": "allow",
+            "X-Guard-JA4H": "ge11nn05enus_abc",
+            "X-Guard-H2FP": "h2_123456789abc",
+            "X-Guard-Agent": "web-bot-auth:crawler-a",
+            "X-Guard-Payment": "paid:0xabc",
+            "X-Guard-Payment-Status": "settled",
+        }
+        ctx = parse_guard_headers(hdrs, origin_token="secret-tok")
+        self.assertTrue(ctx.origin_verified)
+        self.assertEqual(ctx.source, "proxy")
+        self.assertTrue(ctx.is_verified_agent)
+        self.assertEqual(ctx.ja4h, "ge11nn05enus_abc")
+        self.assertEqual(ctx.h2fp, "h2_123456789abc")
+        self.assertEqual(ctx.payment_status, "settled")
+
+        bad = parse_guard_headers(
+            {**hdrs, "X-Guard-Origin-Token": "forged"},
+            origin_token="secret-tok",
+        )
+        self.assertFalse(bad.origin_verified)
+        self.assertEqual(bad.source, "local")
+        self.assertFalse(bad.is_verified_agent)
+
+        mw = GuardKitDjangoMiddleware(lambda req: (200, "ok"), origin_token="secret-tok")
+        self.assertEqual(mw(SimpleNamespace(method="GET", headers=hdrs)), (200, "ok"))
+        self.assertEqual(
+            mw(SimpleNamespace(method="GET", headers={"X-Guard-Action": "allow", "X-Guard-Score": "0"})),
+            (403, "Forbidden"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

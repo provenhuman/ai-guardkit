@@ -14,6 +14,8 @@ public final class GuardHeaders {
     public static final String ACTION = "X-Guard-Action";
     public static final String SCORE = "X-Guard-Score";
     public static final String JA4 = "X-Guard-JA4";
+    public static final String JA4H = "X-Guard-JA4H";
+    public static final String H2FP = "X-Guard-H2FP";
     public static final String TLS_BROWSER = "X-Guard-TLS-Browser";
     public static final String PROTO = "X-Guard-Proto";
     public static final String AGENT = "X-Guard-Agent";

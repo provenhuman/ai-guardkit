@@ -71,6 +71,8 @@ public final class CoreTestSuite {
         validHeaders.put("X-Guard-Action", "allow");
         validHeaders.put("X-Guard-Score", "12");
         validHeaders.put("X-Guard-JA4", "t13d1516h2_8daaf6152771_b186095e22b6");
+        validHeaders.put("X-Guard-JA4H", "ge11nn05enus_70f8fe92f623_000000000000_000000000000");
+        validHeaders.put("X-Guard-H2FP", "h2_fbd1beaae90a");
         validHeaders.put("X-Guard-TLS-Browser", "true");
         validHeaders.put("X-Guard-Proto", "h2");
         validHeaders.put("X-Guard-Mcp-Tool", "search_docs");
@@ -83,6 +85,8 @@ public final class CoreTestSuite {
         check(ctx.score() == 12, "score must parse");
         check("allow".equals(ctx.action()), "action must parse");
         check("t13d1516h2_8daaf6152771_b186095e22b6".equals(ctx.ja4().orElse(null)), "ja4 must parse");
+        check("ge11nn05enus_70f8fe92f623_000000000000_000000000000".equals(ctx.ja4h().orElse(null)), "ja4h must parse");
+        check("h2_fbd1beaae90a".equals(ctx.h2fp().orElse(null)), "h2fp must parse");
         check(Boolean.TRUE.equals(ctx.tlsBrowser().orElse(null)), "tlsBrowser must parse");
         check("h2".equals(ctx.proto().orElse(null)), "proto must parse");
         check("search_docs".equals(ctx.mcpTool().orElse(null)), "mcpTool must parse");

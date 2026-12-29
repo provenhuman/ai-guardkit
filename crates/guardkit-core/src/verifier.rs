@@ -20,7 +20,9 @@ use crate::manifest::{
     PublisherKey, SignedPublisherManifest, SignedVerifierObservation, VerifierObservation,
     X402ManifestProfile, VERIFIER_OBSERVATION_SCHEMA,
 };
-use crate::mcp::{hash_catalog_canonical, hash_tool_definition_v2, McpCatalogSnapshot};
+use crate::mcp::{
+    hash_catalog_canonical, hash_tool_definition_v2, McpCatalogContext, McpCatalogSnapshot,
+};
 use crate::paywall::canonical_x402_network;
 use crate::web_bot_auth::{base64_std_decode, base64url_decode};
 
@@ -74,6 +76,13 @@ pub struct BuyerPolicyCfg {
     pub require_unanimous_observers: bool,
     /// Trusted independent observers mapped as `observer_id -> ed25519_public_key_hex`.
     pub trusted_observers: BTreeMap<String, String>,
+    /// Optional explicit MCP access profile selector (e.g. `"public"`, `"staff"`) for disambiguating
+    /// routes that publish multiple scoped MCP catalogs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_profile: Option<String>,
+    /// Optional explicit MCP protocol version selector (e.g. `"2025-06-18"`, `"default"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_protocol_version: Option<String>,
 }
 
 impl Default for BuyerPolicyCfg {
@@ -86,8 +95,133 @@ impl Default for BuyerPolicyCfg {
             allow_first_contact_go_small: false,
             require_unanimous_observers: true,
             trusted_observers: BTreeMap::new(),
+            mcp_profile: None,
+            mcp_protocol_version: None,
         }
     }
+}
+
+/// Build the canonical MCP target `scope` string matching `ManifestEndpointEntry.scope`.
+/// Plain routes without explicit profile/version stay `POST {origin}{route}` for compatibility.
+pub fn canonical_mcp_target_scope(
+    origin: &str,
+    route: &str,
+    mcp_profile: Option<&str>,
+    mcp_protocol_version: Option<&str>,
+) -> String {
+    let ctx = McpCatalogContext::from_parts(route, mcp_profile, mcp_protocol_version);
+    format!("POST {origin}{}", ctx.scope_key())
+}
+
+fn parse_mcp_scope_key_tags(scope_key: &str) -> (&str, &str, &str) {
+    let mut parts = scope_key.split('|');
+    let route = parts.next().unwrap_or(scope_key);
+    let mut profile = "public";
+    let mut version = "default";
+    for seg in parts {
+        if let Some(p) = seg.strip_prefix("p=") {
+            profile = p;
+        } else if let Some(v) = seg.strip_prefix("v=") {
+            version = v;
+        }
+    }
+    (route, profile, version)
+}
+
+enum ManifestEndpointLookup<'a> {
+    Matched(&'a crate::manifest::ManifestEndpointEntry),
+    NotDeclared,
+    Ambiguous(Vec<String>),
+    ProfileScopeMismatch {
+        approved_scope_key: String,
+        manifest_scope_key: String,
+    },
+}
+
+fn resolve_manifest_endpoint<'a>(
+    manifest: &'a SignedPublisherManifest,
+    scope: &str,
+    policy: &BuyerPolicyCfg,
+    approved_mcp_scope_key: Option<&str>,
+) -> ManifestEndpointLookup<'a> {
+    let req_profile = policy
+        .mcp_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_ver = policy
+        .mcp_protocol_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let check_approved = |ep: &'a crate::manifest::ManifestEndpointEntry| {
+        if let (Some(ak), Some(ref mp)) = (approved_mcp_scope_key, &ep.mcp) {
+            if mp.scope_key != ak {
+                return ManifestEndpointLookup::ProfileScopeMismatch {
+                    approved_scope_key: ak.to_string(),
+                    manifest_scope_key: mp.scope_key.clone(),
+                };
+            }
+        }
+        ManifestEndpointLookup::Matched(ep)
+    };
+
+    if req_profile.is_some() || req_ver.is_some() {
+        let base_scope = scope.split('|').next().unwrap_or(scope);
+        let mut matches: Vec<&crate::manifest::ManifestEndpointEntry> = manifest
+            .manifest
+            .endpoints
+            .iter()
+            .filter(|e| {
+                let route_scope = format!("{} {}{}", e.method, manifest.manifest.origin, e.route);
+                if e.scope != scope && route_scope != base_scope {
+                    return false;
+                }
+                let Some(ref mp) = e.mcp else {
+                    return false;
+                };
+                let (_, p, v) = parse_mcp_scope_key_tags(&mp.scope_key);
+                req_profile.is_none_or(|rp| rp == p) && req_ver.is_none_or(|rv| rv == v)
+            })
+            .collect();
+        return match matches.len() {
+            0 => ManifestEndpointLookup::NotDeclared,
+            1 => check_approved(matches.remove(0)),
+            _ => {
+                let mut scopes: Vec<String> = matches.iter().map(|e| e.scope.clone()).collect();
+                scopes.sort();
+                ManifestEndpointLookup::Ambiguous(scopes)
+            }
+        };
+    }
+
+    if let Some(ep) = manifest.manifest.endpoints.iter().find(|e| e.scope == scope) {
+        return check_approved(ep);
+    }
+
+    if !scope.contains('|') {
+        let mut route_matches: Vec<&crate::manifest::ManifestEndpointEntry> = manifest
+            .manifest
+            .endpoints
+            .iter()
+            .filter(|e| {
+                format!("{} {}{}", e.method, manifest.manifest.origin, e.route) == scope
+            })
+            .collect();
+        return match route_matches.len() {
+            0 => ManifestEndpointLookup::NotDeclared,
+            1 => check_approved(route_matches.remove(0)),
+            _ => {
+                let mut scopes: Vec<String> =
+                    route_matches.iter().map(|e| e.scope.clone()).collect();
+                scopes.sort();
+                ManifestEndpointLookup::Ambiguous(scopes)
+            }
+        };
+    }
+
+    ManifestEndpointLookup::NotDeclared
 }
 
 /// Local buyer-approved baseline state (stored strictly on the buyer side).
@@ -569,9 +703,30 @@ pub fn build_observation(
         });
     }
 
-    // 2) Compare against verified publisher manifest (when present, strictly matching scope)
+    // 2) Compare against verified publisher manifest (exact match or unique route match; never guess)
     if let Some(pm) = publisher_manifest {
-        if let Some(ep) = pm.manifest.endpoints.iter().find(|e| e.scope == scope) {
+        let ep_opt = pm
+            .manifest
+            .endpoints
+            .iter()
+            .find(|e| e.scope == scope)
+            .or_else(|| {
+                if scope.contains('|') {
+                    return None;
+                }
+                let matches: Vec<_> = pm
+                    .manifest
+                    .endpoints
+                    .iter()
+                    .filter(|e| format!("{} {}{}", e.method, pm.manifest.origin, e.route) == scope)
+                    .collect();
+                if matches.len() == 1 {
+                    Some(matches[0])
+                } else {
+                    None
+                }
+            });
+        if let Some(ep) = ep_opt {
             if let (Some(mx), Some(ox)) = (&ep.x402, &observed_x402) {
                 if mx.challenge_sha256 != ox.challenge_sha256 {
                     events.push(ObservationEvent {
@@ -999,75 +1154,119 @@ pub fn evaluate_buyer_policy(
     // 5) Check against publisher manifest & buyer approved baseline
     if let Some(subject) = subject_opt {
         if let Some(m) = manifest_valid_ref {
-            if let Some(ep) = m.manifest.endpoints.iter().find(|e| e.scope == scope) {
-                if let Some(ref mx) = ep.x402 {
-                    if let Some(ref ox) = subject.observed_x402 {
-                        if mx.pay_to_sha256 != ox.pay_to_sha256 || mx.challenge_sha256 != ox.challenge_sha256 {
-                            hard_stop = true;
-                            reasons.push("live/observed x402 terms do not match verified publisher manifest".to_string());
-                            if !events.iter().any(|e| {
-                                e.code == ObservationEventCode::ManifestMismatch && e.field_or_tool == "x402"
-                            }) {
-                                events.push(ObservationEvent {
-                                    code: ObservationEventCode::ManifestMismatch,
-                                    scope: scope.to_string(),
-                                    field_or_tool: "x402".to_string(),
-                                    compared_to: ComparisonBase::PublisherManifest,
-                                    before: Some(mx.challenge_sha256.clone()),
-                                    after: Some(ox.challenge_sha256.clone()),
-                                    first_seen_at: Some(evaluated_at.clone()),
-                                });
+            let approved_mcp_key = buyer_approved
+                .filter(|_| approved_scope_ok)
+                .and_then(|a| a.mcp.as_ref())
+                .map(|mp| mp.scope_key.as_str());
+            match resolve_manifest_endpoint(m, scope, policy, approved_mcp_key) {
+                ManifestEndpointLookup::Matched(ep) => {
+                    if let Some(ref mx) = ep.x402 {
+                        if let Some(ref ox) = subject.observed_x402 {
+                            if mx.pay_to_sha256 != ox.pay_to_sha256 || mx.challenge_sha256 != ox.challenge_sha256 {
+                                hard_stop = true;
+                                reasons.push("live/observed x402 terms do not match verified publisher manifest".to_string());
+                                if !events.iter().any(|e| {
+                                    e.code == ObservationEventCode::ManifestMismatch && e.field_or_tool == "x402"
+                                }) {
+                                    events.push(ObservationEvent {
+                                        code: ObservationEventCode::ManifestMismatch,
+                                        scope: scope.to_string(),
+                                        field_or_tool: "x402".to_string(),
+                                        compared_to: ComparisonBase::PublisherManifest,
+                                        before: Some(mx.challenge_sha256.clone()),
+                                        after: Some(ox.challenge_sha256.clone()),
+                                        first_seen_at: Some(evaluated_at.clone()),
+                                    });
+                                }
+                            }
+                        } else {
+                            match completeness.get("x402").copied().unwrap_or(ProfileCompleteness::Unavailable) {
+                                ProfileCompleteness::Unavailable => {
+                                    needs_retry = true;
+                                    reasons.push("expected x402 profile declared in manifest is unavailable".to_string());
+                                }
+                                _ => {
+                                    needs_review = true;
+                                    reasons.push("expected x402 profile declared in manifest was not observed".to_string());
+                                }
                             }
                         }
-                    } else {
-                        match completeness.get("x402").copied().unwrap_or(ProfileCompleteness::Unavailable) {
-                            ProfileCompleteness::Unavailable => {
-                                needs_retry = true;
-                                reasons.push("expected x402 profile declared in manifest is unavailable".to_string());
+                    }
+                    if let Some(ref mm) = ep.mcp {
+                        let comp = completeness.get("mcp").copied().unwrap_or(ProfileCompleteness::Unavailable);
+                        if let Some(ref om) = subject.observed_mcp {
+                            if comp == ProfileCompleteness::Complete && mm.catalog_sha256 != om.catalog_sha256 {
+                                hard_stop = true;
+                                reasons.push("live/observed MCP catalog does not match verified publisher manifest".to_string());
                             }
-                            _ => {
-                                needs_review = true;
-                                reasons.push("expected x402 profile declared in manifest was not observed".to_string());
+                        } else {
+                            match comp {
+                                ProfileCompleteness::Unavailable => {
+                                    needs_retry = true;
+                                    reasons.push("expected MCP catalog declared in manifest is unavailable".to_string());
+                                }
+                                ProfileCompleteness::Incomplete => {
+                                    needs_review = true;
+                                    reasons.push("MCP catalog scan is incomplete".to_string());
+                                }
+                                _ => {
+                                    needs_review = true;
+                                    reasons.push("expected MCP catalog declared in manifest was not observed".to_string());
+                                }
                             }
                         }
                     }
                 }
-                if let Some(ref mm) = ep.mcp {
-                    let comp = completeness.get("mcp").copied().unwrap_or(ProfileCompleteness::Unavailable);
-                    if let Some(ref om) = subject.observed_mcp {
-                        if comp == ProfileCompleteness::Complete && mm.catalog_sha256 != om.catalog_sha256 {
-                            hard_stop = true;
-                            reasons.push("live/observed MCP catalog does not match verified publisher manifest".to_string());
-                        }
-                    } else {
-                        match comp {
-                            ProfileCompleteness::Unavailable => {
-                                needs_retry = true;
-                                reasons.push("expected MCP catalog declared in manifest is unavailable".to_string());
-                            }
-                            ProfileCompleteness::Incomplete => {
-                                needs_review = true;
-                                reasons.push("MCP catalog scan is incomplete".to_string());
-                            }
-                            _ => {
-                                needs_review = true;
-                                reasons.push("expected MCP catalog declared in manifest was not observed".to_string());
-                            }
-                        }
+                ManifestEndpointLookup::Ambiguous(scopes) => {
+                    hard_stop = true;
+                    let joined = scopes.join(", ");
+                    reasons.push(format!(
+                        "multiple MCP profiles declared for '{scope}' ({joined}); specify --mcp-profile / --mcp-protocol-version or a full scoped target"
+                    ));
+                    events.push(ObservationEvent {
+                        code: ObservationEventCode::Incomparable,
+                        scope: scope.to_string(),
+                        field_or_tool: "manifest.endpoints".to_string(),
+                        compared_to: ComparisonBase::PublisherManifest,
+                        before: Some(scope.to_string()),
+                        after: Some(joined),
+                        first_seen_at: Some(evaluated_at.clone()),
+                    });
+                }
+                ManifestEndpointLookup::ProfileScopeMismatch {
+                    approved_scope_key,
+                    manifest_scope_key,
+                } => {
+                    hard_stop = true;
+                    reasons.push(
+                        "approved MCP profile scope does not match selected manifest profile"
+                            .to_string(),
+                    );
+                    events.push(ObservationEvent {
+                        code: ObservationEventCode::Incomparable,
+                        scope: scope.to_string(),
+                        field_or_tool: "mcp.scope_key".to_string(),
+                        compared_to: ComparisonBase::BuyerApproved,
+                        before: Some(approved_scope_key),
+                        after: Some(manifest_scope_key),
+                        first_seen_at: Some(evaluated_at.clone()),
+                    });
+                }
+                ManifestEndpointLookup::NotDeclared => {
+                    if scope != "unknown" {
+                        hard_stop = true;
+                        reasons.push(format!("scope '{scope}' is not declared in verified publisher manifest"));
+                        events.push(ObservationEvent {
+                            code: ObservationEventCode::ManifestMismatch,
+                            scope: scope.to_string(),
+                            field_or_tool: "manifest.endpoints".to_string(),
+                            compared_to: ComparisonBase::PublisherManifest,
+                            before: Some(scope.to_string()),
+                            after: Some("missing_endpoint".to_string()),
+                            first_seen_at: Some(evaluated_at.clone()),
+                        });
                     }
                 }
-            } else if scope != "unknown" {
-                hard_stop = true;
-                reasons.push(format!("scope '{scope}' is not declared in verified publisher manifest"));
-                events.push(ObservationEvent {
-                    code: ObservationEventCode::ManifestMismatch,
-                    scope: scope.to_string(),
-                    field_or_tool: "manifest.endpoints".to_string(),
-                    compared_to: ComparisonBase::PublisherManifest,
-                    before: Some(scope.to_string()),
-                    after: Some("missing_endpoint".to_string()),
-                    first_seen_at: Some(evaluated_at.clone()),
-                });
             }
         }
 
@@ -1118,30 +1317,53 @@ pub fn evaluate_buyer_policy(
                 if let Some(ref am) = approved.mcp {
                     let comp = completeness.get("mcp").copied().unwrap_or(ProfileCompleteness::Unavailable);
                     if let Some(ref om) = subject.observed_mcp {
-                        compared_any = true;
-                        let m_diffs = diff_mcp_profiles(
-                            scope,
-                            ComparisonBase::BuyerApproved,
-                            am,
-                            om,
-                            comp,
-                            Some(&subject.checked_at),
-                        );
-                        for d in m_diffs {
-                            match d.code {
-                                ObservationEventCode::ToolDefinitionChanged
-                                | ObservationEventCode::ToolAdded
-                                | ObservationEventCode::ToolRemoved => {
-                                    needs_review = true;
-                                    reasons.push(format!("MCP tool change ({}): {}", d.code.as_str(), d.field_or_tool));
+                        let (_, ap, av) = parse_mcp_scope_key_tags(&am.scope_key);
+                        let (_, op, ov) = parse_mcp_scope_key_tags(&om.scope_key);
+                        let explicit_profile_conflict = am.scope_key != om.scope_key
+                            && ((am.scope_key.contains('|') && om.scope_key.contains('|'))
+                                || ap != op
+                                || (av != "default" && ov != "default" && av != ov));
+                        if explicit_profile_conflict {
+                            hard_stop = true;
+                            reasons.push(
+                                "observed MCP profile scope does not match approved MCP profile"
+                                    .to_string(),
+                            );
+                            events.push(ObservationEvent {
+                                code: ObservationEventCode::Incomparable,
+                                scope: scope.to_string(),
+                                field_or_tool: "mcp.scope_key".to_string(),
+                                compared_to: ComparisonBase::BuyerApproved,
+                                before: Some(am.scope_key.clone()),
+                                after: Some(om.scope_key.clone()),
+                                first_seen_at: Some(evaluated_at.clone()),
+                            });
+                        } else {
+                            compared_any = true;
+                            let m_diffs = diff_mcp_profiles(
+                                scope,
+                                ComparisonBase::BuyerApproved,
+                                am,
+                                om,
+                                comp,
+                                Some(&subject.checked_at),
+                            );
+                            for d in m_diffs {
+                                match d.code {
+                                    ObservationEventCode::ToolDefinitionChanged
+                                    | ObservationEventCode::ToolAdded
+                                    | ObservationEventCode::ToolRemoved => {
+                                        needs_review = true;
+                                        reasons.push(format!("MCP tool change ({}): {}", d.code.as_str(), d.field_or_tool));
+                                    }
+                                    ObservationEventCode::CatalogIncomplete if policy.require_complete_mcp => {
+                                        needs_review = true;
+                                        reasons.push("MCP catalog scan is incomplete".to_string());
+                                    }
+                                    _ => {}
                                 }
-                                ObservationEventCode::CatalogIncomplete if policy.require_complete_mcp => {
-                                    needs_review = true;
-                                    reasons.push("MCP catalog scan is incomplete".to_string());
-                                }
-                                _ => {}
+                                events.push(d);
                             }
-                            events.push(d);
                         }
                     } else {
                         match comp {
@@ -1315,6 +1537,12 @@ fn localize_reason_ru(reason: &str) -> String {
         }
         "live/observed MCP catalog does not match verified publisher manifest" => {
             "Фактический каталог MCP не совпадает с проверенным манифестом издателя".to_string()
+        }
+        "approved MCP profile scope does not match selected manifest profile" => {
+            "Одобренный профиль MCP не совпадает с выбранным профилем манифеста".to_string()
+        }
+        "observed MCP profile scope does not match approved MCP profile" => {
+            "Обнаруженный профиль MCP не совпадает с одобренным профилем MCP".to_string()
         }
         other => other.to_string(),
     }
@@ -1938,5 +2166,236 @@ mod tests {
         );
         assert!(p_empty.is_some());
         assert_eq!(c_empty, ProfileCompleteness::Complete);
+    }
+
+    #[test]
+    fn mcp_profile_identity_disambiguation_and_no_approval_transfer() {
+        let now = 1_767_005_000u64;
+        let pub_sk = parse_signing_key_hex(&"11".repeat(32)).unwrap();
+        let pub_pk = publisher_key_from_signing(&pub_sk, Some("pk-1"), KeyStatus::Active, now - 10);
+        let mk_mcp = |scope_key: &str, tool_name: &str| {
+            let mut tools = BTreeMap::new();
+            tools.insert(tool_name.to_string(), "b".repeat(64));
+            let snap = crate::mcp::McpCatalogSnapshot {
+                schema_version: 2,
+                version: 1,
+                catalog_sha256: crate::mcp::hash_catalog_canonical(&tools),
+                tools_v1: BTreeMap::new(),
+                tools_v2: tools,
+                observed_s: now,
+            };
+            build_mcp_profile(scope_key, &snap, &["2025-06-18".into()])
+        };
+        let pub_prof = mk_mcp("/mcp|p=public|v=2025-06-18", "public_search");
+        let staff_prof = mk_mcp("/mcp|p=staff|v=2025-06-18", "staff_search");
+
+        let mk_manifest = |rev: u64, profiles: Vec<&McpManifestProfile>| {
+            sign_publisher_manifest(
+                PublisherManifest {
+                    schema: PUBLISHER_MANIFEST_SCHEMA.into(),
+                    origin: "https://api.example.com".into(),
+                    revision: rev,
+                    updated_at: format_rfc3339_utc(now),
+                    updated_s: now,
+                    profiles: vec!["mcp".into()],
+                    prev_manifest_digest: None,
+                    endpoints: profiles
+                        .into_iter()
+                        .map(|mp| ManifestEndpointEntry {
+                            scope: format!("POST https://api.example.com{}", mp.scope_key),
+                            method: "POST".into(),
+                            route: "/mcp".into(),
+                            profiles: vec!["mcp".into()],
+                            x402: None,
+                            mcp: Some(mp.clone()),
+                        })
+                        .collect(),
+                },
+                &pub_sk,
+                "pk-1",
+            )
+        };
+
+        let m_one = mk_manifest(1, vec![&pub_prof]);
+        let m_two = mk_manifest(2, vec![&pub_prof, &staff_prof]);
+        let m_staff_only = mk_manifest(3, vec![&staff_prof]);
+
+        // 1) Explicit scoped target & selector stays Allow across 1 -> 2 -> 1
+        let pub_scope = canonical_mcp_target_scope(
+            "https://api.example.com",
+            "/mcp",
+            Some("public"),
+            Some("2025-06-18"),
+        );
+        assert_eq!(pub_scope, "POST https://api.example.com/mcp|p=public|v=2025-06-18");
+        let approved_pub = BuyerApprovedState {
+            scope: pub_scope.clone(),
+            approved_at: format_rfc3339_utc(now),
+            approved_s: now,
+            manifest_revision: None,
+            manifest_digest: None,
+            x402: None,
+            mcp: Some(pub_prof.clone()),
+        };
+        let obs_one = build_observation(
+            "local",
+            "local",
+            &pub_scope,
+            now,
+            None,
+            Some(pub_prof.clone()),
+            BTreeMap::from([("mcp".into(), ProfileCompleteness::Complete)]),
+            Some(&m_one),
+            None,
+        );
+        let obs_two = build_observation(
+            "local",
+            "local",
+            &pub_scope,
+            now,
+            None,
+            Some(pub_prof.clone()),
+            BTreeMap::from([("mcp".into(), ProfileCompleteness::Complete)]),
+            Some(&m_two),
+            None,
+        );
+        let pol_pub = BuyerPolicyCfg {
+            mcp_profile: Some("public".into()),
+            mcp_protocol_version: Some("2025-06-18".into()),
+            ..BuyerPolicyCfg::default()
+        };
+        assert_eq!(
+            evaluate_buyer_policy(
+                &pub_scope,
+                now,
+                &pol_pub,
+                Some(&m_one),
+                Some(std::slice::from_ref(&pub_pk)),
+                Some("https://api.example.com"),
+                &[],
+                Some(&obs_one),
+                Some(&approved_pub),
+            )
+            .decision,
+            BuyerDecision::Allow
+        );
+        assert_eq!(
+            evaluate_buyer_policy(
+                &pub_scope,
+                now,
+                &pol_pub,
+                Some(&m_two),
+                Some(std::slice::from_ref(&pub_pk)),
+                Some("https://api.example.com"),
+                &[],
+                Some(&obs_two),
+                Some(&approved_pub),
+            )
+            .decision,
+            BuyerDecision::Allow
+        );
+
+        // 2) Plain route scope: 1 profile -> Allow (legacy compat), 2 profiles -> Stop (Ambiguous, NOT "not declared")
+        let plain_scope = "POST https://api.example.com/mcp";
+        let approved_plain = BuyerApprovedState {
+            scope: plain_scope.into(),
+            ..approved_pub.clone()
+        };
+        let obs_plain = build_observation(
+            "local",
+            "local",
+            plain_scope,
+            now,
+            None,
+            Some(pub_prof.clone()),
+            BTreeMap::from([("mcp".into(), ProfileCompleteness::Complete)]),
+            Some(&m_one),
+            None,
+        );
+        assert_eq!(
+            evaluate_buyer_policy(
+                plain_scope,
+                now,
+                &BuyerPolicyCfg::default(),
+                Some(&m_one),
+                Some(std::slice::from_ref(&pub_pk)),
+                Some("https://api.example.com"),
+                &[],
+                Some(&obs_plain),
+                Some(&approved_plain),
+            )
+            .decision,
+            BuyerDecision::Allow
+        );
+        let obs_plain_two = build_observation(
+            "local",
+            "local",
+            plain_scope,
+            now,
+            None,
+            Some(pub_prof),
+            BTreeMap::from([("mcp".into(), ProfileCompleteness::Complete)]),
+            Some(&m_two),
+            None,
+        );
+        let r_ambig = evaluate_buyer_policy(
+            plain_scope,
+            now,
+            &BuyerPolicyCfg::default(),
+            Some(&m_two),
+            Some(std::slice::from_ref(&pub_pk)),
+            Some("https://api.example.com"),
+            &[],
+            Some(&obs_plain_two),
+            Some(&approved_plain),
+        );
+        assert_eq!(r_ambig.decision, BuyerDecision::Stop);
+        assert!(r_ambig.events.iter().any(|e| e.code == ObservationEventCode::Incomparable));
+        assert!(r_ambig.reasons.iter().all(|s| !s.contains("not declared")));
+
+        // 3) Missing requested profile -> Stop (ManifestMismatch)
+        let pol_missing = BuyerPolicyCfg {
+            mcp_profile: Some("admin".into()),
+            ..BuyerPolicyCfg::default()
+        };
+        let r_miss = evaluate_buyer_policy(
+            plain_scope,
+            now,
+            &pol_missing,
+            Some(&m_two),
+            Some(std::slice::from_ref(&pub_pk)),
+            Some("https://api.example.com"),
+            &[],
+            Some(&obs_plain_two),
+            Some(&approved_plain),
+        );
+        assert_eq!(r_miss.decision, BuyerDecision::Stop);
+        assert!(r_miss.events.iter().any(|e| e.code == ObservationEventCode::ManifestMismatch));
+
+        // 4) Approval on public must NEVER transfer to staff (even when staff is the sole profile)
+        let obs_staff = build_observation(
+            "local",
+            "local",
+            plain_scope,
+            now,
+            None,
+            Some(staff_prof),
+            BTreeMap::from([("mcp".into(), ProfileCompleteness::Complete)]),
+            Some(&m_staff_only),
+            None,
+        );
+        let r_transfer = evaluate_buyer_policy(
+            plain_scope,
+            now,
+            &BuyerPolicyCfg::default(),
+            Some(&m_staff_only),
+            Some(&[pub_pk]),
+            Some("https://api.example.com"),
+            &[],
+            Some(&obs_staff),
+            Some(&approved_plain),
+        );
+        assert_eq!(r_transfer.decision, BuyerDecision::Stop);
+        assert!(r_transfer.events.iter().any(|e| e.code == ObservationEventCode::Incomparable));
     }
 }

@@ -362,10 +362,14 @@ Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]
                        [--tls-cert PEM --tls-key PEM] [--trust-proxy]
        guardkit replay-logs --logs PATH --config PATH [--json]
        guardkit explain --logs PATH [--trace-id ID] [--only-flagged] [--limit N]
+       guardkit verify [--url URL] [--mcp-profile PROFILE] [--mcp-protocol-version VER]
+                       [--manifest FILE --jwks FILE] [--observation FILE ...] [--approved FILE] [--json]
        guardkit --decode-watermark TEXT [--config PATH]
        guardkit --decode-watermark-file PATH [--config PATH]
        guardkit --keygen
        guardkit --verify-audit FILE
+       guardkit --verify-manifest FILE --jwks FILE [--origin URL]
+       guardkit -V, --version
 ```
 
 **Upstream & response telemetry headers** (client-supplied `X-Guard-*` headers are stripped on ingress across both HTTP and MCP routes so clients cannot spoof them; paths are canonically normalized before routing and forwarding):
@@ -454,6 +458,7 @@ Full milestone history and architecture decisions are tracked in [ROADMAP.md](RO
 - [x] **JA4H, Memory-Hard PoW & Signed Threat Feeds:** FoxIO `JA4H` header-order fingerprinting, TLS/session-bound memory-hard PoW (`pow_memory_kib` + `pow_bind_tls`), Ed25519-signed hot-reloadable Threat Feeds (`POST /feed`), and `lab/eval_suite.py` adversarial/benign evaluation harness
 - [x] **Versioned Protocols, Policy-as-Data & Operator Tuning Loop:** explicit MCP (`2025-03-26`..`2026-07-28`) & RFC 9421 WBA revision adapters with official conformance test vectors, declarative `"policies"` rule engine (`policy_dsl.rs`), `guardkit replay-logs` & `guardkit explain`, rolling-window `fp_guard` circuit-breaker (`auto_shadow`), and optional zero-dep `--features ml-classifier` + `tools/train_classifier.py`
 - [x] **v0.4.1 Reliability & Hardening:** strict MCP JSON/SSE payment boundary, durable `settlement_pending` journal & staged topup isolation, atomic prepaid credit reservations, linked multi-page v2 MCP catalog pinning with admin lifecycle (`GET /mcp/catalogs`, `POST /mcp/pins`), safe single-writer Redis credit sync, fail-closed `threat_feed.path` reload, OTLP batch accounting & multi-batch shutdown drain, `guardkit-axum` Tower `poll_ready` & `enforce_in_shadow` parity, unified LLM `X-Guard-*` headers, Python/Node shadow parity, Spring MDC save/restore, and hardened Helm/`lab/` configs
+- [x] **v0.4.2–v0.5.3 Verified Manifests, Pre-Pay Verifier & Stabilization:** Redis Lua atomic credit ledger (`store.redis_atomic_credits`), HTTP/2 `h2fp` fingerprinting, 7 fuzz targets + deterministic parser smoke suite, pre-decision shadow feature export, Ed25519-signed Publisher Verified Manifests & Verifier Observations (`guardkit verify`), stable MCP profile identities with explicit `--mcp-profile` / `--mcp-protocol-version` selection, unified `Config::validate()`, `-V`/`--version`, `doctor` completeness, and Python/Node/Java adapter `origin_token`/`JA4H`/`H2FP` parity
 
 ---
 

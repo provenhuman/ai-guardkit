@@ -1,8 +1,9 @@
-"""Thin zero-dependency Python adapters for GuardKit (Gap G4).
+"""Thin zero-dependency Python adapters for AI GuardKit.
 
 Works in two modes:
 1. Behind `guardkit-proxy` (recommended): reads authoritative `X-Guard-*` headers
-   set by the Rust TLS/JA4 proxy (`trust_proxy=True`).
+   set by the Rust TLS/JA4 proxy (`trust_proxy=True`, optionally verified with
+   `origin_token` matching `proxy.origin_token` via constant-time compare).
 2. Standalone fallback (`trust_proxy=False`): runs lightweight local header scoring
    mirroring `guardkit-core` defaults.
 
@@ -14,6 +15,7 @@ Includes ready-to-use middleware for:
 
 from __future__ import annotations
 
+import hmac
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -27,6 +29,16 @@ UA_PATTERNS = (
     "bot",
     "httpie",
     "wget/",
+    "sqlmap",
+    "nikto",
+    "nuclei",
+    "ffuf",
+    "feroxbuster",
+    "gobuster",
+    "dirsearch",
+    "wpscan",
+    "zgrab",
+    "httpx",
 )
 
 
@@ -35,16 +47,28 @@ class GuardContext:
     score: int
     action: str
     ja4: str | None = None
+    ja4h: str | None = None
+    h2fp: str | None = None
     tls_browser: bool | None = None
     agent: str | None = None
+    payment: str | None = None
+    payment_status: str | None = None
     proto: str | None = None
     unknowns: tuple[str, ...] = ()
     shadow: bool = False
+    origin_verified: bool = False
     source: str = "proxy"
 
     @property
     def is_verified_agent(self) -> bool:
-        return bool(self.agent and self.agent.startswith("verified:"))
+        if self.source != "proxy" or not self.agent:
+            return False
+        return (
+            self.agent.startswith("verified:") and len(self.agent) > len("verified:")
+        ) or (
+            self.agent.startswith("web-bot-auth:")
+            and len(self.agent) > len("web-bot-auth:")
+        )
 
 
 def _ci_get(headers: Mapping[str, str], key: str) -> str | None:
@@ -55,7 +79,16 @@ def _ci_get(headers: Mapping[str, str], key: str) -> str | None:
     return None
 
 
-def inspect_local(headers: Mapping[str, str], method: str = "GET") -> GuardContext:
+def _verify_origin_token(headers: Mapping[str, str], expected: str) -> bool:
+    got = _ci_get(headers, "x-guard-origin-token")
+    if got is None or not expected:
+        return False
+    return hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8"))
+
+
+def inspect_local(
+    headers: Mapping[str, str], method: str = "GET", *, origin_verified: bool = False
+) -> GuardContext:
     """Lightweight standalone header scorer mirroring `guardkit-core` defaults."""
     score = 0
     ua = (_ci_get(headers, "user-agent") or "").lower()
@@ -83,6 +116,7 @@ def inspect_local(headers: Mapping[str, str], method: str = "GET") -> GuardConte
         score=score,
         action=action,
         unknowns=("tls_unterminated", "js_unobserved", "timing_insufficient"),
+        origin_verified=origin_verified,
         source="local",
     )
 
@@ -92,9 +126,17 @@ def parse_guard_headers(
     method: str = "GET",
     *,
     trust_proxy: bool = True,
+    origin_token: str | None = None,
 ) -> GuardContext:
     """Extract `GuardContext` from `guardkit-proxy` headers or fall back to local scoring."""
-    if trust_proxy:
+    origin_verified = False
+    can_trust = trust_proxy
+    if origin_token is not None:
+        origin_verified = _verify_origin_token(headers, origin_token)
+        if not origin_verified:
+            can_trust = False
+
+    if can_trust:
         raw_action = _ci_get(headers, "x-guard-action")
         raw_score = _ci_get(headers, "x-guard-score")
         if raw_action is not None and raw_score is not None:
@@ -111,14 +153,19 @@ def parse_guard_headers(
                 score=score,
                 action=raw_action.strip().lower(),
                 ja4=_ci_get(headers, "x-guard-ja4"),
+                ja4h=_ci_get(headers, "x-guard-ja4h"),
+                h2fp=_ci_get(headers, "x-guard-h2fp"),
                 tls_browser=tls_browser,
                 agent=_ci_get(headers, "x-guard-agent"),
+                payment=_ci_get(headers, "x-guard-payment"),
+                payment_status=_ci_get(headers, "x-guard-payment-status"),
                 proto=_ci_get(headers, "x-guard-proto"),
                 unknowns=unknowns,
                 shadow=shadow,
+                origin_verified=origin_verified,
                 source="proxy",
             )
-    return inspect_local(headers, method)
+    return inspect_local(headers, method, origin_verified=origin_verified)
 
 
 def _wsgi_headers(environ: Mapping[str, Any]) -> dict[str, str]:
@@ -137,21 +184,29 @@ class GuardKitWSGI:
         app: Callable,
         *,
         trust_proxy: bool = True,
+        origin_token: str | None = None,
         block_actions: tuple[str, ...] = ("block",),
         honor_shadow: bool = True,
     ):
         self.app = app
         self.trust_proxy = trust_proxy
+        self.origin_token = origin_token
         self.block_actions = block_actions
         self.honor_shadow = honor_shadow
 
     def __call__(self, environ: dict[str, Any], start_response: Callable):
         headers = _wsgi_headers(environ)
         method = str(environ.get("REQUEST_METHOD", "GET"))
-        ctx = parse_guard_headers(headers, method, trust_proxy=self.trust_proxy)
+        ctx = parse_guard_headers(
+            headers,
+            method,
+            trust_proxy=self.trust_proxy,
+            origin_token=self.origin_token,
+        )
         environ["guardkit"] = ctx
-        if ctx.action in self.block_actions and not (
-            self.honor_shadow and ctx.source == "proxy" and ctx.shadow
+        if (self.origin_token is not None and not ctx.origin_verified) or (
+            ctx.action in self.block_actions
+            and not (self.honor_shadow and ctx.source == "proxy" and ctx.shadow)
         ):
             start_response(
                 "403 Forbidden",
@@ -169,11 +224,13 @@ class GuardKitDjangoMiddleware:
         get_response: Callable,
         *,
         trust_proxy: bool = True,
+        origin_token: str | None = None,
         block_actions: tuple[str, ...] = ("block",),
         honor_shadow: bool = True,
     ):
         self.get_response = get_response
         self.trust_proxy = trust_proxy
+        self.origin_token = origin_token
         self.block_actions = block_actions
         self.honor_shadow = honor_shadow
 
@@ -182,10 +239,16 @@ class GuardKitDjangoMiddleware:
             getattr(request, "META", {})
         )
         method = getattr(request, "method", "GET")
-        ctx = parse_guard_headers(headers, method, trust_proxy=self.trust_proxy)
+        ctx = parse_guard_headers(
+            headers,
+            method,
+            trust_proxy=self.trust_proxy,
+            origin_token=self.origin_token,
+        )
         request.guardkit = ctx
-        if ctx.action in self.block_actions and not (
-            self.honor_shadow and ctx.source == "proxy" and ctx.shadow
+        if (self.origin_token is not None and not ctx.origin_verified) or (
+            ctx.action in self.block_actions
+            and not (self.honor_shadow and ctx.source == "proxy" and ctx.shadow)
         ):
             try:
                 from django.http import HttpResponseForbidden  # type: ignore
@@ -204,11 +267,13 @@ class GuardKitASGI:
         app: Callable,
         *,
         trust_proxy: bool = True,
+        origin_token: str | None = None,
         block_actions: tuple[str, ...] = ("block",),
         honor_shadow: bool = True,
     ):
         self.app = app
         self.trust_proxy = trust_proxy
+        self.origin_token = origin_token
         self.block_actions = block_actions
         self.honor_shadow = honor_shadow
 
@@ -220,10 +285,16 @@ class GuardKitASGI:
             for k, v in scope.get("headers", [])
         }
         method = str(scope.get("method", "GET"))
-        ctx = parse_guard_headers(headers, method, trust_proxy=self.trust_proxy)
+        ctx = parse_guard_headers(
+            headers,
+            method,
+            trust_proxy=self.trust_proxy,
+            origin_token=self.origin_token,
+        )
         scope.setdefault("state", {})["guardkit"] = ctx
-        if ctx.action in self.block_actions and not (
-            self.honor_shadow and ctx.source == "proxy" and ctx.shadow
+        if (self.origin_token is not None and not ctx.origin_verified) or (
+            ctx.action in self.block_actions
+            and not (self.honor_shadow and ctx.source == "proxy" and ctx.shadow)
         ):
             await send(
                 {

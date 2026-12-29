@@ -22,4 +22,15 @@ Every file in this directory is verified against its Ed25519 signature, canonica
 guardkit --verify-manifest examples/verified-manifest/combined-mcp-x402-manifest.json \
   --jwks examples/verified-manifest/jwks.json \
   --origin https://api.example.com
+
+# Pre-pay verifier CLI (read-only) with independent observer report
+guardkit verify \
+  --manifest examples/verified-manifest/combined-mcp-x402-manifest.json \
+  --jwks examples/verified-manifest/jwks.json \
+  --origin https://api.example.com \
+  --observation examples/verified-manifest/verifier-observation-payee-changed.json \
+  --trusted-observer dir-a=17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce
+
+# Independent zero-Rust Python canonical digest verification
+python3 tools/verify_manifest_interop.py
 ```

@@ -20,6 +20,8 @@ pub struct LogTraceRow {
     pub sid: String,
     pub ja4: Option<String>,
     pub ja4h: Option<String>,
+    pub h2fp: Option<String>,
+    pub proto: Option<String>,
     pub score: u32,
     pub action: String,
     pub signals: Vec<String>,
@@ -53,6 +55,8 @@ impl LogTraceRow {
             sid: get_str("sid"),
             ja4: get_opt_str("ja4"),
             ja4h: get_opt_str("ja4h"),
+            h2fp: get_opt_str("h2fp"),
+            proto: get_opt_str("proto"),
             score: obj.get("score").and_then(Value::as_u64).unwrap_or(0) as u32,
             action: get_str("action"),
             signals: get_str_vec("signals"),
@@ -522,11 +526,13 @@ pub fn explain_trace_row(r: &LogTraceRow) -> String {
     );
     let _ = writeln!(
         out,
-        "  client_ip={} sid={} ja4={} ja4h={}",
+        "  client_ip={} sid={} proto={} ja4={} ja4h={} h2fp={}",
         r.client_ip,
         r.sid,
+        r.proto.as_deref().unwrap_or("-"),
         r.ja4.as_deref().unwrap_or("-"),
-        r.ja4h.as_deref().unwrap_or("-")
+        r.ja4h.as_deref().unwrap_or("-"),
+        r.h2fp.as_deref().unwrap_or("-")
     );
     if r.signals.is_empty() {
         let _ = writeln!(out, "  signals: (none — clean pass)");
@@ -681,5 +687,16 @@ mod tests {
         let rep2 = replay_log_rows(&rows, errs, &hdr_cfg);
         assert_eq!(rep2.reproducible, 0);
         assert_eq!(rep2.unreproducible, 2);
+    }
+
+    #[test]
+    fn explain_trace_row_displays_proto_and_h2fp() {
+        let line = r#"{"trace_id":"t_h2","ts_ms":1,"method":"GET","path":"/docs","status":200,"client_ip":"198.51.100.3","sid":"ck:3","proto":"h2","ja4":"t13d_a_b","ja4h":"ge20_x","h2fp":"h2_deadbeef1234","score":0,"action":"allow","signals":[],"unknowns":[]}"#;
+        let (rows, errs) = parse_log_rows(line);
+        assert_eq!(errs, 0);
+        assert_eq!(rows.len(), 1);
+        let explained = explain_trace_row(&rows[0]);
+        assert!(explained.contains("proto=h2"));
+        assert!(explained.contains("h2fp=h2_deadbeef1234"));
     }
 }

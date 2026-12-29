@@ -37,6 +37,59 @@ pub struct DoctorInput<'a> {
 pub fn run_checks(cfg: &Config, input: &DoctorInput<'_>) -> Vec<DoctorCheck> {
     let mut out = Vec::new();
 
+    // 0) Core configuration invariants, listen address & upstream URL
+    if let Err(e) = cfg.validate() {
+        out.push(DoctorCheck {
+            level: CheckLevel::Fail,
+            code: "config_invalid",
+            message: format!("invalid configuration: {e}"),
+        });
+    }
+    if let Err(e) = input.listen.parse::<SocketAddr>() {
+        out.push(DoctorCheck {
+            level: CheckLevel::Fail,
+            code: "invalid_listen_addr",
+            message: format!("invalid --listen '{}': {e}", input.listen),
+        });
+    }
+    let upstream_ok = input.upstream.parse::<hyper::Uri>().ok().is_some_and(|u| {
+        matches!(u.scheme_str(), Some("http" | "https")) && u.authority().is_some()
+    });
+    if !upstream_ok {
+        out.push(DoctorCheck {
+            level: CheckLevel::Fail,
+            code: "invalid_upstream_url",
+            message: format!(
+                "invalid --upstream '{}' (expected http:// or https:// URL with host)",
+                input.upstream
+            ),
+        });
+    }
+    let th = &cfg.thresholds;
+    if th.warn > th.tarpit || th.tarpit > th.challenge || th.challenge > th.trap || th.trap > th.block {
+        out.push(DoctorCheck {
+            level: CheckLevel::Warn,
+            code: "inverted_thresholds",
+            message: format!(
+                "thresholds are not monotonically non-decreasing (warn={}, tarpit={}, challenge={}, trap={}, block={})",
+                th.warn, th.tarpit, th.challenge, th.trap, th.block
+            ),
+        });
+    }
+    if cfg.paywall.enabled
+        && cfg
+            .paywall
+            .pay_to
+            .trim()
+            .eq_ignore_ascii_case("0x0000000000000000000000000000000000000000")
+    {
+        out.push(DoctorCheck {
+            level: CheckLevel::Warn,
+            code: "paywall_placeholder_address",
+            message: "paywall.enabled=true with placeholder zero pay_to address; configure your real recipient address before accepting payments".into(),
+        });
+    }
+
     // 1) Cryptographic secrets hygiene
     let weak = cfg.default_secret_warnings();
     if weak.is_empty() {
@@ -390,5 +443,49 @@ mod tests {
             },
         );
         assert!(!has_failures(&checks), "unexpected failures: {checks:?}");
+    }
+
+    #[test]
+    fn doctor_validates_all_presets_urls_thresholds_and_paywall_placeholder() {
+        for preset in ["anti-scraper", "publisher", "mcp-gateway", "agent-gateway", "llm-gateway"] {
+            let json = Config::preset_json(preset).unwrap();
+            let cfg = Config::try_from_json(&json).unwrap();
+            let checks = run_checks(
+                &cfg,
+                &DoctorInput {
+                    listen: "127.0.0.1:8080",
+                    upstream: "http://127.0.0.1:3000",
+                    config_path: None,
+                    tls_cert: None,
+                    tls_key: None,
+                    admin_listen: Some("127.0.0.1:9090"),
+                    admin_token_set: true,
+                    trust_proxy: false,
+                },
+            );
+            assert!(!has_failures(&checks), "preset {preset} failed doctor: {checks:?}");
+            if preset == "publisher" {
+                assert!(checks.iter().any(|c| c.code == "paywall_placeholder_address"));
+            }
+        }
+
+        let mut bad = Config {
+            mode: "enforced".into(),
+            ..Default::default()
+        };
+        bad.thresholds.warn = 80;
+        bad.thresholds.block = 20;
+        let checks = run_checks(
+            &bad,
+            &DoctorInput {
+                listen: "not-an-addr",
+                upstream: "ftp://bad-scheme",
+                ..DoctorInput::default()
+            },
+        );
+        assert!(checks.iter().any(|c| c.code == "config_invalid" && c.level == CheckLevel::Fail));
+        assert!(checks.iter().any(|c| c.code == "invalid_listen_addr" && c.level == CheckLevel::Fail));
+        assert!(checks.iter().any(|c| c.code == "invalid_upstream_url" && c.level == CheckLevel::Fail));
+        assert!(checks.iter().any(|c| c.code == "inverted_thresholds" && c.level == CheckLevel::Warn));
     }
 }

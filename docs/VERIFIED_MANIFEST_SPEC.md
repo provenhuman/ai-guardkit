@@ -67,8 +67,12 @@ Signatures use Ed25519 (`alg: "EdDSA"`) encoded as 128 lowercase hex characters 
 "guardkit/publisher-manifest/v1\n" + canonical_json_string(manifest)
 ```
 
-### Origin Domain Binding
+### Origin Domain Binding & Stable MCP Profile Identity
 `manifest.origin` MUST be normalized to lowercase `scheme://host[:port]` with no path, query, fragment, or userinfo. Verifiers MUST reject manifests whose `manifest.origin` does not match the origin fetched.
+
+For MCP endpoints, `endpoint.scope` is ALWAYS `POST {origin}{scope_key}` regardless of how many sibling profiles share the same route (e.g., approving or revoking `staff` never alters `POST {origin}/mcp|p=public|v=2025-06-18`, while default plain `/mcp` stays `POST {origin}/mcp`). Adding or removing profiles (`1 -> 2 -> 1`) or reordering catalog records leaves each profile's `scope` invariant.
+
+Verifiers MUST NOT guess when multiple MCP profiles share a plain route (`INCOMPARABLE` -> `stop`) and MUST NOT transfer a buyer approval from one profile (e.g. `public`) to another (e.g. `staff`). Legacy single-profile plain-route scopes resolve cleanly only when exactly one endpoint exists for that route and its `mcp.scope_key` matches any locally approved baseline.
 
 ### Monotonic Revision History
 - `manifest.revision` starts at `1` and strictly increases on every published update.
@@ -135,10 +139,12 @@ guardkit verify \
   --lang en
 ```
 
-Live read-only probing:
+Live read-only probing (optionally selecting a specific scoped MCP access profile and protocol version):
 
 ```bash
-guardkit verify --url https://api.example.com/mcp --probe-mcp --approved buyer-approved.json --json
+guardkit verify --url https://api.example.com/mcp --probe-mcp \
+  --mcp-profile public --mcp-protocol-version 2025-06-18 \
+  --approved buyer-approved.json --json
 ```
 
 See JSON Schemas in [`specs/`](../specs/) and reproducible signed fixtures in [`examples/verified-manifest/`](../examples/verified-manifest/).

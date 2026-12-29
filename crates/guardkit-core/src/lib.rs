@@ -546,12 +546,7 @@ impl GuardCore {
     /// Validate and atomically hot-reload `Config` + classifier model as a single immutable bundle.
     /// On any validation or model-loading error, the previous active bundle stays untouched.
     pub fn try_reload_config(&self, new_cfg: Config) -> Result<ReloadOutcome, String> {
-        let errs = policy_dsl::validate_policies(&new_cfg.policies);
-        if !errs.is_empty() {
-            return Err(format!("invalid policies: {}", errs.join("; ")));
-        }
-        new_cfg.paywall.validate()?;
-        new_cfg.manifest.validate(&new_cfg.paywall)?;
+        new_cfg.validate()?;
         #[cfg(feature = "ml-classifier")]
         let (loaded_model, model_source) = try_load_classifier_model(&new_cfg.classifier)?;
         #[cfg(not(feature = "ml-classifier"))]

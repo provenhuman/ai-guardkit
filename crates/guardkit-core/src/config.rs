@@ -442,8 +442,49 @@ impl Config {
         self.mode.eq_ignore_ascii_case("shadow")
     }
 
+    /// Validate configuration invariants before startup or hot-reload.
+    pub fn validate(&self) -> Result<(), String> {
+        let mode_l = self.mode.trim().to_ascii_lowercase();
+        if mode_l != "enforce" && mode_l != "shadow" {
+            return Err(format!(
+                "invalid mode '{}' (expected 'enforce' or 'shadow')",
+                self.mode
+            ));
+        }
+        let th = &self.thresholds;
+        for (name, val) in [
+            ("warn", th.warn),
+            ("tarpit", th.tarpit),
+            ("challenge", th.challenge),
+            ("trap", th.trap),
+            ("block", th.block),
+        ] {
+            if val > 100 {
+                return Err(format!("thresholds.{name} ({val}) must be <= 100"));
+            }
+        }
+        if self.fp_guard.enabled {
+            if self.fp_guard.window_size == 0 {
+                return Err("fp_guard.window_size must be >= 1".to_string());
+            }
+            let r = self.fp_guard.max_browser_enforced_ratio;
+            if !r.is_finite() || r <= 0.0 || r > 1.0 {
+                return Err(format!(
+                    "fp_guard.max_browser_enforced_ratio ({r}) must be finite and in (0.0, 1.0]"
+                ));
+            }
+        }
+        let policy_errs = policy_dsl::validate_policies(&self.policies);
+        if !policy_errs.is_empty() {
+            return Err(format!("invalid policies: {}", policy_errs.join("; ")));
+        }
+        self.paywall.validate()?;
+        self.manifest.validate(&self.paywall)?;
+        Ok(())
+    }
+
     /// Generate a ready-to-use JSON config for a named deployment preset with fresh random secrets.
-    /// Supported presets: `anti-scraper`, `publisher`, `mcp-gateway`, `agent-gateway`.
+    /// Supported presets: `anti-scraper`, `publisher`, `mcp-gateway`, `agent-gateway`, `llm-gateway`.
     pub fn preset_json(preset: &str) -> Result<String, String> {
         let session_secret = random_hex(24);
         let watermark_secret = random_hex(24);
@@ -601,5 +642,34 @@ impl Config {
         } else {
             format!("/{trimmed}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_accepts_all_presets_and_rejects_invalid_mode_thresholds_and_fp_guard() {
+        for preset in ["anti-scraper", "publisher", "mcp-gateway", "agent-gateway", "llm-gateway"] {
+            let json = Config::preset_json(preset).unwrap();
+            let cfg = Config::try_from_json(&json).unwrap();
+            cfg.validate().unwrap_or_else(|e| panic!("preset {preset} failed validate: {e}"));
+        }
+
+        let bad_mode = Config {
+            mode: "enforced".into(),
+            ..Default::default()
+        };
+        assert!(bad_mode.validate().is_err());
+
+        let mut bad_th = Config::default();
+        bad_th.thresholds.block = 101;
+        assert!(bad_th.validate().is_err());
+
+        let mut bad_fp = Config::default();
+        bad_fp.fp_guard.enabled = true;
+        bad_fp.fp_guard.max_browser_enforced_ratio = 1.5;
+        assert!(bad_fp.validate().is_err());
     }
 }
