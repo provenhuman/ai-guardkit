@@ -589,16 +589,39 @@ async fn handle_admin(
             if payer.is_empty() {
                 return plain_response(StatusCode::BAD_REQUEST, "payer is required");
             }
-            let bal = core.lock_paywall().add_credits(payer, amount);
-            core.mark_billing_dirty();
-            let (persisted, persist_status, persist_error) = match core.flush_state_if_configured() {
-                Ok(true) => (true, "persisted", None),
-                Ok(false) => (false, "not_configured", None),
-                Err(e) => {
-                    eprintln!("warning: immediate state flush after credit grant failed: {e}");
-                    (false, "error", Some(e.to_string()))
-                }
-            };
+            let (bal, persisted, persist_status, persist_error) =
+                match crate::redis_sync::RedisCreditLedger::from_config(&cfg.store) {
+                    Ok(Some(ledger)) => match ledger.add_credits(payer, amount).await {
+                        Ok(b) => (b, true, "redis_atomic", None),
+                        Err(e) => {
+                            return plain_response(
+                                StatusCode::BAD_GATEWAY,
+                                format!("redis credit grant failed: {e}"),
+                            );
+                        }
+                    },
+                    Ok(None) => {
+                        let b = core.lock_paywall().add_credits(payer, amount);
+                        core.mark_billing_dirty();
+                        let (p, ps, pe) = match core.flush_state_if_configured() {
+                            Ok(true) => (true, "persisted", None),
+                            Ok(false) => (false, "not_configured", None),
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: immediate state flush after credit grant failed: {e}"
+                                );
+                                (false, "error", Some(e.to_string()))
+                            }
+                        };
+                        (b, p, ps, pe)
+                    }
+                    Err(e) => {
+                        return plain_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("invalid redis config: {e}"),
+                        );
+                    }
+                };
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")

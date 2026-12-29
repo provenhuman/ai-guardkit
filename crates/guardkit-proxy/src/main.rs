@@ -705,9 +705,9 @@ fn main() {
 
         // Optional Redis / Valkey state sync backend
         let redis_handle = if let Some(ref rurl) = core.config().store.redis_url {
-            if core.config().paywall.enabled {
+            if core.config().paywall.enabled && !core.config().store.redis_atomic_credits {
                 eprintln!(
-                    "SECURITY WARNING: paywall.enabled=true with store.redis_url set; Redis snapshot sync does not provide atomic multi-node prepaid credit billing (use a single active writer for prepaid credits or external x402 facilitator settlement)"
+                    "SECURITY WARNING: paywall.enabled=true with store.redis_url set; Redis snapshot sync does not provide atomic multi-node prepaid credit billing (enable store.redis_atomic_credits=true, use a single active writer, or use external x402 facilitator settlement)"
                 );
             }
             let ep = guardkit_proxy::redis_sync::parse_redis_url(rurl)?;

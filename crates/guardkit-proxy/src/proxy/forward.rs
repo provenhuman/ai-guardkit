@@ -160,6 +160,7 @@ pub(crate) fn build_upstream_request(
     // Strip client-supplied guard telemetry & untrusted internal framework headers (e.g. CVE-2025-29927)
     parts.headers.remove("x-guard-ja4");
     parts.headers.remove("x-guard-ja4h");
+    parts.headers.remove("x-guard-h2fp");
     parts.headers.remove("x-guard-tls-browser");
     parts.headers.remove("x-guard-score");
     parts.headers.remove("x-guard-action");
@@ -293,6 +294,13 @@ pub(crate) fn build_upstream_request(
                 .headers
                 .insert(HeaderName::from_static("x-guard-ja4"), v);
         }
+        if let Some(ref h2fp) = meta.h2fp {
+            if let Ok(v) = HeaderValue::from_str(h2fp) {
+                parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-h2fp"), v);
+            }
+        }
         parts.headers.insert(
             HeaderName::from_static("x-guard-tls-browser"),
             HeaderValue::from_static(if meta.is_browser { "true" } else { "false" }),
@@ -351,6 +359,11 @@ pub(crate) fn inject_verdict_headers(
     if let Some(meta) = tls_meta {
         if let Ok(v) = HeaderValue::from_str(&meta.ja4) {
             headers.insert(HeaderName::from_static("x-guard-ja4"), v);
+        }
+        if let Some(ref h2fp) = meta.h2fp {
+            if let Ok(v) = HeaderValue::from_str(h2fp) {
+                headers.insert(HeaderName::from_static("x-guard-h2fp"), v);
+            }
         }
         headers.insert(
             HeaderName::from_static("x-guard-tls-browser"),

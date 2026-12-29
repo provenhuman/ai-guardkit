@@ -205,10 +205,37 @@ pub(crate) async fn try_guard_route(
                                         ),
                                     );
                                 }
-                                let bal = core
-                                    .lock_paywall()
-                                    .commit_staged_topup(&ck)
-                                    .unwrap_or_else(|| core.lock_paywall().credits_of(&target_sid));
+                                let (bal, persisted, persist_status, persist_error) =
+                                    if let Some(ref ledger) = h.redis_credits {
+                                        match ledger.add_credits(&target_sid, grant_credits).await {
+                                            Ok(b) => {
+                                                let _ = core.lock_paywall().commit_staged_topup(&ck);
+                                                (b, true, "redis_atomic", None)
+                                            }
+                                            Err(e) => {
+                                                core.lock_paywall().abort_staged_topup(&ck);
+                                                let _ = super::paywall_flow::flush_state_with_status(
+                                                    core,
+                                                    "pending_topup_redis_abort",
+                                                );
+                                                return Some(
+                                                    super::paywall_flow::build_persist_failure_retry_response(
+                                                        &topup_path,
+                                                        s.transaction.as_deref(),
+                                                        Some(&e),
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        let b = core
+                                            .lock_paywall()
+                                            .commit_staged_topup(&ck)
+                                            .unwrap_or_else(|| {
+                                                core.lock_paywall().credits_of(&target_sid)
+                                            });
+                                        (b, persisted, persist_status, persist_error)
+                                    };
                                 core.record_paywall_settlement(
                                     &topup_path,
                                     "POST",
@@ -385,7 +412,45 @@ pub(crate) async fn try_guard_route(
                 payment_method,
             } => {
                 let (effective_sid, set_sid_cookie) = ensure_sid_cookie(core, &sid);
-                let bal = {
+                let mut redis_credit_err: Option<String> = None;
+                let bal = if let Some(ref ledger) = h.redis_credits {
+                    if let Some(ck) = claim_key {
+                        let now = guardkit_core::now_s();
+                        core.lock_paywall().upsert_settlement_journal(
+                            guardkit_core::paywall::SettlementJournalEntry {
+                                claim_key: ck,
+                                status: guardkit_core::paywall::SettlementJournalStatus::Settled,
+                                intent_hash: topup_intent,
+                                resource: guardkit_core::paywall::canonical_resource_url(
+                                    &cfg.paywall,
+                                    &topup_path,
+                                ),
+                                amount_atomic: topup_atomic,
+                                asset: Some(cfg.paywall.asset.clone()),
+                                payer: Some(payer.clone()),
+                                network,
+                                transaction: tx_hash.clone(),
+                                payment_response_b64: Some(pay_resp_b64.clone()),
+                                cached_result_body: None,
+                                cached_result_content_type: None,
+                                topup_sid: Some(effective_sid.clone()),
+                                topup_credits: Some(added),
+                                delivered: true,
+                                created_s: now,
+                                updated_s: now,
+                                expires_s: now.saturating_add(86_400),
+                            },
+                        );
+                    }
+                    match ledger.add_credits(&effective_sid, added).await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!("warning: redis atomic topup add_credits failed: {e}");
+                            redis_credit_err = Some(e);
+                            0
+                        }
+                    }
+                } else {
                     let mut pw = core.lock_paywall();
                     if let Some(ck) = claim_key {
                         let now = guardkit_core::now_s();
@@ -425,7 +490,13 @@ pub(crate) async fn try_guard_route(
                     payment_method,
                     tx_hash.as_deref(),
                 );
-                let (persisted, persist_status, persist_error) =
+                let (persisted, persist_status, persist_error) = if let Some(err) = redis_credit_err
+                {
+                    (false, "error", Some(err))
+                } else if h.redis_credits.is_some() {
+                    let _ = core.flush_state_if_configured();
+                    (true, "redis_atomic", None)
+                } else {
                     match core.flush_state_if_configured() {
                         Ok(true) => (true, "persisted", None),
                         Ok(false) => (false, "not_configured", None),
@@ -433,7 +504,8 @@ pub(crate) async fn try_guard_route(
                             eprintln!("warning: immediate state flush after topup failed: {e}");
                             (false, "error", Some(e.to_string()))
                         }
-                    };
+                    }
+                };
                 let body = serde_json::json!({
                     "settled": true,
                     "status": "settled",

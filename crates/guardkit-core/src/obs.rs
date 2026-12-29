@@ -30,6 +30,10 @@ pub struct ObsCfg {
     pub otlp_batch_size: usize,
     /// Also export periodic OTLP/HTTP metrics alongside traces when `otlp_endpoint` is set (default: true).
     pub otlp_export_metrics: bool,
+    /// Optional local JSONL file path for opt-in pre-decision shadow feature export
+    /// (`schema: "guardkit.features.v1"`, written before ML classifier & declarative policies).
+    #[serde(default)]
+    pub shadow_feature_export_path: Option<String>,
 }
 
 impl Default for ObsCfg {
@@ -44,8 +48,28 @@ impl Default for ObsCfg {
             otlp_flush_interval_ms: 5_000,
             otlp_batch_size: 64,
             otlp_export_metrics: true,
+            shadow_feature_export_path: None,
         }
     }
+}
+
+/// Pre-decision feature snapshot exported to JSONL when `obs.shadow_feature_export_path` is set.
+/// Captures strictly pre-policy / pre-classifier observed features with explicit `None` missingness.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PreDecisionFeatureSnapshot {
+    pub schema: String,
+    pub ts_ms: u64,
+    pub config_version: u64,
+    pub method: String,
+    pub path: String,
+    pub ja4: Option<String>,
+    pub ja4h: Option<String>,
+    pub h2fp: Option<String>,
+    pub tls_browser: Option<bool>,
+    pub session_verified: bool,
+    pub observed_features: std::collections::BTreeMap<String, Option<f32>>,
+    pub unknowns: Vec<String>,
+    pub base_signals: Vec<String>,
 }
 
 /// One structured request trace stored in memory and optionally emitted as JSON log line.
@@ -70,6 +94,8 @@ pub struct TraceRecord {
     pub ja4: Option<String>,
     #[serde(default)]
     pub ja4h: Option<String>,
+    #[serde(default)]
+    pub h2fp: Option<String>,
     pub score: u32,
     pub action: String,
     pub signals: Vec<String>,
@@ -305,6 +331,7 @@ pub fn format_json_log(rec: &TraceRecord) -> String {
         "proto": rec.proto,
         "ja4": rec.ja4,
         "ja4h": rec.ja4h,
+        "h2fp": rec.h2fp,
         "score": rec.score,
         "action": rec.action,
         "signals": rec.signals,

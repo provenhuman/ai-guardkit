@@ -8,6 +8,7 @@ pub mod allowlist;
 pub mod classifier;
 pub mod config;
 pub mod consent;
+pub mod h2fp;
 pub mod ja4;
 pub mod ja4h;
 pub mod labyrinth;
@@ -302,6 +303,7 @@ pub struct GuardCore {
     fp_guard_state: Arc<Mutex<FpGuardState>>,
     state_file: Arc<RwLock<Option<PathBuf>>>,
     state_save_lock: Arc<Mutex<()>>,
+    feature_export_lock: Arc<Mutex<()>>,
     billing_dirty_rev: Arc<AtomicU64>,
     instance_id: String,
 }
@@ -361,6 +363,7 @@ impl GuardCore {
             fp_guard_state: Arc::new(Mutex::new(FpGuardState::default())),
             state_file: Arc::new(RwLock::new(None)),
             state_save_lock: Arc::new(Mutex::new(())),
+            feature_export_lock: Arc::new(Mutex::new(())),
             billing_dirty_rev: Arc::new(AtomicU64::new(0)),
             instance_id: random_hex(16),
         }

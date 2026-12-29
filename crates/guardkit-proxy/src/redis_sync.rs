@@ -5,6 +5,7 @@
 //! pull -> CRDT merge (`import_state`) -> push (`SET key json EX ttl`) with bounded I/O and
 //! graceful fallback to local sharded memory if Redis is transiently unreachable.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use guardkit_core::{GuardCore, StateSnapshot};
@@ -13,6 +14,37 @@ use tokio::net::TcpStream;
 
 const REDIS_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_REDIS_BULK_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard cap
+const MAX_REDIS_ARRAY_LEN: usize = 1024;
+const MAX_REDIS_ARRAY_DEPTH: usize = 4;
+
+const LUA_RESERVE_CREDIT: &str = r#"
+local bal = tonumber(redis.call('HGET', KEYS[1], ARGV[1]) or '0')
+if bal >= 1 then
+  redis.call('HINCRBY', KEYS[1], ARGV[1], -1)
+  redis.call('HINCRBY', KEYS[2], ARGV[1], 1)
+  return 1
+end
+return 0
+"#;
+
+const LUA_COMMIT_CREDIT: &str = r#"
+local res = tonumber(redis.call('HGET', KEYS[2], ARGV[1]) or '0')
+if res >= 1 then
+  redis.call('HINCRBY', KEYS[2], ARGV[1], -1)
+  return 1
+end
+return 0
+"#;
+
+const LUA_REFUND_CREDIT: &str = r#"
+local res = tonumber(redis.call('HGET', KEYS[2], ARGV[1]) or '0')
+if res >= 1 then
+  redis.call('HINCRBY', KEYS[2], ARGV[1], -1)
+  redis.call('HINCRBY', KEYS[1], ARGV[1], 1)
+  return 1
+end
+return 0
+"#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedisEndpoint {
@@ -118,6 +150,7 @@ enum RespValue {
     Error(String),
     Integer(i64),
     Bulk(Option<Vec<u8>>),
+    Array(Option<Vec<RespValue>>),
 }
 
 fn encode_resp_command(args: &[&[u8]]) -> Vec<u8> {
@@ -147,46 +180,79 @@ async fn read_resp_line(reader: &mut BufReader<TcpStream>) -> Result<String, Str
 }
 
 async fn read_resp_value(reader: &mut BufReader<TcpStream>) -> Result<RespValue, String> {
-    let line = read_resp_line(reader).await?;
-    let mut chars = line.chars();
-    let prefix = chars.next().ok_or_else(|| "empty redis response".to_string())?;
-    let rest = chars.as_str();
-    match prefix {
-        '+' => Ok(RespValue::Simple(rest.to_string())),
-        '-' => Ok(RespValue::Error(rest.to_string())),
-        ':' => {
-            let n = rest
-                .parse::<i64>()
-                .map_err(|_| format!("invalid redis integer '{rest}'"))?;
-            Ok(RespValue::Integer(n))
+    read_resp_value_depth(reader, 0).await
+}
+
+fn read_resp_value_depth<'a>(
+    reader: &'a mut BufReader<TcpStream>,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RespValue, String>> + Send + 'a>> {
+    Box::pin(async move {
+        if depth > MAX_REDIS_ARRAY_DEPTH {
+            return Err(format!(
+                "redis RESP2 nesting exceeds {MAX_REDIS_ARRAY_DEPTH} level limit"
+            ));
         }
-        '$' => {
-            let len = rest
-                .parse::<isize>()
-                .map_err(|_| format!("invalid redis bulk length '{rest}'"))?;
-            if len < 0 {
-                return Ok(RespValue::Bulk(None));
+        let line = read_resp_line(reader).await?;
+        let mut chars = line.chars();
+        let prefix = chars.next().ok_or_else(|| "empty redis response".to_string())?;
+        let rest = chars.as_str();
+        match prefix {
+            '+' => Ok(RespValue::Simple(rest.to_string())),
+            '-' => Ok(RespValue::Error(rest.to_string())),
+            ':' => {
+                let n = rest
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid redis integer '{rest}'"))?;
+                Ok(RespValue::Integer(n))
             }
-            let ulen = len as usize;
-            if ulen > MAX_REDIS_BULK_BYTES {
-                return Err(format!(
-                    "redis bulk reply exceeds {MAX_REDIS_BULK_BYTES} byte limit"
-                ));
+            '$' => {
+                let len = rest
+                    .parse::<isize>()
+                    .map_err(|_| format!("invalid redis bulk length '{rest}'"))?;
+                if len < 0 {
+                    return Ok(RespValue::Bulk(None));
+                }
+                let ulen = len as usize;
+                if ulen > MAX_REDIS_BULK_BYTES {
+                    return Err(format!(
+                        "redis bulk reply exceeds {MAX_REDIS_BULK_BYTES} byte limit"
+                    ));
+                }
+                let mut data = vec![0u8; ulen];
+                tokio::time::timeout(REDIS_IO_TIMEOUT, reader.read_exact(&mut data))
+                    .await
+                    .map_err(|_| "redis bulk read timeout".to_string())?
+                    .map_err(|e| format!("redis bulk read error: {e}"))?;
+                let mut crlf = [0u8; 2];
+                tokio::time::timeout(REDIS_IO_TIMEOUT, reader.read_exact(&mut crlf))
+                    .await
+                    .map_err(|_| "redis crlf read timeout".to_string())?
+                    .map_err(|e| format!("redis crlf read error: {e}"))?;
+                Ok(RespValue::Bulk(Some(data)))
             }
-            let mut data = vec![0u8; ulen];
-            tokio::time::timeout(REDIS_IO_TIMEOUT, reader.read_exact(&mut data))
-                .await
-                .map_err(|_| "redis bulk read timeout".to_string())?
-                .map_err(|e| format!("redis bulk read error: {e}"))?;
-            let mut crlf = [0u8; 2];
-            tokio::time::timeout(REDIS_IO_TIMEOUT, reader.read_exact(&mut crlf))
-                .await
-                .map_err(|_| "redis crlf read timeout".to_string())?
-                .map_err(|e| format!("redis crlf read error: {e}"))?;
-            Ok(RespValue::Bulk(Some(data)))
+            '*' => {
+                let len = rest
+                    .parse::<isize>()
+                    .map_err(|_| format!("invalid redis array length '{rest}'"))?;
+                if len < 0 {
+                    return Ok(RespValue::Array(None));
+                }
+                let ulen = len as usize;
+                if ulen > MAX_REDIS_ARRAY_LEN {
+                    return Err(format!(
+                        "redis array reply exceeds {MAX_REDIS_ARRAY_LEN} item limit"
+                    ));
+                }
+                let mut items = Vec::with_capacity(ulen);
+                for _ in 0..ulen {
+                    items.push(read_resp_value_depth(reader, depth + 1).await?);
+                }
+                Ok(RespValue::Array(Some(items)))
+            }
+            other => Err(format!("unsupported RESP2 prefix '{other}'")),
         }
-        other => Err(format!("unsupported RESP2 prefix '{other}'")),
-    }
+    })
 }
 
 async fn send_cmd(
@@ -228,6 +294,161 @@ async fn connect_authenticated(ep: &RedisEndpoint) -> Result<BufReader<TcpStream
         send_cmd(&mut reader, &[b"SELECT", db_str.as_bytes()]).await?;
     }
     Ok(reader)
+}
+
+#[derive(Clone, Debug)]
+struct RedisCreditLedgerInner {
+    endpoint: RedisEndpoint,
+    balances_key: String,
+    reserved_key: String,
+}
+
+/// Multi-node atomic prepaid credit ledger backed by Redis / Valkey Lua (`EVAL`).
+/// Keeps spendable balances (`{prefix}:credits`) and in-flight reservations
+/// (`{prefix}:credits:reserved`) strictly consistent across concurrent GuardKit nodes.
+#[derive(Clone, Debug)]
+pub struct RedisCreditLedger {
+    inner: Arc<RedisCreditLedgerInner>,
+}
+
+impl RedisCreditLedger {
+    pub fn new(endpoint: RedisEndpoint, key_prefix: impl Into<String>) -> Self {
+        let prefix = key_prefix.into();
+        let trimmed = prefix.trim_end_matches(':');
+        let base = if trimmed.is_empty() {
+            "guardkit:state"
+        } else {
+            trimmed
+        };
+        Self {
+            inner: Arc::new(RedisCreditLedgerInner {
+                endpoint,
+                balances_key: format!("{base}:credits"),
+                reserved_key: format!("{base}:credits:reserved"),
+            }),
+        }
+    }
+
+    pub fn from_config(store: &guardkit_core::config::StoreCfg) -> Result<Option<Self>, String> {
+        if !store.redis_atomic_credits {
+            return Ok(None);
+        }
+        let Some(ref url) = store.redis_url else {
+            return Ok(None);
+        };
+        let ep = parse_redis_url(url)?;
+        Ok(Some(Self::new(ep, store.redis_key.clone())))
+    }
+
+    pub async fn add_credits(&self, payer: &str, amount: u64) -> Result<u64, String> {
+        let mut conn = connect_authenticated(&self.inner.endpoint).await?;
+        let amt = i64::try_from(amount).map_err(|_| "credit amount overflows i64".to_string())?;
+        let amt_str = amt.to_string();
+        match send_cmd(
+            &mut conn,
+            &[
+                b"HINCRBY",
+                self.inner.balances_key.as_bytes(),
+                payer.as_bytes(),
+                amt_str.as_bytes(),
+            ],
+        )
+        .await?
+        {
+            RespValue::Integer(v) => Ok(v.max(0) as u64),
+            other => Err(format!("unexpected HINCRBY reply: {other:?}")),
+        }
+    }
+
+    pub async fn balance_of(&self, payer: &str) -> Result<u64, String> {
+        let mut conn = connect_authenticated(&self.inner.endpoint).await?;
+        match send_cmd(
+            &mut conn,
+            &[
+                b"HGET",
+                self.inner.balances_key.as_bytes(),
+                payer.as_bytes(),
+            ],
+        )
+        .await?
+        {
+            RespValue::Bulk(None) => Ok(0),
+            RespValue::Bulk(Some(raw)) => {
+                let s = std::str::from_utf8(&raw)
+                    .map_err(|_| "invalid UTF-8 in redis balance".to_string())?;
+                let n = s
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid redis balance '{s}'"))?;
+                Ok(n.max(0) as u64)
+            }
+            RespValue::Integer(v) => Ok(v.max(0) as u64),
+            other => Err(format!("unexpected HGET reply: {other:?}")),
+        }
+    }
+
+    pub async fn reserved_of(&self, payer: &str) -> Result<u64, String> {
+        let mut conn = connect_authenticated(&self.inner.endpoint).await?;
+        match send_cmd(
+            &mut conn,
+            &[
+                b"HGET",
+                self.inner.reserved_key.as_bytes(),
+                payer.as_bytes(),
+            ],
+        )
+        .await?
+        {
+            RespValue::Bulk(None) => Ok(0),
+            RespValue::Bulk(Some(raw)) => {
+                let s = std::str::from_utf8(&raw)
+                    .map_err(|_| "invalid UTF-8 in redis reserved balance".to_string())?;
+                let n = s
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid redis reserved balance '{s}'"))?;
+                Ok(n.max(0) as u64)
+            }
+            RespValue::Integer(v) => Ok(v.max(0) as u64),
+            other => Err(format!("unexpected HGET reply: {other:?}")),
+        }
+    }
+
+    /// Atomically decrement spendable balance by 1 and increment reserved count by 1.
+    pub async fn reserve_credit(&self, payer: &str) -> Result<bool, String> {
+        self.eval_credit_script(LUA_RESERVE_CREDIT, payer).await
+    }
+
+    /// Atomically commit 1 previously reserved credit after execution succeeds.
+    pub async fn commit_reservation(&self, payer: &str) -> Result<bool, String> {
+        self.eval_credit_script(LUA_COMMIT_CREDIT, payer).await
+    }
+
+    /// Atomically release 1 previously reserved credit back to spendable balance.
+    /// Never over-refunds when `reserved == 0`.
+    pub async fn refund_reservation(&self, payer: &str) -> Result<bool, String> {
+        self.eval_credit_script(LUA_REFUND_CREDIT, payer).await
+    }
+
+    async fn eval_credit_script(&self, script: &str, payer: &str) -> Result<bool, String> {
+        let mut conn = connect_authenticated(&self.inner.endpoint).await?;
+        match send_cmd(
+            &mut conn,
+            &[
+                b"EVAL",
+                script.as_bytes(),
+                b"2",
+                self.inner.balances_key.as_bytes(),
+                self.inner.reserved_key.as_bytes(),
+                payer.as_bytes(),
+            ],
+        )
+        .await?
+        {
+            RespValue::Integer(n) => Ok(n == 1),
+            other => Err(format!("unexpected EVAL reply: {other:?}")),
+        }
+    }
 }
 
 /// Read-only startup restore from Redis/Valkey (`GET key` -> `core.import_state`).
@@ -530,5 +751,137 @@ mod tests {
             .unwrap();
         assert_eq!(restarted.lock_paywall().credits_of("acct-debit"), 9);
         assert_eq!(restarted.lock_paywall().credits_of("acct-zero"), 0);
+    }
+
+    #[tokio::test]
+    async fn redis_atomic_credit_ledger_prevents_parallel_double_spend_and_over_refund() {
+        let hashes: Arc<Mutex<HashMap<String, HashMap<String, i64>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hashes_bg = hashes.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let store = hashes_bg.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    while let Some(args) = read_resp_array(&mut reader).await {
+                        let cmd = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+                        let reply: Vec<u8> = match cmd.as_str() {
+                            "AUTH" | "SELECT" => b"+OK\r\n".to_vec(),
+                            "HGET" => {
+                                let key = String::from_utf8_lossy(&args[1]).into_owned();
+                                let field = String::from_utf8_lossy(&args[2]).into_owned();
+                                let val = store
+                                    .lock()
+                                    .unwrap()
+                                    .get(&key)
+                                    .and_then(|m| m.get(&field).copied());
+                                match val {
+                                    Some(n) => {
+                                        let s = n.to_string();
+                                        format!("${}\r\n{s}\r\n", s.len()).into_bytes()
+                                    }
+                                    None => b"$-1\r\n".to_vec(),
+                                }
+                            }
+                            "HINCRBY" => {
+                                let key = String::from_utf8_lossy(&args[1]).into_owned();
+                                let field = String::from_utf8_lossy(&args[2]).into_owned();
+                                let delta: i64 = String::from_utf8_lossy(&args[3])
+                                    .parse()
+                                    .unwrap_or(0);
+                                let mut g = store.lock().unwrap();
+                                let entry = g.entry(key).or_default().entry(field).or_insert(0);
+                                *entry += delta;
+                                format!(":{entry}\r\n").into_bytes()
+                            }
+                            "EVAL" => {
+                                let script = String::from_utf8_lossy(&args[1]);
+                                let k_bal = String::from_utf8_lossy(&args[3]).into_owned();
+                                let k_res = String::from_utf8_lossy(&args[4]).into_owned();
+                                let field = String::from_utf8_lossy(&args[5]).into_owned();
+                                let mut g = store.lock().unwrap();
+                                let res_val = if script.contains("bal >= 1") {
+                                    let bal = g
+                                        .get(&k_bal)
+                                        .and_then(|m| m.get(&field).copied())
+                                        .unwrap_or(0);
+                                    if bal >= 1 {
+                                        *g.entry(k_bal).or_default().entry(field.clone()).or_insert(0) -= 1;
+                                        *g.entry(k_res).or_default().entry(field).or_insert(0) += 1;
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                } else if script.contains("HINCRBY', KEYS[1], ARGV[1], 1") {
+                                    let res = g
+                                        .get(&k_res)
+                                        .and_then(|m| m.get(&field).copied())
+                                        .unwrap_or(0);
+                                    if res >= 1 {
+                                        *g.entry(k_res).or_default().entry(field.clone()).or_insert(0) -= 1;
+                                        *g.entry(k_bal).or_default().entry(field).or_insert(0) += 1;
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    let res = g
+                                        .get(&k_res)
+                                        .and_then(|m| m.get(&field).copied())
+                                        .unwrap_or(0);
+                                    if res >= 1 {
+                                        *g.entry(k_res).or_default().entry(field).or_insert(0) -= 1;
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                };
+                                format!(":{res_val}\r\n").into_bytes()
+                            }
+                            _ => b"-ERR unsupported\r\n".to_vec(),
+                        };
+                        if reader.get_mut().write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let ep = parse_redis_url(&format!("redis://{addr}/0")).unwrap();
+        let node_a = RedisCreditLedger::new(ep.clone(), "guardkit:cluster");
+        let node_b = RedisCreditLedger::new(ep, "guardkit:cluster");
+
+        assert_eq!(node_a.add_credits("agent-1", 1).await.unwrap(), 1);
+        assert_eq!(node_b.balance_of("agent-1").await.unwrap(), 1);
+
+        // Two concurrent reserve calls across Node A and Node B with balance=1 -> strictly 1 wins!
+        let (r_a, r_b) = tokio::join!(
+            node_a.reserve_credit("agent-1"),
+            node_b.reserve_credit("agent-1")
+        );
+        let won = usize::from(r_a.unwrap()) + usize::from(r_b.unwrap());
+        assert_eq!(won, 1, "strictly one node must win reservation for balance=1");
+        assert_eq!(node_a.balance_of("agent-1").await.unwrap(), 0);
+        assert_eq!(node_a.reserved_of("agent-1").await.unwrap(), 1);
+
+        // Refund returns balance to 1; second refund is a no-op (never over-refunds)
+        assert!(node_b.refund_reservation("agent-1").await.unwrap());
+        assert!(!node_b.refund_reservation("agent-1").await.unwrap());
+        assert_eq!(node_a.balance_of("agent-1").await.unwrap(), 1);
+        assert_eq!(node_a.reserved_of("agent-1").await.unwrap(), 0);
+
+        // Reserve + commit clears reserved and keeps balance at 0
+        assert!(node_a.reserve_credit("agent-1").await.unwrap());
+        assert!(node_b.commit_reservation("agent-1").await.unwrap());
+        assert!(!node_b.commit_reservation("agent-1").await.unwrap());
+        assert_eq!(node_a.balance_of("agent-1").await.unwrap(), 0);
+        assert_eq!(node_a.reserved_of("agent-1").await.unwrap(), 0);
     }
 }

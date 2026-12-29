@@ -408,6 +408,7 @@ pub(crate) async fn handle_mcp_request(
     up_parts.headers.remove(header::CONTENT_LENGTH);
     up_parts.headers.remove("x-guard-ja4");
     up_parts.headers.remove("x-guard-ja4h");
+    up_parts.headers.remove("x-guard-h2fp");
     up_parts.headers.remove("x-guard-tls-browser");
     up_parts.headers.remove("x-guard-score");
     up_parts.headers.remove("x-guard-action");
@@ -587,6 +588,13 @@ pub(crate) async fn handle_mcp_request(
             up_parts
                 .headers
                 .insert(HeaderName::from_static("x-guard-ja4"), v);
+        }
+        if let Some(ref h2fp) = meta.h2fp {
+            if let Ok(v) = HeaderValue::from_str(h2fp) {
+                up_parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-h2fp"), v);
+            }
         }
         up_parts.headers.insert(
             HeaderName::from_static("x-guard-tls-browser"),

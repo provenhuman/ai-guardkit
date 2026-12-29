@@ -958,13 +958,30 @@ impl GuardCore {
     /// Main entry: score the request and pick an action. Stamps the session ts.
     pub fn inspect(&self, ctx: Ctx<'_>) -> Verdict {
         let rt = self.runtime_snapshot();
-        self.inspect_with_bundle(ctx, &rt)
+        self.inspect_with_bundle_and_h2fp(ctx, &rt, None)
+    }
+
+    /// Evaluate a request with an optional HTTP/2 initial frame fingerprint (`h2fp`) while
+    /// preserving the `Ctx` struct contract unchanged.
+    pub fn inspect_with_h2fp(&self, ctx: Ctx<'_>, h2fp: Option<&str>) -> Verdict {
+        let rt = self.runtime_snapshot();
+        self.inspect_with_bundle_and_h2fp(ctx, &rt, h2fp)
     }
 
     /// Score the request using a caller-supplied immutable `RuntimeBundle` snapshot so config,
     /// thresholds, policies, model weights, and trace `config_version` stay strictly identical
     /// across the entire request lifecycle.
     pub fn inspect_with_bundle(&self, ctx: Ctx<'_>, rt: &crate::RuntimeBundle) -> Verdict {
+        self.inspect_with_bundle_and_h2fp(ctx, rt, None)
+    }
+
+    /// Score the request using an explicit immutable `RuntimeBundle` and optional HTTP/2 `h2fp`.
+    pub fn inspect_with_bundle_and_h2fp(
+        &self,
+        ctx: Ctx<'_>,
+        rt: &crate::RuntimeBundle,
+        h2fp: Option<&str>,
+    ) -> Verdict {
         let cfg = &rt.cfg;
         let sid = Self::resolve_sid_cfg(&ctx, cfg);
 
@@ -1291,6 +1308,115 @@ impl GuardCore {
 
         #[cfg(not(feature = "ml-classifier"))]
         let _ = (timing_cv, recent_paths_len);
+
+        // Opt-in pre-decision shadow feature export (`guardkit.features.v1` JSONL):
+        // written strictly BEFORE ML classifier and declarative policy overrides so offline
+        // calibration captures raw observed features with explicit `None` missingness.
+        if let Some(ref export_path) = cfg.obs.shadow_feature_export_path {
+            let trimmed = export_path.trim();
+            if !trimmed.is_empty() {
+                let max_pages = cfg.nav_velocity_max_pages.max(2) as f32;
+                let mut observed_features = std::collections::BTreeMap::new();
+                observed_features.insert(
+                    "tls_non_browser".to_string(),
+                    ctx.ja3_browser.map(|b| if b { 0.0 } else { 1.0 }),
+                );
+                observed_features.insert(
+                    "ua_automated".to_string(),
+                    Some(if UA_PATTERNS.iter().any(|p| ua.contains(p)) {
+                        1.0
+                    } else {
+                        0.0
+                    }),
+                );
+                observed_features.insert(
+                    "missing_accept_lang".to_string(),
+                    Some(
+                        if ctx
+                            .headers
+                            .keys()
+                            .any(|k| k.eq_ignore_ascii_case("accept-language"))
+                        {
+                            0.0
+                        } else {
+                            1.0
+                        },
+                    ),
+                );
+                observed_features.insert(
+                    "missing_sec_fetch".to_string(),
+                    if ctx.method.eq_ignore_ascii_case("GET") {
+                        Some(if has_sec { 0.0 } else { 1.0 })
+                    } else {
+                        None
+                    },
+                );
+                observed_features.insert(
+                    "timing_regularity".to_string(),
+                    if verified_session && ts_len >= 6 {
+                        timing_cv.map(|c| (1.0 - c.clamp(0.0, 1.0)) as f32)
+                    } else {
+                        None
+                    },
+                );
+                observed_features.insert(
+                    "nav_velocity_ratio".to_string(),
+                    if verified_session && track_nav {
+                        Some(((recent_paths_len as f32) / max_pages).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    },
+                );
+                observed_features.insert(
+                    "js_automated".to_string(),
+                    if verified_session && js_env_seen {
+                        Some(if automated_js { 1.0 } else { 0.0 })
+                    } else {
+                        None
+                    },
+                );
+                observed_features.insert(
+                    "js_clock_skew".to_string(),
+                    if verified_session && js_clock_seen {
+                        Some(if clock_skew_js { 1.0 } else { 0.0 })
+                    } else {
+                        None
+                    },
+                );
+                let snap = obs::PreDecisionFeatureSnapshot {
+                    schema: "guardkit.features.v1".to_string(),
+                    ts_ms: now_ms(),
+                    config_version: rt.version,
+                    method: ctx.method.to_string(),
+                    path: ctx.path.unwrap_or("/").to_string(),
+                    ja4: ctx.ja4.map(str::to_string),
+                    ja4h: ctx.ja4h.map(str::to_string),
+                    h2fp: h2fp.map(str::to_string),
+                    tls_browser: ctx.ja3_browser,
+                    session_verified: verified_session,
+                    observed_features,
+                    unknowns: unknowns.iter().map(|s| (*s).to_string()).collect(),
+                    base_signals: sig.iter().map(|s| s.name.to_string()).collect(),
+                };
+                if let Ok(line) = serde_json::to_string(&snap) {
+                    let _g = self
+                        .feature_export_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.create(true).append(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    if let Ok(mut f) = opts.open(trimmed) {
+                        use std::io::Write;
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+            }
+        }
 
         // Optional local behavioral classifier (`--features ml-classifier`):
         // strictly respects unobserved channels (`None`) per independent source, evaluates

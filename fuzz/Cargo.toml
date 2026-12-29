@@ -1,0 +1,61 @@
+[package]
+name = "guardkit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+guardkit-core = { path = "../crates/guardkit-core" }
+
+[[bin]]
+name = "fuzz_ja4"
+path = "fuzz_targets/fuzz_ja4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ja4h"
+path = "fuzz_targets/fuzz_ja4h.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h2fp"
+path = "fuzz_targets/fuzz_h2fp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_stream_inject"
+path = "fuzz_targets/fuzz_stream_inject.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mcp"
+path = "fuzz_targets/fuzz_mcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_policy_dsl"
+path = "fuzz_targets/fuzz_policy_dsl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_normalize_path"
+path = "fuzz_targets/fuzz_normalize_path.rs"
+test = false
+doc = false
+bench = false

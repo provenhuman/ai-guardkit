@@ -44,6 +44,10 @@ enum AuthorizedPaymentInner {
     PrepaidReserved {
         payer: String,
     },
+    RedisPrepaidReserved {
+        payer: String,
+        ledger: crate::redis_sync::RedisCreditLedger,
+    },
     LocalReceiptReserved {
         receipt: ReservedLocalReceipt,
     },
@@ -65,6 +69,17 @@ impl Drop for AuthorizedPayment {
             AuthorizedPaymentInner::PrepaidReserved { payer } => {
                 self.core.lock_paywall().refund_prepaid_reservation(payer);
             }
+            AuthorizedPaymentInner::RedisPrepaidReserved { payer, ledger } => {
+                let l = ledger.clone();
+                let p = payer.clone();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        if let Err(e) = l.refund_reservation(&p).await {
+                            eprintln!("warning: redis prepaid credit refund failed for '{p}': {e}");
+                        }
+                    });
+                }
+            }
             AuthorizedPaymentInner::LocalReceiptReserved { receipt } => {
                 self.core.lock_paywall().release_local_receipt(receipt);
             }
@@ -81,7 +96,8 @@ impl AuthorizedPayment {
     pub(crate) fn upstream_payment_header(&self) -> Option<(String, PaymentStatus, &'static str)> {
         match &self.inner {
             AuthorizedPaymentInner::Free => None,
-            AuthorizedPaymentInner::PrepaidReserved { payer } => Some((
+            AuthorizedPaymentInner::PrepaidReserved { payer }
+            | AuthorizedPaymentInner::RedisPrepaidReserved { payer, .. } => Some((
                 format!("reserved:{payer}"),
                 PaymentStatus::Reserved,
                 "prepaid_credits",
@@ -331,12 +347,35 @@ pub(crate) async fn authorize_paywall(
                 disarmed: true,
             });
         }
-        if let Some(payer) = pw.reserve_prepaid_credit(verified_wba_operator, Some(sid)) {
-            return AuthorizePaywallOutcome::Authorized(AuthorizedPayment {
-                core: h.core.clone(),
-                inner: AuthorizedPaymentInner::PrepaidReserved { payer },
-                disarmed: false,
-            });
+        if h.redis_credits.is_none() {
+            if let Some(payer) = pw.reserve_prepaid_credit(verified_wba_operator, Some(sid)) {
+                return AuthorizePaywallOutcome::Authorized(AuthorizedPayment {
+                    core: h.core.clone(),
+                    inner: AuthorizedPaymentInner::PrepaidReserved { payer },
+                    disarmed: false,
+                });
+            }
+        }
+    }
+    if let Some(ref ledger) = h.redis_credits {
+        for candidate in [verified_wba_operator, Some(sid)].into_iter().flatten() {
+            match ledger.reserve_credit(candidate).await {
+                Ok(true) => {
+                    return AuthorizePaywallOutcome::Authorized(AuthorizedPayment {
+                        core: h.core.clone(),
+                        inner: AuthorizedPaymentInner::RedisPrepaidReserved {
+                            payer: candidate.to_string(),
+                            ledger: ledger.clone(),
+                        },
+                        disarmed: false,
+                    });
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("warning: redis atomic credit reserve failed for '{candidate}': {e}");
+                    break;
+                }
+            }
         }
     }
 
@@ -488,6 +527,44 @@ pub(crate) async fn finalize_authorized_paywall(
                     }
                 }
                 _ => FinalizePaywallOutcome::Rejected(build_402_response(
+                    &cfg.paywall,
+                    norm_path,
+                    "payment_required",
+                )),
+            }
+        }
+        AuthorizedPaymentInner::RedisPrepaidReserved { payer, ledger } => {
+            match ledger.commit_reservation(payer).await {
+                Ok(true) => {
+                    let remaining = ledger.balance_of(payer).await.unwrap_or(0);
+                    let resp_json = serde_json::json!({
+                        "x402Version": 2,
+                        "success": true,
+                        "settled": true,
+                        "method": "prepaid_credits",
+                        "payer": payer,
+                        "remainingCredits": remaining,
+                        "resource": norm_path,
+                    })
+                    .to_string();
+                    let payment_response_b64 =
+                        guardkit_core::web_bot_auth::base64_std_encode(resp_json.as_bytes());
+                    h.core.record_paywall_settlement(
+                        norm_path,
+                        method,
+                        sid,
+                        payer,
+                        "prepaid_credits",
+                        None,
+                    );
+                    FinalizePaywallOutcome::Settled {
+                        payer: Some(payer.clone()),
+                        method: Some("prepaid_credits"),
+                        payment_response_b64: Some(payment_response_b64),
+                        persist_status: "redis_atomic",
+                    }
+                }
+                Ok(false) | Err(_) => FinalizePaywallOutcome::Rejected(build_402_response(
                     &cfg.paywall,
                     norm_path,
                     "payment_required",

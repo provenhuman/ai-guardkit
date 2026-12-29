@@ -354,6 +354,10 @@ pub struct StoreCfg {
     /// Expiration TTL applied to the synchronized Redis / Valkey state key in seconds (default: 86400).
     #[serde(default = "default_redis_ttl_s")]
     pub redis_ttl_s: u64,
+    /// Use atomic Redis / Valkey Lua scripts for multi-node prepaid credit reserve/commit/refund
+    /// instead of eventual-consistency snapshot sync (default: `false`).
+    #[serde(default)]
+    pub redis_atomic_credits: bool,
 }
 fn sttl() -> u64 { 3600 }
 fn cttl() -> u64 { 300 }
@@ -376,6 +380,7 @@ impl Default for StoreCfg {
             redis_key: default_redis_key(),
             redis_sync_interval_s: default_redis_sync_s(),
             redis_ttl_s: default_redis_ttl_s(),
+            redis_atomic_credits: false,
         }
     }
 }

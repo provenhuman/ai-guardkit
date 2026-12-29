@@ -22,6 +22,8 @@ use crate::proxy::ConnTlsMeta;
 const MAX_CLIENT_HELLO_BYTES: usize = 16 * 1024;
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const H2_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
+const H2_PEEK_MAX_BYTES: usize = 1024;
 
 /// Replays already-read ClientHello bytes to `rustls` before reading from the underlying stream.
 pub struct PrefixedStream<S> {
@@ -115,11 +117,13 @@ pub fn build_tls_acceptor_from_pem(
 
 /// Capture the initial TLS ClientHello record, compute JA4 + classification, and complete the
 /// TLS handshake via `rustls` without losing a single byte.
+/// When ALPN negotiates `h2`, performs a single bounded peek (no loop, avoiding any handshake
+/// deadlock) to extract the client's HTTP/2 `SETTINGS`/`WINDOW_UPDATE`/`PRIORITY` fingerprint.
 pub async fn accept_with_ja4(
     mut sock: TcpStream,
     acceptor: &TlsAcceptor,
     core: &GuardCore,
-) -> Result<(TlsStream<PrefixedStream<TcpStream>>, Option<ConnTlsMeta>), String> {
+) -> Result<(PrefixedStream<TlsStream<PrefixedStream<TcpStream>>>, Option<ConnTlsMeta>), String> {
     let buf = tokio::time::timeout(CLIENT_HELLO_TIMEOUT, read_client_hello_record(&mut sock))
         .await
         .map_err(|_| "timeout reading TLS ClientHello".to_string())?
@@ -132,10 +136,11 @@ pub async fn accept_with_ja4(
         sni: info.sni,
         alpn: info.alpn,
         negotiated_alpn: None,
+        h2fp: None,
     });
 
     let prefixed = PrefixedStream::new(buf, sock);
-    let tls_stream = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(prefixed))
+    let mut tls_stream = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(prefixed))
         .await
         .map_err(|_| "TLS handshake timeout".to_string())?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
@@ -147,12 +152,29 @@ pub async fn accept_with_ja4(
         .and_then(|b| std::str::from_utf8(b).ok())
         .map(str::to_string);
 
+    let mut h2_prefix = Vec::new();
+    let mut h2fp_hash: Option<String> = None;
+    if negotiated_alpn.as_deref() == Some("h2") {
+        // Single bounded read ONLY — never loop for a second read so HTTP/2 clients waiting
+        // on the server SETTINGS frame can never deadlock.
+        let mut peek_buf = [0u8; H2_PEEK_MAX_BYTES];
+        if let Ok(Ok(n)) = tokio::time::timeout(H2_PEEK_TIMEOUT, tls_stream.read(&mut peek_buf)).await
+        {
+            if n > 0 {
+                h2fp_hash = guardkit_core::h2fp::parse_h2_initial_frames(&peek_buf[..n])
+                    .map(|fp| fp.hash);
+                h2_prefix.extend_from_slice(&peek_buf[..n]);
+            }
+        }
+    }
+
     let meta = meta.map(|mut m| {
         m.negotiated_alpn = negotiated_alpn;
+        m.h2fp = h2fp_hash;
         m
     });
 
-    Ok((tls_stream, meta))
+    Ok((PrefixedStream::new(h2_prefix, tls_stream), meta))
 }
 
 async fn read_client_hello_record(sock: &mut TcpStream) -> io::Result<Vec<u8>> {

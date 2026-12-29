@@ -76,7 +76,13 @@ async fn spawn_header_echo_upstream() -> SocketAddr {
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("")
                                 .to_string();
-                            let body = format!("ja4={ja4}|browser={is_browser}|score={score}|proto={proto}");
+                            let h2fp = req
+                                .headers()
+                                .get("x-guard-h2fp")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let body = format!("ja4={ja4}|browser={is_browser}|score={score}|proto={proto}|h2fp={h2fp}");
                             Ok::<_, std::convert::Infallible>(
                                 Response::builder()
                                     .status(StatusCode::OK)
@@ -170,13 +176,15 @@ async fn tls_rustls_client_is_fingerprinted_with_ja4_and_flagged_as_non_browser(
     let (status, body) = https_get(proxy_addr, &cert, "/").await;
     assert_eq!(status, StatusCode::OK);
 
-    // Parse echoed `ja4=...|browser=...|score=...|proto=...`
+    // Parse echoed `ja4=...|browser=...|score=...|proto=...|h2fp=...`
     let parts: Vec<&str> = body.split('|').collect();
-    assert_eq!(parts.len(), 4, "unexpected upstream echo: {body}");
+    assert_eq!(parts.len(), 5, "unexpected upstream echo: {body}");
     let ja4 = parts[0].strip_prefix("ja4=").unwrap();
     let browser = parts[1].strip_prefix("browser=").unwrap();
     let score = parts[2].strip_prefix("score=").unwrap();
     let proto = parts[3].strip_prefix("proto=").unwrap();
+    let h2fp = parts[4].strip_prefix("h2fp=").unwrap();
+    assert_eq!(h2fp, "", "http/1.1 connection must not emit h2fp");
 
     // Must be a real 36-char FoxIO JA4 for TLS 1.3 + domain SNI + http/1.1 ALPN
     assert_eq!(ja4.len(), 36, "invalid JA4 length: {ja4}");
@@ -259,6 +267,10 @@ async fn tls_http2_alpn_negotiation_and_ja4_work() {
     assert!(
         body.contains("ja4=t13d") && body.contains("h2_"),
         "expected h2 JA4, got {body}"
+    );
+    assert!(
+        body.contains("|h2fp=h2_"),
+        "expected forwarded x-guard-h2fp header, got {body}"
     );
 }
 

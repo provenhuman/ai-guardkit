@@ -100,6 +100,7 @@ async fn handle_inner(
             proto: proto_label.to_string(),
             ja4: tls_meta.map(|m| m.ja4.clone()),
             ja4h: Some(ja4h.clone()),
+            h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
             score: 100,
             action: "block".to_string(),
             signals: vec![reason.to_string()],
@@ -251,6 +252,7 @@ async fn handle_inner(
                 proto: proto_label.to_string(),
                 ja4: tls_meta.map(|m| m.ja4.clone()),
                 ja4h: Some(ja4h.clone()),
+                h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                 score: 100,
                 action: "rate_limited".to_string(),
                 signals: vec!["rate_limited".to_string()],
@@ -311,6 +313,7 @@ async fn handle_inner(
                     proto: proto_label.to_string(),
                     ja4: tls_meta.map(|m| m.ja4.clone()),
                     ja4h: Some(ja4h.clone()),
+                    h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                     score: 100,
                     action: "block".to_string(),
                     signals: vec![reason.to_string()],
@@ -397,6 +400,7 @@ async fn handle_inner(
                         proto: proto_label.to_string(),
                         ja4: tls_meta.map(|m| m.ja4.clone()),
                         ja4h: Some(ja4h.clone()),
+                        h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                         score: 100,
                         action: "block".to_string(),
                         signals: vec![reason.to_string()],
@@ -458,7 +462,8 @@ async fn handle_inner(
             ja4h: Some(&ja4h),
             path: Some(&norm_path),
         };
-        h.core.inspect_with_bundle(ctx, &rt)
+        h.core
+            .inspect_with_bundle_and_h2fp(ctx, &rt, tls_meta.and_then(|m| m.h2fp.as_deref()))
     };
     if let Some(sh_act) = shadowed_action {
         verdict.action = sh_act;
@@ -689,6 +694,7 @@ async fn handle_inner(
             proto: proto_label.to_string(),
             ja4: verdict.ja4.clone(),
             ja4h: verdict.ja4h.clone(),
+            h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
             score: verdict.score,
             action: effective_action.to_string(),
             signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
@@ -793,6 +799,7 @@ async fn handle_inner(
             proto: proto_label.to_string(),
             ja4: verdict.ja4.clone(),
             ja4h: verdict.ja4h.clone(),
+            h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
             score: verdict.score,
             action: if mcp_blocked || status >= 400 {
                 "block".to_string()
@@ -840,6 +847,7 @@ async fn handle_inner(
             proto: proto_label.to_string(),
             ja4: verdict.ja4.clone(),
             ja4h: verdict.ja4h.clone(),
+            h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
             score: verdict.score,
             action: if llm_blocked || status >= 400 {
                 "block".to_string()
@@ -980,6 +988,7 @@ async fn handle_inner(
                     proto: proto_label.to_string(),
                     ja4: verdict.ja4.clone(),
                     ja4h: verdict.ja4h.clone(),
+                    h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                     score: verdict.score,
                     action: effective_action.to_string(),
                     signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
@@ -1010,6 +1019,7 @@ async fn handle_inner(
                     proto: proto_label.to_string(),
                     ja4: verdict.ja4.clone(),
                     ja4h: verdict.ja4h.clone(),
+                    h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                     score: verdict.score,
                     action: effective_action.to_string(),
                     signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
@@ -1083,6 +1093,7 @@ async fn handle_inner(
         proto: proto_label.to_string(),
         ja4: verdict.ja4.clone(),
         ja4h: verdict.ja4h.clone(),
+        h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
         score: verdict.score,
         action: effective_action.to_string(),
         signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),

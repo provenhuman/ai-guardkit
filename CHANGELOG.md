@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-29
+
+### Added
+- **Multi-node atomic prepaid credit ledger (`store.redis_atomic_credits`):** opt-in Redis/Valkey Lua (`EVAL`) atomic `reserve_credit`, `commit_reservation`, and `refund_reservation` operations (plus `HINCRBY` `add_credits` and `HGET` `balance_of` / `reserved_of`) preventing parallel double-spend across horizontally scaled GuardKit nodes and guaranteeing refunds never over-refund. Wired into `authorize_paywall` / `finalize_authorized_paywall` (with async RAII `Drop` refund), `POST /__ghp/topup`, `POST /paywall/credits`, and `guardkit doctor` (`[PASS] redis_paywall_atomic` when enabled, keeping `[WARN] redis_paywall_single_writer` for snapshot-only mode). Bounded RESP2 Array parsing added to `redis_sync.rs`.
+- **HTTP/2 initial frame fingerprinting (`h2fp`):** pure-Rust, panic-free HTTP/2 client connection preface & initial frame parser (`guardkit_core::h2fp`, `#![forbid(unsafe_code)]`) extracting Akamai-style `SETTINGS` order/values, stream-0 `WINDOW_UPDATE`, and initial `PRIORITY` frames into a deterministic `h2_{12hex}` hash. Captured in `tls.rs` via a single bounded non-looping peek (<= 1024 bytes, 2s timeout, avoiding HTTP/2 handshake deadlocks), stripped on ingress and forwarded as authoritative `X-Guard-H2FP`, recorded in `TraceRecord` / structured JSON logs, and exported as OTLP span attribute `guardkit.h2fp`.
+- **Fuzzing harness & deterministic parser smoke suite:** added standalone `fuzz/` crate (`cargo-fuzz` / `libfuzzer-sys`, kept outside the root workspace) with 7 targets (`fuzz_ja4`, `fuzz_ja4h`, `fuzz_h2fp`, `fuzz_stream_inject`, `fuzz_mcp`, `fuzz_policy_dsl`, `fuzz_normalize_path`), plus `crates/guardkit-core/tests/parser_fuzz_smoke.rs` running 2,800 deterministic PRNG-mutated adversarial inputs across all 7 parsers on stable Rust during `cargo test --workspace`.
+- **Opt-in pre-decision shadow feature export (`obs.shadow_feature_export_path`):** appends `guardkit.features.v1` JSONL snapshots (`PreDecisionFeatureSnapshot`) strictly before ML classifier scoring and declarative policy overrides, preserving explicit `null` (`None`) missingness for unobserved channels alongside `ja4`, `ja4h`, and `h2fp`.
+
 ## [0.4.1] - 2026-12-29
 
 ### Security & Reliability

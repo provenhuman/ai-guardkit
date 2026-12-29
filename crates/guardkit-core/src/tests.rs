@@ -1359,3 +1359,59 @@ fn reload_threat_feed_fails_closed_on_missing_invalid_or_rollback_and_replaces_v
     assert_eq!(core.threat_feed_summary()["version"].as_u64(), Some(3));
     let _ = std::fs::remove_file(&bad_path);
 }
+
+#[test]
+fn shadow_feature_export_writes_pre_decision_jsonl_with_explicit_missingness() {
+    let export_path =
+        std::env::temp_dir().join(format!("gk-shadow-features-{}.jsonl", random_hex(8)));
+    let mut cfg = Config::default();
+    cfg.obs.shadow_feature_export_path = Some(export_path.to_string_lossy().into_owned());
+    // Add a policy rule that overrides action to "block" to prove snapshot is strictly pre-policy
+    cfg.policies = vec![serde_json::from_value(serde_json::json!({
+        "id": "override_all",
+        "enabled": true,
+        "when": { "field": "path", "op": "prefix", "value": "/docs" },
+        "then": { "action": "block", "reason": "policy_override_test" }
+    }))
+    .unwrap()];
+
+    let core = GuardCore::new(Some(cfg));
+    let mut headers = HashMap::new();
+    headers.insert("accept-language".to_string(), "en-US,en;q=0.9".to_string());
+    let verdict = core.inspect_with_h2fp(
+        Ctx {
+            headers: &headers,
+            method: "GET",
+            ua: "Mozilla/5.0",
+            ip: "198.51.100.5",
+            session: None,
+            ja3_browser: Some(true),
+            ja4: Some("t13d1516h2_abc_def"),
+            ja4h: Some("ge20nn01enus_112233445566_000000000000_000000000000"),
+            path: Some("/docs/start"),
+        },
+        Some("h2_deadbeefcafe"),
+    );
+    assert_eq!(verdict.action, "block");
+
+    let raw = std::fs::read_to_string(&export_path).expect("feature export JSONL written");
+    let _ = std::fs::remove_file(&export_path);
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let snap: obs::PreDecisionFeatureSnapshot =
+        serde_json::from_str(lines[0]).expect("valid PreDecisionFeatureSnapshot JSON");
+    assert_eq!(snap.schema, "guardkit.features.v1");
+    assert_eq!(snap.h2fp.as_deref(), Some("h2_deadbeefcafe"));
+    assert_eq!(snap.ja4.as_deref(), Some("t13d1516h2_abc_def"));
+    assert_eq!(snap.observed_features.get("tls_non_browser"), Some(&Some(0.0)));
+    assert_eq!(snap.observed_features.get("missing_accept_lang"), Some(&Some(0.0)));
+    assert_eq!(snap.observed_features.get("missing_sec_fetch"), Some(&Some(1.0)));
+    // Unobserved channels MUST remain explicit None (null in JSON), never imputed to 0.0
+    assert_eq!(snap.observed_features.get("timing_regularity"), Some(&None));
+    assert_eq!(snap.observed_features.get("js_automated"), Some(&None));
+    assert_eq!(snap.observed_features.get("js_clock_skew"), Some(&None));
+    assert!(
+        !snap.base_signals.iter().any(|s| s == "policy_rule"),
+        "snapshot must be emitted strictly BEFORE declarative policy overrides"
+    );
+}

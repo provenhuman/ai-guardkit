@@ -103,6 +103,7 @@ pub struct ConnTlsMeta {
     pub sni: Option<String>,
     pub alpn: Option<String>,
     pub negotiated_alpn: Option<String>,
+    pub h2fp: Option<String>,
 }
 
 pub(crate) fn full_body(b: impl Into<Bytes>) -> ProxyBody {
@@ -162,6 +163,7 @@ pub(crate) struct Handler {
     pub(crate) wba_cache: crate::wba_fetch::WbaDirectoryCache,
     pub(crate) tarpit_sem: Arc<Semaphore>,
     pub(crate) trust_proxy_headers: bool,
+    pub(crate) redis_credits: Option<crate::redis_sync::RedisCreditLedger>,
 }
 
 impl Handler {
@@ -174,6 +176,7 @@ impl Handler {
         let buffered_client: Client<UpstreamConnector, Full<Bytes>> =
             Client::builder(TokioExecutor::new()).build(connector);
         let max_conc = cfg.tarpit.max_concurrent.max(1);
+        let redis_credits = crate::redis_sync::RedisCreditLedger::from_config(&cfg.store)?;
         Ok(Self {
             upstream: upstream.trim_end_matches('/').to_string(),
             core,
@@ -182,6 +185,7 @@ impl Handler {
             wba_cache: crate::wba_fetch::WbaDirectoryCache::new(),
             tarpit_sem: Arc::new(Semaphore::new(max_conc)),
             trust_proxy_headers: opts.trust_proxy_headers,
+            redis_credits,
         })
     }
 }

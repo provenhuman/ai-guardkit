@@ -156,6 +156,7 @@ pub(crate) async fn handle_llm_request(
     for hname in [
         "x-guard-ja4",
         "x-guard-ja4h",
+        "x-guard-h2fp",
         "x-guard-tls-browser",
         "x-guard-score",
         "x-guard-action",

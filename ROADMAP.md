@@ -1,21 +1,21 @@
 # Roadmap
 
-Forward-looking roadmap for `ai-guardkit`. Completed milestones (`v0.1.0` through `v0.4.1`) are documented in [CHANGELOG.md](CHANGELOG.md).
+Forward-looking roadmap for `ai-guardkit`. Completed milestones (`v0.1.0` through `v0.4.2`) are documented in [CHANGELOG.md](CHANGELOG.md).
 
 > Standards in this space (MCP, IETF RFC 9421 Web Bot Auth, AIPREF, RSL, x402) evolve quickly. Draft-backed protocol adapters are version-pinned in `guard.json` and covered by conformance test vectors (`crates/guardkit-core/tests/conformance_vectors.rs`).
 
 ---
 
-## Next: `v0.4.2` — Backlog Hardening, Fuzzing & Protocol Fingerprinting
+## Completed: `v0.4.2` — Backlog Hardening, Fuzzing & Protocol Fingerprinting
 
-- [ ] **Multi-node atomic prepaid credit ledger:** Redis/Valkey Lua atomic `reserve`/`commit`/`refund`/`add` operations for distributed `paywall_credits` across horizontally scaled nodes (single-node `--state-file` already fsyncs synchronously on credit grants and uses staged topup isolation).
-- [ ] **Continuous fuzzing (`cargo-fuzz`):** fuzz targets and deterministic regression corpus for untrusted ingress parsers (`ja4.rs` multi-record `ClientHello`, `ja4h.rs`, `stream_inject.rs`, `mcp.rs` JSON-RPC/SSE, `policy_dsl.rs`, `obs::normalize_path`).
-- [ ] **HTTP/2 `SETTINGS` & `WINDOW_UPDATE` fingerprinting:** complement `JA4` / `JA4H` with HTTP/2 frame-level fingerprints (Akamai-style `h2fp`) to raise the bar against `curl_cffi` / `uTLS` TLS-only impersonation.
-- [ ] **Opt-in pre-decision shadow feature export:** local versioned JSONL snapshot export (captured before policy/ML rules run) for operators performing offline calibration studies without affecting live enforcement.
+- [x] **Multi-node atomic prepaid credit ledger:** opt-in `store.redis_atomic_credits` using Redis/Valkey Lua atomic `reserve`/`commit`/`refund`/`add` operations for distributed `paywall_credits` across horizontally scaled nodes.
+- [x] **Continuous fuzzing (`cargo-fuzz`):** standalone `fuzz/` harness with 7 targets (`ja4`, `ja4h`, `h2fp`, `stream_inject`, `mcp`, `policy_dsl`, `normalize_path`) plus deterministic stable-Rust smoke fuzzing in `crates/guardkit-core/tests/parser_fuzz_smoke.rs`.
+- [x] **HTTP/2 `SETTINGS` & `WINDOW_UPDATE` fingerprinting:** Akamai-style `h2fp` (`h2_{12hex}`) complementing `JA4` / `JA4H` across upstream headers (`X-Guard-H2FP`), traces, JSON logs, and OTLP spans.
+- [x] **Opt-in pre-decision shadow feature export:** `obs.shadow_feature_export_path` writing `guardkit.features.v1` JSONL snapshots before ML classifier & policy overrides with explicit missingness.
 
 ---
 
-## Planned: `v0.5.0` — Publisher Verified Manifest (MCP & x402)
+## Next: `v0.5.0` — Publisher Verified Manifest (MCP & x402)
 
 - [ ] **Independent opt-in MCP & x402 manifest profiles:** open specification defining canonical SHA-256 digests of the HTTP 402 challenge, `payTo` address, and complete `tools/list` catalog (v2 schema).
 - [ ] **Ed25519-signed approved-state manifest:** verifiable manifest endpoint with monotonic version history, domain binding, key rotation, and revocation semantics.
