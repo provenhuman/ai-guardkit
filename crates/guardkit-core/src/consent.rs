@@ -397,7 +397,7 @@ pub fn render_rsl_xml(cfg: &ConsentCfg, paywall: &crate::paywall::PaywallCfg) ->
     if cfg.purpose_policies.train.eq_ignore_ascii_case("block") || cfg.tdm_reservation {
         rules.push_str("      <prohibits type=\"usage\">ai-train</prohibits>\n");
     }
-    if !cfg.purpose_policies.search.eq_ignore_ascii_case("block") {
+    if cfg.purpose_policies.search.eq_ignore_ascii_case("allow") {
         rules.push_str("      <permits type=\"usage\">search</permits>\n");
     }
     if paywall.enabled && cfg.purpose_policies.ai_input.eq_ignore_ascii_case("paywall") {
@@ -417,11 +417,30 @@ pub fn render_rsl_xml(cfg: &ConsentCfg, paywall: &crate::paywall::PaywallCfg) ->
 }
 
 /// Merge Cloudflare Content Signals into an existing (or empty) `robots.txt` body.
+/// Preserves any existing `Content-Signal:` directive untouched; otherwise derives `search`,
+/// `ai-input`, and `ai-train` consistently from `cfg.purpose_policies` and `cfg.tdm_reservation`.
 pub fn merge_robots_txt(existing: Option<&str>, cfg: &ConsentCfg) -> String {
     let base = existing.unwrap_or("").trim_end();
     if base.to_ascii_lowercase().contains("content-signal:") {
         return format!("{base}\n");
     }
+    let search_sig = if cfg.purpose_policies.search.eq_ignore_ascii_case("allow") {
+        "yes"
+    } else {
+        "no"
+    };
+    let ai_input_sig =
+        if !cfg.tdm_reservation && cfg.purpose_policies.ai_input.eq_ignore_ascii_case("allow") {
+            "yes"
+        } else {
+            "no"
+        };
+    let ai_train_sig =
+        if !cfg.tdm_reservation && cfg.purpose_policies.train.eq_ignore_ascii_case("allow") {
+            "yes"
+        } else {
+            "no"
+        };
     let mut out = String::new();
     if !base.is_empty() {
         out.push_str(base);
@@ -429,7 +448,9 @@ pub fn merge_robots_txt(existing: Option<&str>, cfg: &ConsentCfg) -> String {
     }
     out.push_str("# GuardKit AI Usage & Content Signals\n");
     out.push_str("User-agent: *\n");
-    out.push_str("Content-Signal: search=yes, ai-input=no, ai-train=no\n");
+    out.push_str(&format!(
+        "Content-Signal: search={search_sig}, ai-input={ai_input_sig}, ai-train={ai_train_sig}\n"
+    ));
     if let Some(ref rsl) = cfg.rsl_license_url {
         if !rsl.trim().is_empty() {
             out.push_str(&format!("License: {}\n", rsl.trim()));
@@ -712,6 +733,31 @@ mod tests {
         let robots = merge_robots_txt(Some("User-agent: *\nDisallow: /admin"), &cfg);
         assert!(robots.contains("Content-Signal: search=yes, ai-input=no, ai-train=no"));
         assert!(robots.contains("License: https://example.com/rsl.xml"));
+
+        // Policy alignment: search=block / tarpit -> search=no in both RSL and robots.txt
+        let mut block_search = cfg.clone();
+        block_search.purpose_policies.search = "block".into();
+        let rsl_blocked = render_rsl_xml(&block_search, &Default::default());
+        assert!(!rsl_blocked.contains("<permits type=\"usage\">search</permits>"));
+        let robots_blocked = merge_robots_txt(None, &block_search);
+        assert!(robots_blocked.contains("Content-Signal: search=no, ai-input=no, ai-train=no"));
+
+        let mut tarpit_search = cfg.clone();
+        tarpit_search.purpose_policies.search = "tarpit".into();
+        assert!(!render_rsl_xml(&tarpit_search, &Default::default())
+            .contains("<permits type=\"usage\">search</permits>"));
+        assert!(merge_robots_txt(None, &tarpit_search).contains("search=no"));
+
+        // ai-input=allow only emits yes when tdm_reservation=false
+        let mut open_ai = cfg.clone();
+        open_ai.tdm_reservation = false;
+        open_ai.purpose_policies.ai_input = "allow".into();
+        assert!(merge_robots_txt(None, &open_ai)
+            .contains("Content-Signal: search=yes, ai-input=yes, ai-train=no"));
+
+        // Existing manual Content-Signal directive is preserved untouched
+        let custom = "User-agent: *\nContent-Signal: search=yes, ai-input=yes, ai-train=yes";
+        assert_eq!(merge_robots_txt(Some(custom), &block_search), format!("{custom}\n"));
     }
 
     #[test]

@@ -132,6 +132,26 @@ impl TraceBuffer {
         out
     }
 
+    pub fn pending_otlp_len(&self) -> usize {
+        self.pending_otlp.len()
+    }
+
+    pub fn record_otlp_dropped(&mut self, count: u64) {
+        self.dropped_otlp = self.dropped_otlp.saturating_add(count);
+    }
+
+    /// Re-queue a transiently failed OTLP batch at the front in original order while enforcing
+    /// `MAX_PENDING_OTLP_TRACES`. Any excess oldest records are counted in `dropped_otlp`.
+    pub fn requeue_otlp_front(&mut self, batch: Vec<TraceRecord>) {
+        for rec in batch.into_iter().rev() {
+            if self.pending_otlp.len() >= MAX_PENDING_OTLP_TRACES {
+                self.dropped_otlp = self.dropped_otlp.saturating_add(1);
+                continue;
+            }
+            self.pending_otlp.push_front(rec);
+        }
+    }
+
     pub fn query(
         &self,
         limit: usize,

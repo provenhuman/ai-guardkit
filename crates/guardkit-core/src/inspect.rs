@@ -635,6 +635,7 @@ impl GuardCore {
             .map(|(k, v)| (k.clone(), (v.used, v.revoked)))
             .collect();
         StateSnapshot {
+            origin_instance_id: Some(self.instance_id.clone()),
             sessions,
             challenges: g.challenges.clone(),
             attributions: g.attributions.clone(),
@@ -687,7 +688,11 @@ impl GuardCore {
             g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
         }
 
-        if !snap.paywall_credits.is_empty() {
+        let is_self_snapshot = snap
+            .origin_instance_id
+            .as_deref()
+            .is_some_and(|id| id == self.instance_id);
+        if !is_self_snapshot && !snap.paywall_credits.is_empty() {
             self.lock_paywall().import_credits(snap.paywall_credits);
         }
         if !snap.paywall_settlements.is_empty() {
@@ -713,6 +718,13 @@ impl GuardCore {
             }
         }
         merged_sessions
+    }
+
+    /// Merge an incoming snapshot during periodic background sync (e.g. Redis/Valkey).
+    /// Skips self-originated credit snapshots and never uses `max()` to overwrite locally tracked
+    /// credit balances (including accounts spent down to `0`).
+    pub fn import_state_periodic(&self, snap: StateSnapshot) -> usize {
+        self.import_state(snap)
     }
 
     /// Atomically persist current state to a JSON file on disk (serialized via `state_save_lock`,

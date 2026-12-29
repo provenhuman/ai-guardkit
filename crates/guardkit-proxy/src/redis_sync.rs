@@ -230,8 +230,27 @@ async fn connect_authenticated(ep: &RedisEndpoint) -> Result<BufReader<TcpStream
     Ok(reader)
 }
 
+/// Read-only startup restore from Redis/Valkey (`GET key` -> `core.import_state`).
+/// Never writes back to Redis during initial recovery.
+pub async fn restore_from_redis(
+    ep: &RedisEndpoint,
+    key: &str,
+    core: &GuardCore,
+) -> Result<usize, String> {
+    let mut conn = connect_authenticated(ep).await?;
+    let mut merged = 0usize;
+    if let RespValue::Bulk(Some(raw)) = send_cmd(&mut conn, &[b"GET", key.as_bytes()]).await? {
+        if !raw.is_empty() {
+            if let Ok(remote_snap) = serde_json::from_slice::<StateSnapshot>(&raw) {
+                merged = core.import_state(remote_snap);
+            }
+        }
+    }
+    Ok(merged)
+}
+
 /// Perform one bidirectional state sync cycle against Redis/Valkey:
-/// 1) `GET key` -> merge remote snapshot into local `GuardCore`
+/// 1) `GET key` -> merge remote snapshot via `import_state_periodic` (never resurrects spent credits)
 /// 2) Export merged snapshot -> `SET key json EX ttl`
 pub async fn sync_once(
     ep: &RedisEndpoint,
@@ -245,7 +264,7 @@ pub async fn sync_once(
     if let RespValue::Bulk(Some(raw)) = send_cmd(&mut conn, &[b"GET", key.as_bytes()]).await? {
         if !raw.is_empty() {
             if let Ok(remote_snap) = serde_json::from_slice::<StateSnapshot>(&raw) {
-                merged = core.import_state(remote_snap);
+                merged = core.import_state_periodic(remote_snap);
             }
         }
     }
@@ -421,5 +440,95 @@ mod tests {
         assert!(sync_once(&bad_ep, "guardkit:test", 3600, &node_b)
             .await
             .is_err());
+
+        // Single-node debit (10 -> 9 -> sync -> 9) and spend-to-zero (1 -> 0 -> sync -> 0)
+        let single = GuardCore::new(None);
+        single.lock_paywall().add_credits("acct-debit", 10);
+        single.lock_paywall().add_credits("acct-zero", 1);
+        sync_once(&ep, "guardkit:single", 3600, &single)
+            .await
+            .unwrap();
+
+        let r1 = single
+            .lock_paywall()
+            .reserve_prepaid_credit(None, Some("acct-debit"))
+            .unwrap();
+        single
+            .lock_paywall()
+            .commit_prepaid_reservation(&single.config().paywall, &r1, "/x");
+        let rz = single
+            .lock_paywall()
+            .reserve_prepaid_credit(None, Some("acct-zero"))
+            .unwrap();
+        single
+            .lock_paywall()
+            .commit_prepaid_reservation(&single.config().paywall, &rz, "/x");
+        assert_eq!(single.lock_paywall().credits_of("acct-debit"), 9);
+        assert_eq!(single.lock_paywall().credits_of("acct-zero"), 0);
+
+        sync_once(&ep, "guardkit:single", 3600, &single)
+            .await
+            .unwrap();
+        assert_eq!(
+            single.lock_paywall().credits_of("acct-debit"),
+            9,
+            "periodic sync must not resurrect debited credit on single node"
+        );
+        assert_eq!(
+            single.lock_paywall().credits_of("acct-zero"),
+            0,
+            "periodic sync must not resurrect zeroed balance on single node"
+        );
+
+        // Staged topup aborted before commit must not bounce back on next sync
+        let now = guardkit_core::now_s();
+        single.lock_paywall().upsert_settlement_journal(
+            guardkit_core::paywall::SettlementJournalEntry {
+                claim_key: "staged-abort".into(),
+                status: guardkit_core::paywall::SettlementJournalStatus::Pending,
+                intent_hash: "h".into(),
+                resource: "/__ghp/topup".into(),
+                amount_atomic: "50000".into(),
+                asset: None,
+                payer: None,
+                network: None,
+                transaction: None,
+                payment_response_b64: None,
+                cached_result_body: None,
+                cached_result_content_type: None,
+                topup_sid: Some("acct-staged".into()),
+                topup_credits: Some(5),
+                delivered: false,
+                created_s: now,
+                updated_s: now,
+                expires_s: now + 3600,
+            },
+        );
+        assert!(single.lock_paywall().try_stage_pending_topup(
+            "staged-abort",
+            "p".into(),
+            "eip155:8453".into(),
+            None,
+            "resp".into(),
+            "acct-staged",
+            5,
+        ));
+        sync_once(&ep, "guardkit:single", 3600, &single)
+            .await
+            .unwrap();
+        single.lock_paywall().abort_staged_topup("staged-abort");
+        assert_eq!(single.lock_paywall().credits_of("acct-staged"), 0);
+        sync_once(&ep, "guardkit:single", 3600, &single)
+            .await
+            .unwrap();
+        assert_eq!(single.lock_paywall().credits_of("acct-staged"), 0);
+
+        // Startup restore into a brand-new instance recovers committed balances (9 and 0)
+        let restarted = GuardCore::new(None);
+        restore_from_redis(&ep, "guardkit:single", &restarted)
+            .await
+            .unwrap();
+        assert_eq!(restarted.lock_paywall().credits_of("acct-debit"), 9);
+        assert_eq!(restarted.lock_paywall().credits_of("acct-zero"), 0);
     }
 }

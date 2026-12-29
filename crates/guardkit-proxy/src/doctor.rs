@@ -212,6 +212,15 @@ pub fn run_checks(cfg: &Config, input: &DoctorInput<'_>) -> Vec<DoctorCheck> {
         }
     }
 
+    // 5.6) Redis + paywall prepaid credit boundary
+    if cfg.paywall.enabled && cfg.store.redis_url.is_some() {
+        out.push(DoctorCheck {
+            level: CheckLevel::Warn,
+            code: "redis_paywall_single_writer",
+            message: "paywall.enabled=true with store.redis_url configured: Redis snapshot sync is not atomic multi-node prepaid credit billing; run a single active writer for prepaid credits or use an external x402 facilitator".into(),
+        });
+    }
+
     // 6) Upstream direct-bypass hint
     if !input.upstream.contains("127.0.0.1")
         && !input.upstream.contains("localhost")

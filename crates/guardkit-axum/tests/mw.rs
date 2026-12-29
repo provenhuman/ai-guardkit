@@ -382,3 +382,172 @@ fn axum_hardening_blocks_path_traversal_untrusted_xff_and_honors_shadow_mode() {
     assert_eq!(r_sh.status().as_u16(), 200);
     assert_eq!(body_string(r_sh), "ok-inner");
 }
+
+#[test]
+fn axum_honors_enforce_in_shadow_and_fp_guard_auto_shadow() {
+    let browser_hdrs = [
+        ("user-agent", "Mozilla/5.0"),
+        ("accept-language", "en"),
+        ("sec-fetch-mode", "navigate"),
+    ];
+
+    // 1) mode=shadow + enforce_in_shadow=true -> 200, 429
+    let mut cfg_on = Config {
+        mode: "shadow".into(),
+        ..Default::default()
+    };
+    cfg_on.rate_limit.enabled = true;
+    cfg_on.rate_limit.exempt_allowlisted = false;
+    cfg_on.rate_limit.burst = 1;
+    cfg_on.rate_limit.requests_per_second = 0.1;
+    cfg_on.rate_limit.enforce_in_shadow = true;
+    let svc_on = mk(GuardCore::new(Some(cfg_on)));
+    assert_eq!(run(&svc_on, get("/docs", &browser_hdrs)).status(), 200);
+    assert_eq!(run(&svc_on, get("/docs", &browser_hdrs)).status(), 429);
+
+    // 2) mode=shadow + enforce_in_shadow=false -> 200, 200
+    let mut cfg_off = Config {
+        mode: "shadow".into(),
+        ..Default::default()
+    };
+    cfg_off.rate_limit.enabled = true;
+    cfg_off.rate_limit.exempt_allowlisted = false;
+    cfg_off.rate_limit.burst = 1;
+    cfg_off.rate_limit.requests_per_second = 0.1;
+    cfg_off.rate_limit.enforce_in_shadow = false;
+    let svc_off = mk(GuardCore::new(Some(cfg_off)));
+    assert_eq!(run(&svc_off, get("/docs", &browser_hdrs)).status(), 200);
+    assert_eq!(run(&svc_off, get("/docs", &browser_hdrs)).status(), 200);
+
+    // 3) fp_guard.auto_shadow tripped still honors enforce_in_shadow=true
+    let mut fp_cfg = Config::default();
+    fp_cfg.fp_guard.enabled = true;
+    fp_cfg.fp_guard.auto_shadow = true;
+    fp_cfg.fp_guard.window_size = 10;
+    fp_cfg.fp_guard.min_browser_samples = 5;
+    fp_cfg.fp_guard.max_browser_enforced_ratio = 0.2;
+    fp_cfg.fp_guard.cooldown_s = 60;
+    fp_cfg.policies = vec![serde_json::from_str(
+        r#"{"id":"bad-block-all","priority":1,"when":{"field":"path","op":"prefix","value":"/bad-rule"},"then":{"action":"block","stop":true}}"#,
+    )
+    .unwrap()];
+    fp_cfg.rate_limit.enabled = true;
+    fp_cfg.rate_limit.exempt_allowlisted = false;
+    fp_cfg.rate_limit.burst = 2;
+    fp_cfg.rate_limit.requests_per_second = 0.1;
+    fp_cfg.rate_limit.enforce_in_shadow = true;
+    let core_fp = GuardCore::new(Some(fp_cfg));
+    // Trigger circuit-breaker by simulating enforced browser hits via inspect
+    for i in 0..5 {
+        let mut h = std::collections::HashMap::new();
+        h.insert("user-agent".into(), "Mozilla/5.0 Chrome/131.0".into());
+        h.insert("accept-language".into(), "en-US".into());
+        h.insert("sec-fetch-mode".into(), "navigate".into());
+        let ip = format!("198.51.100.{}", i + 1);
+        let _ = core_fp.inspect(guardkit_core::Ctx {
+            headers: &h,
+            method: "GET",
+            ua: "Mozilla/5.0 Chrome/131.0",
+            ip: &ip,
+            session: None,
+            ja3_browser: Some(true),
+            ja4: Some("t13d_browser"),
+            ja4h: None,
+            path: Some("/bad-rule"),
+        });
+    }
+    assert!(core_fp.is_fp_guard_shadow_active());
+    let fp_svc = mk(core_fp);
+    // In auto_shadow, /bad-rule passes (not blocked), while rate_limit.enforce_in_shadow still caps at 429
+    assert_eq!(run(&fp_svc, get("/bad-rule", &browser_hdrs)).status(), 200);
+    assert_eq!(run(&fp_svc, get("/bad-rule", &browser_hdrs)).status(), 200);
+    assert_eq!(run(&fp_svc, get("/bad-rule", &browser_hdrs)).status(), 429);
+}
+
+#[derive(Default)]
+struct ReadinessApp {
+    ready: bool,
+    polls: u32,
+    pending_once: bool,
+    fail_once: bool,
+}
+
+impl Clone for ReadinessApp {
+    fn clone(&self) -> Self {
+        Self {
+            ready: false,
+            polls: 0,
+            pending_once: false,
+            fail_once: false,
+        }
+    }
+}
+
+impl Service<HRequest<Vec<u8>>> for ReadinessApp {
+    type Response = HResponse<BoxBody>;
+    type Error = &'static str;
+    type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.polls += 1;
+        if self.pending_once {
+            self.pending_once = false;
+            cx.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        if self.fail_once {
+            self.fail_once = false;
+            return std::task::Poll::Ready(Err("inner_unavailable"));
+        }
+        self.ready = true;
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: HRequest<Vec<u8>>) -> Self::Future {
+        let was_ready = std::mem::take(&mut self.ready);
+        Box::pin(async move {
+            Ok(HResponse::builder()
+                .status(if was_ready { 200 } else { 503 })
+                .body(bok("ok"))
+                .unwrap())
+        })
+    }
+}
+
+#[test]
+fn axum_delegates_tower_poll_ready_pending_error_and_repeated_calls() {
+    let browser_hdrs = [
+        ("user-agent", "Mozilla/5.0"),
+        ("accept-language", "en"),
+        ("sec-fetch-mode", "navigate"),
+    ];
+    futures::executor::block_on(async {
+        let inner = ReadinessApp {
+            pending_once: true,
+            ..Default::default()
+        };
+        let mut svc = guard_middleware(GuardCore::new(None)).wrap(inner);
+
+        // First call observes Pending -> Ready and calls the exact polled-ready inner instance
+        std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
+        let r1 = svc.call(get("/docs", &browser_hdrs)).await.unwrap();
+        assert_eq!(r1.status(), 200);
+
+        // Second call polls the replacement clone to Ready before invoking it
+        std::future::poll_fn(|cx| svc.poll_ready(cx)).await.unwrap();
+        let r2 = svc.call(get("/docs", &browser_hdrs)).await.unwrap();
+        assert_eq!(r2.status(), 200);
+
+        // Inner poll_ready error propagates directly through GuardSvc::poll_ready
+        let err_inner = ReadinessApp {
+            fail_once: true,
+            ..Default::default()
+        };
+        let mut err_svc = guard_middleware(GuardCore::new(None)).wrap(err_inner);
+        let res = std::future::poll_fn(|cx| err_svc.poll_ready(cx)).await;
+        assert_eq!(res, Err("inner_unavailable"));
+    });
+}

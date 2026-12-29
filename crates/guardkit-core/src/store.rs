@@ -73,6 +73,10 @@ pub struct TokenOwner {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StateSnapshot {
+    /// Ephemeral process instance identifier used so periodic bidirectional sync never merges
+    /// a node's own stale credit snapshot back into itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_instance_id: Option<String>,
     pub sessions: HashMap<String, Session>,
     pub challenges: HashMap<String, Challenge>,
     pub attributions: HashMap<String, watermark::AttributionRecord>,

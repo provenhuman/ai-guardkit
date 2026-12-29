@@ -701,20 +701,26 @@ fn main() {
 
     let server_res: Result<(), String> = rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (bg_shutdown_tx, bg_shutdown_rx) = tokio::sync::watch::channel(false);
 
-        // Optional Redis / Valkey multi-node state sync backend
+        // Optional Redis / Valkey state sync backend
         let redis_handle = if let Some(ref rurl) = core.config().store.redis_url {
+            if core.config().paywall.enabled {
+                eprintln!(
+                    "SECURITY WARNING: paywall.enabled=true with store.redis_url set; Redis snapshot sync does not provide atomic multi-node prepaid credit billing (use a single active writer for prepaid credits or external x402 facilitator settlement)"
+                );
+            }
             let ep = guardkit_proxy::redis_sync::parse_redis_url(rurl)?;
             let rkey = core.config().store.redis_key.clone();
             let rttl = core.config().store.redis_ttl_s;
             let rint = core.config().store.redis_sync_interval_s;
-            match guardkit_proxy::redis_sync::sync_once(&ep, &rkey, rttl, &core).await {
+            match guardkit_proxy::redis_sync::restore_from_redis(&ep, &rkey, &core).await {
                 Ok(n) => eprintln!(
-                    "guardkit redis state backend connected ({}:{}, key='{}', merged_sessions={n})",
+                    "guardkit redis state backend connected ({}:{}, key='{}', restored_sessions={n})",
                     ep.host, ep.port, rkey
                 ),
                 Err(e) => eprintln!(
-                    "warning: initial redis state sync failed ({}:{}): {e} (running with local sharded store)",
+                    "warning: initial redis state restore failed ({}:{}): {e} (running with local sharded store)",
                     ep.host, ep.port
                 ),
             }
@@ -724,7 +730,7 @@ fn main() {
                 rttl,
                 rint,
                 core.clone(),
-                shutdown_rx.clone(),
+                bg_shutdown_rx.clone(),
             ))
         } else {
             None
@@ -744,7 +750,7 @@ fn main() {
                 Some(guardkit_proxy::otlp::spawn_otlp_exporter(
                     otlp_client,
                     core.clone(),
-                    shutdown_rx.clone(),
+                    bg_shutdown_rx,
                 ))
             } else {
                 None
@@ -798,9 +804,11 @@ fn main() {
         });
 
         let res = serve_fut.await.map_err(|e| e.to_string());
+        // Signal background exporters/sync AFTER active HTTP requests have finished draining.
+        let _ = bg_shutdown_tx.send(true);
         shutdown_core.flush_audit();
         if let Some(h) = otlp_handle {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(4), h).await;
         }
         if let Some(h) = redis_handle {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h).await;

@@ -1301,3 +1301,61 @@ fn paywall_credit_flush_fsyncs_immediately_and_survives_restart() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn reload_threat_feed_fails_closed_on_missing_invalid_or_rollback_and_replaces_valid() {
+    let (pk, sk) = mandate::generate_keypair();
+    let mut cfg = Config::default();
+    cfg.threat_feed.trusted_keys = vec![pk];
+    let make_feed = |version: u32| {
+        threat_feed::sign_feed(
+            threat_feed::ThreatFeed {
+                feed_id: "core-test".into(),
+                version,
+                issued_s: now_s(),
+                expires_s: now_s() + 3600,
+                ..Default::default()
+            },
+            &sk,
+        )
+        .unwrap()
+    };
+
+    let core = GuardCore::new(Some(cfg.clone()));
+    core.load_threat_feed(make_feed(2)).unwrap();
+    let orig_ver = core.config_version();
+
+    // 1) Missing file -> Err, config & feed untouched
+    let missing_path = std::env::temp_dir().join(format!("gk-missing-tf-{}.json", random_hex(6)));
+    let mut c_miss = cfg.clone();
+    c_miss.threat_feed.path = Some(missing_path.to_string_lossy().into_owned());
+    assert!(core.try_reload_config(c_miss).is_err());
+    assert_eq!(core.config_version(), orig_ver);
+    assert_eq!(core.threat_feed_summary()["version"].as_u64(), Some(2));
+
+    // 2) Invalid JSON -> Err, config & feed untouched
+    let bad_path = std::env::temp_dir().join(format!("gk-bad-tf-{}.json", random_hex(6)));
+    std::fs::write(&bad_path, "{not-json").unwrap();
+    let mut c_bad = cfg.clone();
+    c_bad.threat_feed.path = Some(bad_path.to_string_lossy().into_owned());
+    assert!(core.try_reload_config(c_bad).is_err());
+    assert_eq!(core.config_version(), orig_ver);
+    assert_eq!(core.threat_feed_summary()["version"].as_u64(), Some(2));
+
+    // 3) Version rollback (1 < 2) -> Err, config & feed untouched
+    std::fs::write(&bad_path, serde_json::to_vec(&make_feed(1)).unwrap()).unwrap();
+    let mut c_rb = cfg.clone();
+    c_rb.threat_feed.path = Some(bad_path.to_string_lossy().into_owned());
+    assert!(core.try_reload_config(c_rb).is_err());
+    assert_eq!(core.config_version(), orig_ver);
+    assert_eq!(core.threat_feed_summary()["version"].as_u64(), Some(2));
+
+    // 4) Valid newer feed (3 > 2) -> Ok, config version and feed version advance together
+    std::fs::write(&bad_path, serde_json::to_vec(&make_feed(3)).unwrap()).unwrap();
+    let mut c_ok = cfg;
+    c_ok.threat_feed.path = Some(bad_path.to_string_lossy().into_owned());
+    let out = core.try_reload_config(c_ok).unwrap();
+    assert_eq!(out.config_version, orig_ver + 1);
+    assert_eq!(core.threat_feed_summary()["version"].as_u64(), Some(3));
+    let _ = std::fs::remove_file(&bad_path);
+}

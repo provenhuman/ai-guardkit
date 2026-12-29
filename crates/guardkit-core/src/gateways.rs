@@ -825,6 +825,7 @@ impl GuardCore {
             state_last_saved_s: g.stats.state_last_saved_s,
             sessions_evicted_total,
             traces_dropped_otlp_total,
+            otlp_metrics_export_errors_total: g.stats.otlp_metrics_export_errors_total,
             audit_dropped_total,
             config_version: rt.version,
             model_source: rt.model_source.clone(),

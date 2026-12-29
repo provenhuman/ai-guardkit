@@ -756,12 +756,12 @@ impl PaywallEngine {
         out
     }
 
+    /// Import prepaid credits for accounts not yet tracked locally. Never uses `max()` to
+    /// overwrite an existing local balance (including accounts spent down to `0`), preventing
+    /// stale snapshots from resurrecting spent credits.
     pub fn import_credits(&mut self, incoming: HashMap<String, u64>) {
         for (k, v) in incoming {
-            self.credits
-                .entry(k)
-                .and_modify(|e| *e = (*e).max(v))
-                .or_insert(v);
+            self.credits.entry(k).or_insert(v);
         }
     }
 

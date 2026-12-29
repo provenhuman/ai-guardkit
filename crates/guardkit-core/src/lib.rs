@@ -303,6 +303,7 @@ pub struct GuardCore {
     state_file: Arc<RwLock<Option<PathBuf>>>,
     state_save_lock: Arc<Mutex<()>>,
     billing_dirty_rev: Arc<AtomicU64>,
+    instance_id: String,
 }
 
 impl GuardCore {
@@ -361,7 +362,13 @@ impl GuardCore {
             state_file: Arc::new(RwLock::new(None)),
             state_save_lock: Arc::new(Mutex::new(())),
             billing_dirty_rev: Arc::new(AtomicU64::new(0)),
+            instance_id: random_hex(16),
         }
+    }
+
+    /// Unique ephemeral identifier for this `GuardCore` process instance.
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     /// Returns `true` when the FP circuit-breaker is currently tripped within its cooldown window.
@@ -541,6 +548,29 @@ impl GuardCore {
             "not_compiled".to_string()
         };
 
+        // Validate explicitly configured threat_feed.path BEFORE mutating any runtime state.
+        let staged_threat_feed: Option<threat_feed::SignedThreatFeed> =
+            if let Some(ref p) = new_cfg.threat_feed.path {
+                let trimmed = p.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let raw = std::fs::read_to_string(trimmed).map_err(|e| {
+                        format!("failed to read threat_feed.path '{trimmed}': {e}")
+                    })?;
+                    let signed: threat_feed::SignedThreatFeed = serde_json::from_str(&raw)
+                        .map_err(|e| format!("invalid threat_feed JSON '{trimmed}': {e}"))?;
+                    self.threat_feed
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .validate_signed(&signed, &new_cfg.threat_feed)
+                        .map_err(|reason| format!("invalid threat_feed '{trimmed}': {reason}"))?;
+                    Some(signed)
+                }
+            } else {
+                None
+            };
+
         {
             let mut m = self.lock_mandates();
             m.set_max_rows(new_cfg.mandates.max_audit_rows);
@@ -555,16 +585,12 @@ impl GuardCore {
             let mut w = self.lock_web_bot_auth();
             w.sync_static_keys(&new_cfg.web_bot_auth.trusted_keys);
         }
-        if let Some(ref p) = new_cfg.threat_feed.path {
-            if let Ok(raw) = std::fs::read_to_string(p) {
-                if let Ok(signed) = serde_json::from_str::<threat_feed::SignedThreatFeed>(&raw) {
-                    let _ = self
-                        .threat_feed
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .load_signed(signed, &new_cfg.threat_feed);
-                }
-            }
+        if let Some(signed) = staged_threat_feed {
+            self.threat_feed
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .load_signed(signed, &new_cfg.threat_feed)
+                .map_err(|reason| format!("failed to activate threat_feed: {reason}"))?;
         }
         let mut guard = self.runtime.write().unwrap_or_else(|e| e.into_inner());
         let next_ver = guard.version.saturating_add(1);
@@ -631,6 +657,38 @@ impl GuardCore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain_otlp(max_batch)
+    }
+
+    /// Re-queue a failed retryable OTLP trace batch at the front of the queue (bounded; drops
+    /// oldest excess entries and increments `traces_dropped_otlp_total`).
+    pub fn requeue_otlp_traces(&self, batch: Vec<obs::TraceRecord>) {
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requeue_otlp_front(batch);
+    }
+
+    /// Record traces permanently dropped during OTLP export (e.g. non-retryable 4xx rejection).
+    pub fn record_otlp_traces_dropped(&self, count: u64) {
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_otlp_dropped(count);
+    }
+
+    /// Number of traces currently waiting in the OTLP export queue.
+    pub fn pending_otlp_traces_len(&self) -> usize {
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_otlp_len()
+    }
+
+    /// Increment the counter for failed OTLP metrics exports.
+    pub fn record_otlp_metrics_error(&self) {
+        let mut g = self.lock();
+        g.stats.otlp_metrics_export_errors_total =
+            g.stats.otlp_metrics_export_errors_total.saturating_add(1);
     }
 
     /// Query recent traces with optional filters.

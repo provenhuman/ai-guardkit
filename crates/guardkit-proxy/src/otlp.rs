@@ -177,12 +177,26 @@ fn resolve_signal_url(endpoint: &str, suffix: &str) -> Result<Uri, String> {
     }
 }
 
-async fn post_otlp_json(
+enum OtlpPostError {
+    Retryable(String),
+    Permanent(String),
+}
+
+impl OtlpPostError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Retryable(m) | Self::Permanent(m) => m,
+        }
+    }
+}
+
+async fn post_otlp_json_with_timeout(
     client: &Client<UpstreamConnector, Full<Bytes>>,
     uri: Uri,
     cfg: &ObsCfg,
     payload: String,
-) -> Result<(), String> {
+    timeout: Duration,
+) -> Result<(), OtlpPostError> {
     let mut rb = Request::builder()
         .method("POST")
         .uri(uri.clone())
@@ -201,27 +215,94 @@ async fn post_otlp_json(
     }
     let req = rb
         .body(Full::new(Bytes::from(payload)))
-        .map_err(|e| format!("otlp request build: {e}"))?;
+        .map_err(|e| OtlpPostError::Permanent(format!("otlp request build: {e}")))?;
 
-    let res = tokio::time::timeout(
-        Duration::from_millis(OTLP_TIMEOUT_MS),
-        client.request(req),
-    )
+    // Single end-to-end deadline covering both response headers and response body read.
+    let status = tokio::time::timeout(timeout, async {
+        let res = client
+            .request(req)
+            .await
+            .map_err(|e| OtlpPostError::Retryable(format!("otlp http error: {e}")))?;
+        let status = res.status();
+        let _ = Limited::new(res.into_body(), MAX_OTLP_RESP_BYTES)
+            .collect()
+            .await;
+        Ok::<_, OtlpPostError>(status)
+    })
     .await
-    .map_err(|_| "otlp export timeout".to_string())?
-    .map_err(|e| format!("otlp http error: {e}"))?;
+    .map_err(|_| OtlpPostError::Retryable("otlp export timeout".to_string()))??;
 
-    let status = res.status();
-    let _ = Limited::new(res.into_body(), MAX_OTLP_RESP_BYTES)
-        .collect()
-        .await;
     if !status.is_success() {
-        return Err(format!("otlp collector returned HTTP {status}"));
+        let msg = format!("otlp collector returned HTTP {status}");
+        if status.as_u16() == 429 || status.is_server_error() {
+            return Err(OtlpPostError::Retryable(msg));
+        }
+        return Err(OtlpPostError::Permanent(msg));
     }
     Ok(())
 }
 
-/// Export one batch of pending traces (and optionally current metrics) to the configured OTLP collector.
+async fn flush_one_trace_batch(
+    client: &Client<UpstreamConnector, Full<Bytes>>,
+    core: &GuardCore,
+    endpoint: &str,
+    cfg: &ObsCfg,
+    timeout: Duration,
+) -> Result<usize, String> {
+    let batch = core.drain_otlp_traces(cfg.otlp_batch_size.max(1));
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let exported = batch.len();
+    let traces_uri = match resolve_signal_url(endpoint, "/v1/traces") {
+        Ok(u) => u,
+        Err(e) => {
+            core.record_otlp_traces_dropped(exported as u64);
+            return Err(e);
+        }
+    };
+    let payload = build_otlp_traces_json(&cfg.otlp_service_name, &batch);
+    match post_otlp_json_with_timeout(client, traces_uri, cfg, payload, timeout).await {
+        Ok(()) => Ok(exported),
+        Err(OtlpPostError::Retryable(msg)) => {
+            core.requeue_otlp_traces(batch);
+            Err(msg)
+        }
+        Err(OtlpPostError::Permanent(msg)) => {
+            core.record_otlp_traces_dropped(exported as u64);
+            Err(msg)
+        }
+    }
+}
+
+async fn flush_metrics_once(
+    client: &Client<UpstreamConnector, Full<Bytes>>,
+    core: &GuardCore,
+    endpoint: &str,
+    cfg: &ObsCfg,
+    timeout: Duration,
+) -> Result<(), String> {
+    let metrics_uri = match resolve_signal_url(endpoint, "/v1/metrics") {
+        Ok(u) => u,
+        Err(e) => {
+            core.record_otlp_metrics_error();
+            return Err(e);
+        }
+    };
+    let snap = core.stats_snapshot();
+    let now_ns = (guardkit_core::now_ms() as u128).saturating_mul(1_000_000);
+    let payload = build_otlp_metrics_json(&cfg.otlp_service_name, &snap, now_ns);
+    if let Err(err) = post_otlp_json_with_timeout(client, metrics_uri, cfg, payload, timeout).await
+    {
+        core.record_otlp_metrics_error();
+        return Err(err.into_message());
+    }
+    Ok(())
+}
+
+/// Export one batch of pending traces (and independently, current metrics) to the configured OTLP
+/// collector. Retryable trace failures are re-queued; permanent failures increment dropped count;
+/// metrics failures increment `otlp_metrics_export_errors_total` without affecting accepted traces.
 pub async fn flush_once(
     client: &Client<UpstreamConnector, Full<Bytes>>,
     core: &GuardCore,
@@ -233,27 +314,74 @@ pub async fn flush_once(
     if endpoint.trim().is_empty() {
         return Ok(0);
     }
+    let timeout = Duration::from_millis(OTLP_TIMEOUT_MS);
+    let trace_res = flush_one_trace_batch(client, core, endpoint, &cfg.obs, timeout).await;
+    let metrics_res = if cfg.obs.otlp_export_metrics {
+        flush_metrics_once(client, core, endpoint, &cfg.obs, timeout).await
+    } else {
+        Ok(())
+    };
+    match (trace_res, metrics_res) {
+        (Ok(n), Ok(())) => Ok(n),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+        (Err(te), Err(me)) => Err(format!("{te}; metrics: {me}")),
+    }
+}
 
-    let batch = core.drain_otlp_traces(cfg.obs.otlp_batch_size.max(1));
-    let exported = batch.len();
-    if !batch.is_empty() {
-        let traces_uri = resolve_signal_url(endpoint, "/v1/traces")?;
-        let payload = build_otlp_traces_json(&cfg.obs.otlp_service_name, &batch);
-        post_otlp_json(client, traces_uri, &cfg.obs, payload).await?;
+/// Drain pending OTLP trace batches until empty or `max_duration` elapses, then perform one final
+/// metrics flush if configured and time remains. Stops early on collector error to avoid spinning.
+pub async fn flush_all_with_deadline(
+    client: &Client<UpstreamConnector, Full<Bytes>>,
+    core: &GuardCore,
+    max_duration: Duration,
+) -> Result<usize, String> {
+    let cfg = core.config();
+    let Some(ref endpoint) = cfg.obs.otlp_endpoint else {
+        return Ok(0);
+    };
+    if endpoint.trim().is_empty() {
+        return Ok(0);
+    }
+    let deadline = tokio::time::Instant::now() + max_duration;
+    let mut total_exported = 0usize;
+    let mut first_err: Option<String> = None;
+
+    while core.pending_otlp_traces_len() > 0 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let batch_timeout = remaining.min(Duration::from_millis(OTLP_TIMEOUT_MS));
+        match flush_one_trace_batch(client, core, endpoint, &cfg.obs, batch_timeout).await {
+            Ok(0) => break,
+            Ok(n) => total_exported += n,
+            Err(e) => {
+                first_err = Some(e);
+                break;
+            }
+        }
     }
 
     if cfg.obs.otlp_export_metrics {
-        let metrics_uri = resolve_signal_url(endpoint, "/v1/metrics")?;
-        let snap = core.stats_snapshot();
-        let now_ns = (guardkit_core::now_ms() as u128).saturating_mul(1_000_000);
-        let payload = build_otlp_metrics_json(&cfg.obs.otlp_service_name, &snap, now_ns);
-        post_otlp_json(client, metrics_uri, &cfg.obs, payload).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !remaining.is_zero() {
+            let m_timeout = remaining.min(Duration::from_millis(OTLP_TIMEOUT_MS));
+            if let Err(e) = flush_metrics_once(client, core, endpoint, &cfg.obs, m_timeout).await {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
     }
 
-    Ok(exported)
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(total_exported),
+    }
 }
 
-/// Spawn the background OTLP periodic exporter task with graceful flush on shutdown.
+/// Spawn the background OTLP periodic exporter task with bounded multi-batch drain on shutdown.
 pub fn spawn_otlp_exporter(
     client: Client<UpstreamConnector, Full<Bytes>>,
     core: GuardCore,
@@ -270,7 +398,11 @@ pub fn spawn_otlp_exporter(
                 }
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
-                        let _ = flush_once(&client, &core).await;
+                        if let Err(e) =
+                            flush_all_with_deadline(&client, &core, Duration::from_secs(3)).await
+                        {
+                            eprintln!("warning: OTLP shutdown flush incomplete: {e}");
+                        }
                         break;
                     }
                 }
@@ -380,5 +512,172 @@ mod tests {
             .unwrap()
             .len()
             >= 10);
+    }
+
+    fn sample_trace(i: usize) -> TraceRecord {
+        TraceRecord {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: format!("{:016x}", i + 1),
+            ts_ms: 1_700_000_000_000,
+            duration_ms: 12,
+            upstream_ttfb_ms: Some(10),
+            config_version: 1,
+            method: "GET".into(),
+            path: "/docs".into(),
+            status: 200,
+            client_ip: "203.0.113.10".into(),
+            sid: "ip:abc".into(),
+            proto: "h2".into(),
+            ja4: None,
+            ja4h: None,
+            score: 0,
+            action: "allow".into(),
+            signals: Vec::new(),
+            agent: None,
+            payment: None,
+            mcp_tool: None,
+            unknowns: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn otlp_requeues_503_drops_400_drains_shutdown_and_times_out_body() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mode = Arc::new(AtomicUsize::new(0)); // 0=503 once, 1=400, 2=slow body
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let m_bg = mode.clone();
+        let a_bg = accepted.clone();
+        let n_bg = attempts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let m = m_bg.clone();
+                let acc = a_bg.clone();
+                let att = n_bg.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let m = m.clone();
+                        let acc = acc.clone();
+                        let att = att.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let cur_mode = m.load(Ordering::SeqCst);
+                            if cur_mode == 2 {
+                                use tokio::io::AsyncWriteExt;
+                                let _ = &body;
+                                let (mut w, r) = tokio::io::duplex(64);
+                                tokio::spawn(async move {
+                                    let _ = w.write_all(b"partial").await;
+                                    tokio::time::sleep(Duration::from_millis(400)).await;
+                                });
+                                let _ = r;
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from("{}")))
+                                        .unwrap(),
+                                );
+                            }
+                            if cur_mode == 1 {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .body(Full::new(Bytes::from("{}")))
+                                        .unwrap(),
+                                );
+                            }
+                            let n = att.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 && path == "/v1/traces" {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                                        .body(Full::new(Bytes::from("{}")))
+                                        .unwrap(),
+                                );
+                            }
+                            if path == "/v1/traces" {
+                                let obj: serde_json::Value =
+                                    serde_json::from_slice(&body).unwrap();
+                                let cnt = obj["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                                    .as_array()
+                                    .unwrap()
+                                    .len();
+                                acc.fetch_add(cnt, Ordering::SeqCst);
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from("{}")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut cfg = guardkit_core::Config::default();
+        cfg.obs.otlp_endpoint = Some(format!("http://{addr}"));
+        cfg.obs.otlp_export_metrics = true;
+        cfg.obs.otlp_batch_size = 2;
+        cfg.obs.otlp_flush_interval_ms = 30_000;
+        let core = GuardCore::new(Some(cfg));
+        let connector = UpstreamConnector::new(Duration::from_secs(5), None).unwrap();
+        let client = Client::builder(TokioExecutor::new()).build(connector);
+
+        // 1) Transient 503 re-queues batch; retry delivers both spans cleanly
+        core.record_trace(sample_trace(0));
+        core.record_trace(sample_trace(1));
+        assert!(flush_once(&client, &core).await.is_err());
+        assert_eq!(core.pending_otlp_traces_len(), 2);
+        assert_eq!(core.stats_snapshot().traces_dropped_otlp_total, 0);
+        assert_eq!(flush_once(&client, &core).await.unwrap(), 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(core.pending_otlp_traces_len(), 0);
+
+        // 2) Permanent 400 increments dropped traces & metrics error counters independently
+        mode.store(1, Ordering::SeqCst);
+        core.record_trace(sample_trace(2));
+        assert!(flush_once(&client, &core).await.is_err());
+        assert_eq!(core.pending_otlp_traces_len(), 0);
+        assert_eq!(core.stats_snapshot().traces_dropped_otlp_total, 1);
+        assert_eq!(core.stats_snapshot().otlp_metrics_export_errors_total, 1);
+
+        // 3) Graceful multi-batch shutdown drains all 5 spans (batches: 2, 2, 1)
+        mode.store(0, Ordering::SeqCst);
+        attempts.store(10, Ordering::SeqCst);
+        accepted.store(0, Ordering::SeqCst);
+        for i in 10..15 {
+            core.record_trace(sample_trace(i));
+        }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = spawn_otlp_exporter(client.clone(), core.clone(), rx);
+        tx.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 5);
+        assert_eq!(core.pending_otlp_traces_len(), 0);
+
+        // 4) Single end-to-end timeout catches slow collector response
+        mode.store(2, Ordering::SeqCst);
+        let uri = resolve_signal_url(&format!("http://{addr}"), "/v1/traces").unwrap();
+        let res = post_otlp_json_with_timeout(
+            &client,
+            uri,
+            &core.config().obs,
+            "{}".into(),
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(matches!(res, Err(OtlpPostError::Retryable(_))));
     }
 }

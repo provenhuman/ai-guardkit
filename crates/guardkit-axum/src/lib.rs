@@ -190,13 +190,14 @@ where
 
     fn poll_ready(
         &mut self,
-        _cx: &mut futures::task::Context<'_>,
+        cx: &mut futures::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
-        std::task::Poll::Ready(Ok(()))
+        self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, req: HRequest<B>) -> Self::Future {
-        let mut inner = self.inner.clone();
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
         let core = self.core.clone();
         let tarpit_sem = self.tarpit_sem.clone();
         let trust_proxy = self.trust_proxy_headers;
@@ -224,7 +225,7 @@ where
             .map(|sa| sa.ip().to_string());
         let ip = extract_ip(&headers, peer_ip, trust_proxy);
         let cfg = core.config();
-        let shadow_mode = cfg.is_shadow();
+        let shadow_mode = cfg.is_shadow() || core.is_fp_guard_shadow_active();
         let prefix = cfg.honeypot_prefix();
 
         Box::pin(async move {
@@ -249,7 +250,7 @@ where
             if let guardkit_core::ratelimit::RateLimitOutcome::Limited { retry_after_s } =
                 core.check_rate_limit(&ip, Some(&norm_path), &ua)
             {
-                if !shadow_mode {
+                if !shadow_mode || cfg.rate_limit.enforce_in_shadow {
                     return Ok(HResponse::builder()
                         .status(StatusCode::TOO_MANY_REQUESTS)
                         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")

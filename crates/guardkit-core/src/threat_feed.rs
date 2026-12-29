@@ -70,10 +70,11 @@ impl ThreatFeedStore {
         Self::default()
     }
 
-    /// Verify Ed25519 signature, publisher trust, and expiration, then atomically replace active feed.
-    pub fn load_signed(
-        &mut self,
-        signed: SignedThreatFeed,
+    /// Validate expiration, publisher trust, Ed25519 signature, and anti-rollback version
+    /// without mutating the active feed.
+    pub fn validate_signed(
+        &self,
+        signed: &SignedThreatFeed,
         cfg: &ThreatFeedCfg,
     ) -> Result<usize, &'static str> {
         let now = now_s();
@@ -102,11 +103,20 @@ impl ThreatFeedStore {
                 return Err("feed_version_rollback");
             }
         }
-        let count = signed.feed.blocked_ja4.len()
+        Ok(signed.feed.blocked_ja4.len()
             + signed.feed.browser_ja4.len()
             + signed.feed.blocked_ja4h.len()
             + signed.feed.blocked_ua_substrings.len()
-            + signed.feed.blocked_cidrs.len();
+            + signed.feed.blocked_cidrs.len())
+    }
+
+    /// Verify Ed25519 signature, publisher trust, and expiration, then atomically replace active feed.
+    pub fn load_signed(
+        &mut self,
+        signed: SignedThreatFeed,
+        cfg: &ThreatFeedCfg,
+    ) -> Result<usize, &'static str> {
+        let count = self.validate_signed(&signed, cfg)?;
         self.active = Some(signed.feed);
         Ok(count)
     }
