@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-30
+
+### Security
+- Updated `curve25519-dalek` from `4.1.3` to `4.1.4` in `Cargo.lock` to resolve `RUSTSEC-2026-0620`.
+
+### Added
+- **Observability & Stage-Separated Telemetry (`guardkit_core::obs`, `stats`, `guardkit_proxy::pipeline`):**
+  - Added `config_version`, `core_decision`, `policy_action`, `shadow_mode`, `enforced_action`, `enforcement_source`, and `upstream_status_class` (`1xx`–`5xx` / `not_reached` / `upstream_error`) to `TraceRecord` and `--log-json` output while preserving the legacy `action` field for compatibility.
+  - Added `process_epoch`, `process_started_at_s`, `config_changed_at_s`, `counters_scope` (`"process_cumulative"`), `inspected_allow_total` (exact denominator for `allow_unverified_session_total`, excluding allowlist/mandate/Web Bot Auth), `html_responses_injectable_total`, `js_trap_pages_injected_total`, `stage_*` aggregate maps, `stage_shadow_requests_total`, and `stage_shadow_rate_limited_enforced_total` to `StatsSnapshot` and Prometheus exposition.
+  - Recorded traces for MCP `GET` OAuth 2.1 `401`/`403` denials.
+- **Spring Boot 4 Companion Starter (`adapters/java/` `0.3.0`):**
+  - Added `guardkit-spring-boot4-starter` (Spring Boot `4.2.1` / Spring Framework `7.1.1`) alongside the maintained `guardkit-spring-boot-starter` (`3.5.16`), isolating BOM imports so both share `guardkit-java-core` cleanly with identical package names, annotations, and `guardkit.*` properties.
+- **Direct Shadow Feature Export Import (`tools/train_classifier.py`):**
+  - Added exact order-independent import for `guardkit.features.v1` (`obs.shadow_feature_export_path`) preserving `null` unobserved slots, with strict validation of schema version, key set, types, finiteness, and `[0.0, 1.0]` bounds. Conflicts with `ml_features` or unknown schemas now fail explicitly (exit `2`) without falling back to heuristics.
+
+### Changed
+- Decoupled non-blocking `macos-arm64` release asset upload from core release publishing in `.github/workflows/release.yml`, expanded nightly `guardkit doctor` preset checks (`llm-gateway`) and interop verification in `.github/workflows/security-nightly.yml`, and resolved Rust 1.101 clippy lints (`clippy::large_enum_variant`, `clippy::field_reassign_with_default`).
+
 ## [0.5.3] - 2026-12-29
 
 ### Fixed & Stabilized
