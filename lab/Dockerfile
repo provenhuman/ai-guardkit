@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && chown -R guardkit:guardkit /var/lib/guardkit /etc/guardkit
 
 COPY --from=builder /app/target/release/guardkit /usr/local/bin/guardkit
-COPY lab/guard.json /etc/guardkit/guard.json
+COPY --chown=guardkit:guardkit --chmod=0640 lab/guard.json /etc/guardkit/guard.json
 
 USER guardkit:guardkit
 EXPOSE 8080 8443 9090
