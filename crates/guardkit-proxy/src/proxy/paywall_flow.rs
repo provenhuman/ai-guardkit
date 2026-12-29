@@ -125,6 +125,7 @@ impl AuthorizedPayment {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AuthorizePaywallOutcome {
     Authorized(AuthorizedPayment),
     Challenge(Response<ProxyBody>),

@@ -7025,36 +7025,41 @@ async fn trace_stages_separate_core_policy_shadow_enforcement_and_upstream_statu
         }
     });
 
-    let mut cfg = Config::default();
-    cfg.mode = "enforce".into();
-    cfg.thresholds = guardkit_core::Thresholds {
-        warn: 10,
-        tarpit: 20,
-        challenge: 100,
-        trap: 40,
-        block: 80,
-    };
-    cfg.llm.enabled = true;
-    cfg.llm.paths = vec!["/v1/chat/completions".into()];
-    cfg.llm.require_api_key = false;
-    cfg.policies = vec![guardkit_core::policy_dsl::PolicyRule {
-        id: "block_bad_bot".into(),
-        enabled: true,
-        priority: 1,
-        when: guardkit_core::policy_dsl::PolicyExpr::Match(
-            guardkit_core::policy_dsl::FieldMatch {
-                field: "path".into(),
-                op: "prefix".into(),
-                value: serde_json::json!("/blocked"),
-            },
-        ),
-        then: guardkit_core::policy_dsl::PolicyEffect {
-            action: Some("block".into()),
-            score_delta: 0,
-            reason: Some("policy_block".into()),
-            stop: true,
+    let cfg = Config {
+        mode: "enforce".into(),
+        thresholds: guardkit_core::Thresholds {
+            warn: 10,
+            tarpit: 20,
+            challenge: 100,
+            trap: 40,
+            block: 80,
         },
-    }];
+        llm: guardkit_core::llm::LlmCfg {
+            enabled: true,
+            paths: vec!["/v1/chat/completions".into()],
+            require_api_key: false,
+            ..Default::default()
+        },
+        policies: vec![guardkit_core::policy_dsl::PolicyRule {
+            id: "block_bad_bot".into(),
+            enabled: true,
+            priority: 1,
+            when: guardkit_core::policy_dsl::PolicyExpr::Match(
+                guardkit_core::policy_dsl::FieldMatch {
+                    field: "path".into(),
+                    op: "prefix".into(),
+                    value: serde_json::json!("/blocked"),
+                },
+            ),
+            then: guardkit_core::policy_dsl::PolicyEffect {
+                action: Some("block".into()),
+                score_delta: 0,
+                reason: Some("policy_block".into()),
+                stop: true,
+            },
+        }],
+        ..Default::default()
+    };
     let (proxy_addr, core) = spawn_proxy(up_addr, Some(cfg.clone())).await;
     let client = http_client();
 
