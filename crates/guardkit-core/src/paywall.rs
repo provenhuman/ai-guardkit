@@ -301,6 +301,14 @@ pub struct PaywallEngine {
     credits: HashMap<String, u64>,
     /// In-flight atomically reserved prepaid credits (preventing parallel double-spend).
     reserved_credits: HashMap<String, u64>,
+    /// Shortfall recorded when a topup confirmation rollback occurs while credits were reserved;
+    /// paid down on subsequent `refund_prepaid_reservation` so cancelled reservations never mint
+    /// unbacked credits.
+    clawback_reserved: HashMap<String, u64>,
+    /// Two-phase staged topup credits (`claim_key -> (sid, credits)`) persisted via
+    /// `export_credits()` during synchronous `fsync` without becoming reservable/spendable until
+    /// `commit_staged_topup` runs after durable write succeeds.
+    staged_topup_credits: HashMap<String, (String, u64)>,
     /// Seen receipt nonces mapped to their expiry unix timestamp (`exp_s`).
     seen_nonces: HashMap<String, u64>,
     /// External payment claim keys whose facilitator `/settle` outcome was uncertain or pending;
@@ -384,12 +392,23 @@ impl PaywallEngine {
     }
 
     /// Refund an in-flight prepaid credit reservation on confirmed execution failure or abort.
+    /// Pays down any outstanding `clawback_reserved` shortfall from a rolled-back topup before
+    /// returning credits to the spendable balance.
     pub fn refund_prepaid_reservation(&mut self, payer: &str) {
         if let Some(res) = self.reserved_credits.get_mut(payer) {
             if *res > 0 {
                 *res -= 1;
                 if *res == 0 {
                     self.reserved_credits.remove(payer);
+                }
+                if let Some(debt) = self.clawback_reserved.get_mut(payer) {
+                    if *debt > 0 {
+                        *debt -= 1;
+                        if *debt == 0 {
+                            self.clawback_reserved.remove(payer);
+                        }
+                        return;
+                    }
                 }
                 *self.credits.entry(payer.to_string()).or_insert(0) += 1;
             }
@@ -536,8 +555,9 @@ impl PaywallEngine {
 
     /// Roll back an in-memory `Pending -> Settled` transition if synchronous `--state-file`
     /// persistence failed BEFORE delivering the payload to the caller. Keeps the cached result
-    /// intact (and reverts any topup credit grant) so a retry after storage recovery or process
-    /// restart completes durable confirmation and delivers the payload strictly once.
+    /// intact (and reverts any topup credit grant, recording any shortfall held by an in-flight
+    /// reservation in `clawback_reserved`) so a retry after storage recovery or process restart
+    /// completes durable confirmation and delivers the payload / credits strictly once.
     pub fn revert_pending_confirmation(
         &mut self,
         claim_key: &str,
@@ -546,8 +566,16 @@ impl PaywallEngine {
         revert_topup_grant: Option<(&str, u64)>,
     ) {
         if let Some((sid, credits)) = revert_topup_grant {
+            let cur = self.credits.get(sid).copied().unwrap_or(0);
+            let deducted = cur.min(credits);
+            let shortfall = credits.saturating_sub(deducted);
             if let Some(bal) = self.credits.get_mut(sid) {
-                *bal = bal.saturating_sub(credits);
+                *bal = cur - deducted;
+            }
+            let reserved = self.reserved_credits.get(sid).copied().unwrap_or(0);
+            let clawback = shortfall.min(reserved);
+            if clawback > 0 {
+                *self.clawback_reserved.entry(sid.to_string()).or_insert(0) += clawback;
             }
         }
         if let Some(entry) = self.settlement_journal.get_mut(claim_key) {
@@ -562,6 +590,60 @@ impl PaywallEngine {
             self.uncertain_settlements
                 .insert(claim_key.to_string(), exp);
         }
+    }
+
+    /// Stage a `Pending -> Settled` topup confirmation for durable persistence WITHOUT exposing
+    /// the newly granted credits to `reserve_prepaid_credit` / `credits_of` until
+    /// `commit_staged_topup` runs after `fsync` succeeds. `export_credits()` includes staged
+    /// topup credits so the persisted state snapshot is crash-consistent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_stage_pending_topup(
+        &mut self,
+        claim_key: &str,
+        payer: String,
+        network: String,
+        transaction: Option<String>,
+        payment_response_b64: String,
+        sid: &str,
+        credits: u64,
+    ) -> bool {
+        let now = now_s();
+        let Some(entry) = self.settlement_journal.get_mut(claim_key) else {
+            return false;
+        };
+        if entry.expires_s <= now
+            || entry.status != SettlementJournalStatus::Pending
+            || entry.delivered
+        {
+            return false;
+        }
+        entry.status = SettlementJournalStatus::Settled;
+        entry.payer = Some(payer);
+        entry.network = Some(network);
+        entry.transaction = transaction;
+        entry.payment_response_b64 = Some(payment_response_b64);
+        entry.delivered = true;
+        entry.updated_s = now;
+        let exp = entry.expires_s;
+        self.seen_nonces.insert(claim_key.to_string(), exp);
+        self.uncertain_settlements.remove(claim_key);
+        self.staged_topup_credits
+            .insert(claim_key.to_string(), (sid.to_string(), credits));
+        true
+    }
+
+    /// Commit previously staged topup credits into the spendable balance after durable state
+    /// persistence succeeded (or when no `--state-file` is configured).
+    pub fn commit_staged_topup(&mut self, claim_key: &str) -> Option<u64> {
+        let (sid, credits) = self.staged_topup_credits.remove(claim_key)?;
+        Some(self.add_credits(&sid, credits))
+    }
+
+    /// Abort a staged topup confirmation after durable state persistence failed, dropping the
+    /// unexposed staged credits and reverting the journal entry back to `Pending`.
+    pub fn abort_staged_topup(&mut self, claim_key: &str) {
+        self.staged_topup_credits.remove(claim_key);
+        self.revert_pending_confirmation(claim_key, None, None, None);
     }
 
     /// Atomically transition a `Pending` journal entry to `Rejected` (single winner).
@@ -666,7 +748,12 @@ impl PaywallEngine {
     }
 
     pub fn export_credits(&self) -> HashMap<String, u64> {
-        self.credits.clone()
+        let mut out = self.credits.clone();
+        for (sid, credits) in self.staged_topup_credits.values() {
+            let entry = out.entry(sid.clone()).or_insert(0);
+            *entry = entry.saturating_add(*credits);
+        }
+        out
     }
 
     pub fn import_credits(&mut self, incoming: HashMap<String, u64>) {
@@ -1574,5 +1661,104 @@ mod tests {
         eng.release_external_payment(&claim);
         assert!(eng.is_external_payment_uncertain(&std_b64_sig));
         assert!(eng.claim_external_payment(&std_b64_sig, 3600).is_none());
+    }
+
+    #[test]
+    fn prepaid_topup_rollback_with_cancelled_reservation_and_staged_isolation() {
+        let now = now_s();
+        let sid = "acct-conservation";
+        let key = "topup-pack-1";
+        let size = 10u64;
+
+        let make_pending = |eng: &mut PaywallEngine, ck: &str| {
+            eng.upsert_settlement_journal(SettlementJournalEntry {
+                claim_key: ck.into(),
+                status: SettlementJournalStatus::Pending,
+                intent_hash: "intent".into(),
+                resource: "/__ghp/topup".into(),
+                amount_atomic: "50000".into(),
+                asset: None,
+                payer: None,
+                network: None,
+                transaction: None,
+                payment_response_b64: None,
+                cached_result_body: None,
+                cached_result_content_type: None,
+                topup_sid: Some(sid.into()),
+                topup_credits: Some(size),
+                delivered: false,
+                created_s: now,
+                updated_s: now,
+                expires_s: now + 3600,
+            });
+        };
+
+        // 1) Direct rollback while a credit is reserved + subsequent refund must NOT mint credits
+        let mut eng = PaywallEngine::new();
+        make_pending(&mut eng, key);
+        assert!(eng
+            .try_confirm_pending_settlement(
+                key,
+                "payer".into(),
+                "eip155:8453".into(),
+                None,
+                "resp".into(),
+                Some((sid, size)),
+            )
+            .is_some());
+        let res = eng.reserve_prepaid_credit(None, Some(sid));
+        assert_eq!(res.as_deref(), Some(sid));
+        eng.revert_pending_confirmation(key, None, None, Some((sid, size)));
+        eng.refund_prepaid_reservation(sid);
+        assert_eq!(eng.reserved_credits_of(sid), 0);
+        assert_eq!(eng.credits_of(sid), 0);
+        assert!(eng
+            .try_confirm_pending_settlement(
+                key,
+                "payer".into(),
+                "eip155:8453".into(),
+                None,
+                "resp".into(),
+                Some((sid, size)),
+            )
+            .is_some());
+        assert_eq!(eng.credits_of(sid), size);
+
+        // 2) Two-phase staged topup credits are exported for fsync, unreservable until commit,
+        //    and cleanly discarded on abort
+        let mut eng2 = PaywallEngine::new();
+        make_pending(&mut eng2, "staged-pack");
+        assert!(eng2.try_stage_pending_topup(
+            "staged-pack",
+            "payer".into(),
+            "eip155:8453".into(),
+            Some("0xtx".into()),
+            "resp".into(),
+            sid,
+            size,
+        ));
+        assert_eq!(eng2.credits_of(sid), 0);
+        assert!(eng2.reserve_prepaid_credit(None, Some(sid)).is_none());
+        assert_eq!(eng2.export_credits().get(sid).copied(), Some(size));
+
+        eng2.abort_staged_topup("staged-pack");
+        assert_eq!(eng2.export_credits().get(sid).copied().unwrap_or(0), 0);
+        assert_eq!(
+            eng2.get_settlement_journal("staged-pack").unwrap().status,
+            SettlementJournalStatus::Pending
+        );
+
+        assert!(eng2.try_stage_pending_topup(
+            "staged-pack",
+            "payer".into(),
+            "eip155:8453".into(),
+            Some("0xtx".into()),
+            "resp".into(),
+            sid,
+            size,
+        ));
+        assert_eq!(eng2.commit_staged_topup("staged-pack"), Some(size));
+        assert_eq!(eng2.credits_of(sid), size);
+        assert_eq!(eng2.reserve_prepaid_credit(None, Some(sid)).as_deref(), Some(sid));
     }
 }

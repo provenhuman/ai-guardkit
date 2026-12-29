@@ -171,35 +171,32 @@ pub(crate) async fn try_guard_route(
                                     .clone()
                                     .unwrap_or_else(|| sid.clone());
                                 let grant_credits = entry.topup_credits.unwrap_or(added);
-                                // Atomic CAS: only ONE concurrent confirmation transitions Pending -> Settled
-                                // and grants the credit pack! Concurrent duplicates receive 402 payment_replay.
-                                let cas = core.lock_paywall().try_confirm_pending_settlement(
+                                // Two-phase staged topup confirmation: transition Pending -> Settled
+                                // and stage credits for durable fsync WITHOUT making them spendable
+                                // or reservable until disk persistence succeeds!
+                                let staged = core.lock_paywall().try_stage_pending_topup(
                                     &ck,
                                     s.payer.clone(),
                                     s.network.clone(),
                                     s.transaction.clone(),
                                     s.payment_response_b64.clone(),
-                                    Some((&target_sid, grant_credits)),
+                                    &target_sid,
+                                    grant_credits,
                                 );
-                                let Some((_, _, Some(bal))) = cas else {
+                                if !staged {
                                     return Some(super::paywall_flow::build_topup_402_or_500(
                                         &cfg.paywall,
                                         &topup_path,
                                         "payment_replay",
                                     ));
-                                };
+                                }
                                 let (persisted, persist_status, persist_error) =
                                     super::paywall_flow::flush_state_with_status(
                                         core,
                                         "pending_topup_confirm",
                                     );
                                 if persist_status == "error" {
-                                    core.lock_paywall().revert_pending_confirmation(
-                                        &ck,
-                                        None,
-                                        None,
-                                        Some((&target_sid, grant_credits)),
-                                    );
+                                    core.lock_paywall().abort_staged_topup(&ck);
                                     return Some(
                                         super::paywall_flow::build_persist_failure_retry_response(
                                             &topup_path,
@@ -208,6 +205,10 @@ pub(crate) async fn try_guard_route(
                                         ),
                                     );
                                 }
+                                let bal = core
+                                    .lock_paywall()
+                                    .commit_staged_topup(&ck)
+                                    .unwrap_or_else(|| core.lock_paywall().credits_of(&target_sid));
                                 core.record_paywall_settlement(
                                     &topup_path,
                                     "POST",

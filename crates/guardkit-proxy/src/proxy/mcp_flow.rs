@@ -607,6 +607,16 @@ pub(crate) async fn handle_mcp_request(
         );
     }
     up_parts.uri = target_uri;
+    let followup_ctx = if rpc_method == "tools/list" {
+        Some((
+            up_parts.method.clone(),
+            up_parts.uri.clone(),
+            up_parts.headers.clone(),
+            req_bytes.clone(),
+        ))
+    } else {
+        None
+    };
     let up_req = Request::from_parts(up_parts, Full::new(req_bytes));
 
     let up_timeout = Duration::from_millis(cfg.proxy.upstream_response_timeout_ms.max(100));
@@ -737,6 +747,151 @@ pub(crate) async fn handle_mcp_request(
                 tool_name: poisoned_tool,
                 reason,
             } => {
+                // When a benign drift (no prompt injection / structural error) occurs on a
+                // paginated `tools/list` response, the client will stop on `502` without seeing
+                // `nextCursor`. Follow remaining pages server-side (bounded to 32 pages) using the
+                // same upstream context so the complete changed catalog stages into `rec.pending`
+                // for explicit admin approval while keeping `502` fail-closed to the client.
+                if !shadow_mode
+                    && matches!(
+                        reason,
+                        "tool_definition_pin_mismatch" | "catalog_tools_changed"
+                    )
+                {
+                    if let Some((ref fu_method, ref fu_uri, ref fu_headers, ref fu_req_bytes)) =
+                        followup_ctx
+                    {
+                        let initial_is_sse = res_parts
+                            .headers
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+                            .unwrap_or(false);
+                        let mut next_cursor = if is_compressed {
+                            None
+                        } else {
+                            guardkit_core::mcp::extract_tools_list_next_cursor(
+                                &res_bytes,
+                                initial_is_sse,
+                            )
+                        };
+                        let access_profile = if let Some(ref principal) = oauth_principal {
+                            let mut scopes = principal.scopes.clone();
+                            scopes.sort();
+                            scopes.dedup();
+                            if scopes.is_empty() {
+                                Some("oauth:default".to_string())
+                            } else {
+                                Some(format!("oauth:{}", scopes.join(",")))
+                            }
+                        } else {
+                            verified_agent.map(|a| format!("agent:{a}"))
+                        };
+                        let catalog_ctx = guardkit_core::mcp::McpCatalogContext::from_parts(
+                            &path,
+                            access_profile.as_deref(),
+                            mcp_version_hdr.as_deref(),
+                        );
+                        const MAX_CATALOG_FOLLOWUP_PAGES: usize = 32;
+                        let mut page_count = 0usize;
+                        while let Some(cur_c) = next_cursor.take() {
+                            if page_count >= MAX_CATALOG_FOLLOWUP_PAGES {
+                                break;
+                            }
+                            page_count += 1;
+                            let mut fu_json: serde_json::Value =
+                                match serde_json::from_slice(fu_req_bytes) {
+                                    Ok(v) => v,
+                                    Err(_) => break,
+                                };
+                            if !fu_json.get("params").is_some_and(|p| p.is_object()) {
+                                fu_json["params"] = serde_json::json!({});
+                            }
+                            fu_json["params"]["cursor"] = serde_json::Value::String(cur_c.clone());
+                            let Ok(fu_body) = serde_json::to_vec(&fu_json) else {
+                                break;
+                            };
+                            let mut hdrs = fu_headers.clone();
+                            hdrs.remove(header::CONTENT_LENGTH);
+                            let mut builder = Request::builder()
+                                .method(fu_method.clone())
+                                .uri(fu_uri.clone())
+                                .version(hyper::Version::HTTP_11);
+                            if let Some(m) = builder.headers_mut() {
+                                *m = hdrs;
+                            }
+                            let Ok(fu_req) = builder.body(Full::new(bytes::Bytes::from(fu_body)))
+                            else {
+                                break;
+                            };
+                            let Ok(Ok(fu_res)) =
+                                tokio::time::timeout(up_timeout, h.buffered_client.request(fu_req))
+                                    .await
+                            else {
+                                break;
+                            };
+                            let (fu_parts, fu_res_body) = fu_res.into_parts();
+                            if !fu_parts.status.is_success() {
+                                break;
+                            }
+                            let fu_compressed = fu_parts
+                                .headers
+                                .get(header::CONTENT_ENCODING)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| {
+                                    let low = s.trim().to_ascii_lowercase();
+                                    !low.is_empty() && low != "identity"
+                                })
+                                .unwrap_or(false);
+                            if fu_compressed {
+                                break;
+                            }
+                            let Ok(fu_bytes) = collect_limited(fu_res_body, max_res).await else {
+                                break;
+                            };
+                            let fu_is_sse = fu_parts
+                                .headers
+                                .get(header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+                                .unwrap_or(false);
+                            let fu_out = if fu_is_sse {
+                                h.core.inspect_mcp_tools_list_sse_ctx(
+                                    cfg,
+                                    &catalog_ctx,
+                                    &verdict.session_id,
+                                    Some(&cur_c),
+                                    &fu_bytes,
+                                )
+                            } else {
+                                h.core.inspect_mcp_tools_list_ctx(
+                                    cfg,
+                                    &catalog_ctx,
+                                    &verdict.session_id,
+                                    Some(&cur_c),
+                                    &fu_bytes,
+                                )
+                            };
+                            match fu_out {
+                                guardkit_core::mcp::McpResponseOutcome::Poisoned {
+                                    reason: "tool_definition_pin_mismatch" | "catalog_tools_changed",
+                                    ..
+                                } =>
+                                {
+                                    next_cursor = guardkit_core::mcp::extract_tools_list_next_cursor(
+                                        &fu_bytes, fu_is_sse,
+                                    );
+                                }
+                                guardkit_core::mcp::McpResponseOutcome::Incomplete { .. } => {
+                                    next_cursor = guardkit_core::mcp::extract_tools_list_next_cursor(
+                                        &fu_bytes, fu_is_sse,
+                                    );
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
                 shadowed_block = true;
                 if !shadow_mode {
                     let err_json = guardkit_core::mcp::jsonrpc_error_body(

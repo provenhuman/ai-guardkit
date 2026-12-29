@@ -236,7 +236,7 @@ struct PendingCatalogScan {
     seen_cursors: HashSet<String>,
     tools_v1: BTreeMap<String, String>,
     tools_v2: BTreeMap<String, String>,
-    first_pin_mismatch: Option<String>,
+    first_drift: Option<(String, &'static str)>,
     started_s: u64,
 }
 
@@ -990,7 +990,7 @@ impl McpInspector {
         let mut page_tools_v2: BTreeMap<String, String> = BTreeMap::new();
         let mut resp_next_cursor: Option<String> = None;
         let mut saw_tools_array = false;
-        let mut first_pin_mismatch: Option<String> = None;
+        let mut first_drift: Option<(String, &'static str)> = None;
 
         let mut envelopes: Vec<&Value> = Vec::new();
         for p in payloads {
@@ -1062,25 +1062,46 @@ impl McpInspector {
                     }
                 }
 
-                // 2) Pin verification against existing approved pins (staged, zero writes!)
-                // Record pin mismatch without aborting catalog assembly so a complete, non-poisoned
-                // changed catalog can still be staged into `rec.pending` for explicit admin approval
-                // while keeping `rec.approved` and `tool_pins` intact and blocking delivery.
+                // 2) Pin verification against existing approved v2 catalog baseline (or legacy v1 pin)
+                // without aborting catalog assembly so a complete, non-poisoned changed catalog can
+                // still be staged into `rec.pending` for explicit admin approval while keeping
+                // `rec.approved` and `tool_pins` intact and blocking delivery immediately.
                 if cfg.pin_tool_definitions {
                     let h1 = hash_tool_definition(tool);
                     let h2 = hash_tool_definition_v2(tool);
-                    let store_key = if scope.trim().is_empty() {
-                        name.clone()
+                    if let Some(approved) = self.catalogs.get(scope).and_then(|r| r.approved.as_ref())
+                    {
+                        match approved.tools_v2.get(&name) {
+                            Some(old_h2) if old_h2 != &h2 => {
+                                if !matches!(
+                                    first_drift,
+                                    Some((_, "tool_definition_pin_mismatch"))
+                                ) {
+                                    first_drift =
+                                        Some((name.clone(), "tool_definition_pin_mismatch"));
+                                }
+                            }
+                            None => {
+                                if first_drift.is_none() {
+                                    first_drift = Some((name.clone(), "catalog_tools_changed"));
+                                }
+                            }
+                            Some(_) => {}
+                        }
                     } else {
-                        scoped_pin_key(scope, &name)
-                    };
-                    let existing = self
-                        .tool_pins
-                        .get(&store_key)
-                        .or_else(|| self.tool_pins.get(&name));
-                    if let Some(ex) = existing {
-                        if ex != &h1 && first_pin_mismatch.is_none() {
-                            first_pin_mismatch = Some(name.clone());
+                        let store_key = if scope.trim().is_empty() {
+                            name.clone()
+                        } else {
+                            scoped_pin_key(scope, &name)
+                        };
+                        let existing = self
+                            .tool_pins
+                            .get(&store_key)
+                            .or_else(|| self.tool_pins.get(&name));
+                        if let Some(ex) = existing {
+                            if ex != &h1 && first_drift.is_none() {
+                                first_drift = Some((name.clone(), "tool_definition_pin_mismatch"));
+                            }
                         }
                     }
                     page_tools_v1.insert(name.clone(), h1);
@@ -1096,16 +1117,17 @@ impl McpInspector {
         }
 
         // Phase 2: Linked pagination state machine
-        let (full_v1, full_v2, merged_pin_mismatch) = match (req_cursor, resp_next_cursor) {
+        let (full_v1, full_v2, merged_drift) = match (req_cursor, resp_next_cursor) {
             // Single-page complete catalog
             (None, None) => {
                 self.pending_scans.remove(&scan_key);
-                (page_tools_v1, page_tools_v2, first_pin_mismatch)
+                (page_tools_v1, page_tools_v2, first_drift)
             }
             // Page 1 of a paginated catalog -> accumulate without committing TOFU.
-            // If an already-approved tool definition was mutated on this page, block delivery
-            // immediately (`Poisoned`) while retaining the pending scan so subsequent pages
-            // can still finish assembling a complete candidate in `rec.pending` for admin approval!
+            // If an already-approved tool definition (v2) was mutated or an unapproved tool was
+            // added on this page, block delivery immediately (`Poisoned`) while retaining the
+            // pending scan so subsequent pages can still finish assembling a complete candidate
+            // in `rec.pending` for admin approval!
             (None, Some(next_c)) => {
                 if self.pending_scans.len() >= MAX_PENDING_SCANS
                     && !self.pending_scans.contains_key(&scan_key)
@@ -1128,15 +1150,12 @@ impl McpInspector {
                         seen_cursors: seen,
                         tools_v1: page_tools_v1,
                         tools_v2: page_tools_v2,
-                        first_pin_mismatch: first_pin_mismatch.clone(),
+                        first_drift: first_drift.clone(),
                         started_s: now,
                     },
                 );
-                if let Some(mismatched) = first_pin_mismatch {
-                    return McpResponseOutcome::Poisoned {
-                        tool_name: mismatched,
-                        reason: "tool_definition_pin_mismatch",
-                    };
+                if let Some((tool_name, reason)) = first_drift {
+                    return McpResponseOutcome::Poisoned { tool_name, reason };
                 }
                 return McpResponseOutcome::Incomplete {
                     reason: "tools_list_paginated_incomplete",
@@ -1145,11 +1164,8 @@ impl McpInspector {
             // Continuation page (intermediate or final) -> MUST link to an active scan in the same context!
             (Some(cur_c), next_opt) => {
                 let Some(mut scan) = self.pending_scans.remove(&scan_key) else {
-                    if let Some(mismatched) = first_pin_mismatch {
-                        return McpResponseOutcome::Poisoned {
-                            tool_name: mismatched,
-                            reason: "tool_definition_pin_mismatch",
-                        };
+                    if let Some((tool_name, reason)) = first_drift {
+                        return McpResponseOutcome::Poisoned { tool_name, reason };
                     }
                     return McpResponseOutcome::Incomplete {
                         reason: "tools_list_unlinked_cursor_page",
@@ -1157,11 +1173,8 @@ impl McpInspector {
                 };
                 if scan.expected_cursor != cur_c {
                     // Cursor mismatch or replay -> abort accumulation, leave approved baseline untouched!
-                    if let Some(mismatched) = first_pin_mismatch {
-                        return McpResponseOutcome::Poisoned {
-                            tool_name: mismatched,
-                            reason: "tool_definition_pin_mismatch",
-                        };
+                    if let Some((tool_name, reason)) = first_drift {
+                        return McpResponseOutcome::Poisoned { tool_name, reason };
                     }
                     return McpResponseOutcome::Incomplete {
                         reason: "tools_list_unlinked_cursor_page",
@@ -1179,8 +1192,11 @@ impl McpInspector {
                 for (name, h2) in page_tools_v2 {
                     scan.tools_v2.insert(name, h2);
                 }
-                if scan.first_pin_mismatch.is_none() {
-                    scan.first_pin_mismatch = first_pin_mismatch.clone();
+                if !matches!(scan.first_drift, Some((_, "tool_definition_pin_mismatch")))
+                    && (matches!(first_drift, Some((_, "tool_definition_pin_mismatch")))
+                        || scan.first_drift.is_none())
+                {
+                    scan.first_drift = first_drift.clone();
                 }
                 if let Some(next_c) = next_opt {
                     if !scan.seen_cursors.insert(next_c.clone()) {
@@ -1190,20 +1206,24 @@ impl McpInspector {
                         };
                     }
                     scan.expected_cursor = next_c;
-                    let page_mismatch = first_pin_mismatch.or_else(|| scan.first_pin_mismatch.clone());
+                    let page_drift = if matches!(
+                        first_drift,
+                        Some((_, "tool_definition_pin_mismatch"))
+                    ) {
+                        first_drift
+                    } else {
+                        scan.first_drift.clone().or(first_drift)
+                    };
                     self.pending_scans.insert(scan_key, scan);
-                    if let Some(mismatched) = page_mismatch {
-                        return McpResponseOutcome::Poisoned {
-                            tool_name: mismatched,
-                            reason: "tool_definition_pin_mismatch",
-                        };
+                    if let Some((tool_name, reason)) = page_drift {
+                        return McpResponseOutcome::Poisoned { tool_name, reason };
                     }
                     return McpResponseOutcome::Incomplete {
                         reason: "tools_list_paginated_incomplete",
                     };
                 }
                 // Final linked page reached!
-                (scan.tools_v1, scan.tools_v2, scan.first_pin_mismatch)
+                (scan.tools_v1, scan.tools_v2, scan.first_drift)
             }
         };
 
@@ -1222,48 +1242,44 @@ impl McpInspector {
         if let Some(rec) = self.catalogs.get_mut(scope) {
             rec.observed = Some(snap.clone());
             if let Some(ref approved) = rec.approved {
-                if approved.catalog_sha256 != catalog_sha256 || merged_pin_mismatch.is_some() {
+                if approved.catalog_sha256 != catalog_sha256 || merged_drift.is_some() {
                     // Detect exact changed/added/removed tool without replacing approved baseline!
-                    let changed_tool = merged_pin_mismatch
-                        .clone()
-                        .or_else(|| {
-                            full_v2
-                                .iter()
-                                .find(|(k, v)| approved.tools_v2.get(*k) != Some(*v))
-                                .map(|(k, _)| k.clone())
-                        })
-                        .or_else(|| {
-                            approved
-                                .tools_v2
-                                .keys()
-                                .find(|k| !full_v2.contains_key(*k))
-                                .cloned()
-                        })
-                        .unwrap_or_else(|| "catalog".to_string());
-                    let is_existing_mutation = merged_pin_mismatch.is_some()
-                        || approved
-                            .tools_v2
-                            .get(&changed_tool)
-                            .is_some_and(|old_h| full_v2.get(&changed_tool).is_some_and(|nh| nh != old_h));
-                    rec.pending = Some(snap);
-                    return McpResponseOutcome::Poisoned {
-                        tool_name: changed_tool,
-                        reason: if is_existing_mutation {
+                    let (changed_tool, drift_reason) = if let Some((t, r)) = merged_drift {
+                        (t, r)
+                    } else if let Some((t, _)) = full_v2
+                        .iter()
+                        .find(|(k, v)| approved.tools_v2.get(*k) != Some(*v))
+                    {
+                        let r = if approved.tools_v2.contains_key(t) {
                             "tool_definition_pin_mismatch"
                         } else {
                             "catalog_tools_changed"
-                        },
+                        };
+                        (t.clone(), r)
+                    } else if let Some(t) = approved
+                        .tools_v2
+                        .keys()
+                        .find(|k| !full_v2.contains_key(*k))
+                    {
+                        (t.clone(), "catalog_tools_changed")
+                    } else {
+                        ("catalog".to_string(), "catalog_tools_changed")
+                    };
+                    rec.pending = Some(snap);
+                    return McpResponseOutcome::Poisoned {
+                        tool_name: changed_tool,
+                        reason: drift_reason,
                     };
                 }
                 return McpResponseOutcome::Clean {
                     pinned_count: total_tools,
                 };
             }
-        } else if let Some(mismatched) = merged_pin_mismatch {
+        } else if let Some((mismatched, reason)) = merged_drift {
             // Legacy manual pin via `set_pin` without a catalog record: fail closed without committing
             return McpResponseOutcome::Poisoned {
                 tool_name: mismatched,
-                reason: "tool_definition_pin_mismatch",
+                reason,
             };
         }
 
@@ -1293,6 +1309,35 @@ impl McpInspector {
             pinned_count: total_tools,
         }
     }
+}
+
+/// Extract the last non-empty `result.nextCursor` string from a JSON or SSE `tools/list` response.
+pub fn extract_tools_list_next_cursor(body: &[u8], is_sse: bool) -> Option<String> {
+    let payloads: Vec<Value> = if is_sse {
+        let cfg = McpCfg::default();
+        parse_sse_json_frames(&cfg, body).ok()?
+    } else {
+        vec![serde_json::from_slice::<Value>(body).ok()?]
+    };
+    let mut cursor: Option<String> = None;
+    for p in &payloads {
+        let iter: Vec<&Value> = match p {
+            Value::Array(arr) => arr.iter().collect(),
+            obj => vec![obj],
+        };
+        for env in iter {
+            if let Some(nc) = env
+                .get("result")
+                .and_then(|r| r.get("nextCursor"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cursor = Some(nc.to_string());
+            }
+        }
+    }
+    cursor
 }
 
 fn parse_sse_json_frames(cfg: &McpCfg, sse_body: &[u8]) -> Result<Vec<Value>, McpResponseOutcome> {
@@ -1853,17 +1898,29 @@ mod tests {
             ins.tool_pins.get("/mcp/b::beta")
         );
 
-        // 5) Paginated `nextCursor` returns Incomplete and commits ZERO new TOFU pins
+        // 5) Paginated `nextCursor` on a fresh scope returns Incomplete and commits ZERO new TOFU pins,
+        //    while an unapproved new tool on an already-approved scope fails closed immediately.
         let paginated = br#"{"jsonrpc":"2.0","id":6,"result":{"tools":[{"name":"delta","description":"Page 1 tool","inputSchema":{}}],"nextCursor":"cursor-page-2"}}"#;
         assert_eq!(
-            ins.inspect_tools_list_response_scoped(&cfg, "/mcp/a", paginated),
+            ins.inspect_tools_list_response_scoped(&cfg, "/mcp/c", paginated),
             McpResponseOutcome::Incomplete {
                 reason: "tools_list_paginated_incomplete",
             }
         );
         assert!(
-            !ins.tool_pins.contains_key("/mcp/a::delta"),
+            !ins.tool_pins.contains_key("/mcp/c::delta"),
             "paginated tools/list must not commit partial TOFU pins"
+        );
+        assert_eq!(
+            ins.inspect_tools_list_response_scoped(&cfg, "/mcp/a", paginated),
+            McpResponseOutcome::Poisoned {
+                tool_name: "delta".into(),
+                reason: "catalog_tools_changed",
+            }
+        );
+        assert!(
+            !ins.tool_pins.contains_key("/mcp/a::delta"),
+            "unapproved paginated tool on approved scope must not be pinned"
         );
 
         // 6) Duplicate tool names and empty names are rejected atomically

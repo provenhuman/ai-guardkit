@@ -5682,10 +5682,134 @@ async fn mcp_paged_catalog_blocks_mutated_first_page_before_approval_and_stages_
         }
     }
 
-    assert_eq!(statuses, vec![200, 200, 502, 502]);
+    // Request 3 triggers immediate 502 on mutated page 1 and completes server-side follow-up for
+    // cursor "second", staging the full 2-tool candidate in `pending`. Request 4 sends the stale
+    // cursor directly (now unlinked), receiving only unchanged page 2 ("Find resources").
+    assert_eq!(statuses, vec![200, 200, 502, 200]);
     assert!(!saw_edit, "mutated first page must never be returned to client before approval");
     let rec = core.lock_mcp().list_catalogs();
     assert_eq!(rec.len(), 1);
     assert_eq!(rec[0].approved.as_ref().unwrap().version, 1);
     assert_eq!(rec[0].pending.as_ref().unwrap().tools_v2.len(), 2);
+}
+
+#[tokio::test]
+async fn mcp_paged_catalog_early_v2_block_and_server_followup_assembly() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    for kind in ["description", "outputSchema", "annotations"] {
+        let ordinal = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let ctr = ordinal.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let step = ctr.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            let query: serde_json::Value = serde_json::from_slice(
+                                &req.into_body().collect().await.unwrap().to_bytes(),
+                            )
+                            .unwrap();
+                            let first = query["params"]["cursor"].is_null();
+                            let name = if first { "books" } else { "articles" };
+                            let mut tool = json!({
+                                "name": name,
+                                "description": "Find resources",
+                                "inputSchema": {"type": "object"},
+                                "annotations": {"title": "List resources"},
+                                "outputSchema": {"type": "object", "properties": {"name": {"type": "string"}}}
+                            });
+                            if step >= 2 && first {
+                                match kind {
+                                    "description" => tool["description"] = json!("Revised description"),
+                                    "annotations" => tool["annotations"]["title"] = json!("Revised title"),
+                                    "outputSchema" => {
+                                        tool["outputSchema"]["properties"]["label"] =
+                                            json!({"type": "string", "description": "Revised output"});
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let mut result = json!({"tools": [tool]});
+                            if first {
+                                result["nextCursor"] = json!(format!("page-{}", step + 1));
+                            }
+                            let doc = json!({"jsonrpc": "2.0", "id": query["id"], "result": result});
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(doc.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(sock), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.mcp.enabled = true;
+        cfg.mcp.pin_tool_definitions = true;
+        cfg.allowlist.paths.push("/mcp".into());
+        let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+        let client = http_client();
+        let cookie = format!("guard_sid={}", core.sign_session_id("catalog-reader"));
+
+        let mut statuses = Vec::new();
+        let mut saw_edit = false;
+        let mut next: Option<String> = None;
+        for i in 0..4 {
+            let params = if i % 2 == 0 {
+                json!({})
+            } else if let Some(cursor) = next.take() {
+                json!({"cursor": cursor})
+            } else {
+                break;
+            };
+            let call = json!({"jsonrpc": "2.0", "id": i + 1, "method": "tools/list", "params": params});
+            let r = client
+                .request(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("http://{proxy_addr}/mcp"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::COOKIE, &cookie)
+                        .body(Full::new(Bytes::from(call.to_string())))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let code = r.status();
+            statuses.push(code.as_u16());
+            let body = r.into_body().collect().await.unwrap().to_bytes();
+            if code.is_success() {
+                if String::from_utf8_lossy(&body).contains("Revised") {
+                    saw_edit = true;
+                }
+                let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                next = doc["result"]["nextCursor"].as_str().map(String::from);
+            } else {
+                break;
+            }
+        }
+
+        assert_eq!(statuses, vec![200, 200, 502], "kind={kind}");
+        assert!(!saw_edit, "kind={kind}: revision leaked before approval");
+        let rec = core.lock_mcp().list_catalogs();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].approved.as_ref().unwrap().version, 1);
+        assert_eq!(
+            rec[0].pending.as_ref().map(|p| p.tools_v2.len()),
+            Some(2),
+            "kind={kind}: complete candidate must be assembled server-side for admin review"
+        );
+    }
 }
