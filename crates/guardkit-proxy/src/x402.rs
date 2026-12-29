@@ -1,17 +1,19 @@
-//! x402 v2 Facilitator HTTP/HTTPS client (`POST /verify` and `POST /settle`).
+//! x402 v2 Facilitator HTTP/HTTPS client (`POST /verify`, `POST /settle`, and `GET /status/{tx}`).
 //!
 //! Enables real permissionless on-chain USDC settlement (e.g. Base / Solana via Coinbase CDP,
 //! Stripe x402, PayAI, or a self-hosted facilitator) with zero merchant private keys inside GuardKit.
 //!
 //! Splits verification (`verify_payment`) and settlement (`settle_payment`) so callers can
 //! authorize protected actions (e.g. MCP OAuth + tool policy + upstream execution) BEFORE moving
-//! funds, and distinguishes pre-settlement failures from uncertain post-dispatch `/settle` failures.
+//! funds, distinguishes definite rejections from `settlement_pending` and uncertain post-dispatch
+//! `/settle` outcomes, and enforces a single end-to-end timeout covering both headers and body.
 
 use std::time::Duration;
 
 use bytes::Bytes;
 use guardkit_core::paywall::{
-    build_facilitator_request_json, build_facilitator_response_b64, PaywallCfg,
+    build_facilitator_request_json, build_facilitator_response_b64, canonical_x402_network,
+    PaywallCfg, SettlementJournalEntry,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{header, Request, Uri};
@@ -32,41 +34,55 @@ pub struct VerifiedExternalPayment {
 #[derive(Clone, Debug)]
 pub struct FacilitatorSettlement {
     pub payer: String,
+    pub network: String,
     pub transaction: Option<String>,
     pub payment_response_b64: String,
 }
 
-/// Typed facilitator failure distinguishing definitely-unsettled errors from uncertain post-dispatch
-/// `/settle` errors (where funds may already have settled on-chain and replay claims MUST stay locked).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Typed facilitator failure distinguishing definitely-unsettled errors from `settlement_pending`
+/// and uncertain post-dispatch `/settle` errors (where replay claims MUST stay locked).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FacilitatorError {
     NotConfigured,
     InvalidPayload(&'static str),
     VerifyTransport,
     VerifyRejected,
     SettleRejected,
+    SettlePending {
+        transaction: Option<String>,
+        network: Option<String>,
+        payer: Option<String>,
+    },
     SettleUncertain,
 }
 
 impl FacilitatorError {
-    pub fn as_reason(self) -> &'static str {
+    pub fn as_reason(&self) -> &'static str {
         match self {
             Self::NotConfigured => "facilitator_not_configured",
             Self::InvalidPayload(r) => r,
             Self::VerifyTransport => "facilitator_verify_error",
             Self::VerifyRejected => "facilitator_payment_invalid",
             Self::SettleRejected => "facilitator_settlement_failed",
+            Self::SettlePending { .. } => "settlement_pending",
             Self::SettleUncertain => "facilitator_settle_uncertain",
         }
     }
 
-    /// True ONLY when no `/settle` request could have resulted in an uncertain on-chain transfer.
-    pub fn is_safe_to_release_claim(self) -> bool {
-        !matches!(self, Self::SettleUncertain)
+    pub fn is_pending_or_uncertain(&self) -> bool {
+        matches!(self, Self::SettlePending { .. } | Self::SettleUncertain)
     }
 }
 
-enum PostJsonError {
+/// Outcome of polling/reconciling a previously recorded `settlement_pending` transaction.
+#[derive(Clone, Debug)]
+pub enum ReconcileOutcome {
+    Confirmed(FacilitatorSettlement),
+    StillPending,
+    Rejected,
+}
+
+enum HttpJsonError {
     Transport,
     ClientStatus,
     ServerStatus,
@@ -95,25 +111,25 @@ pub async fn verify_payment(
         .map_err(FacilitatorError::InvalidPayload)?;
     let timeout = Duration::from_millis(cfg.facilitator_timeout_ms.max(500));
 
-    let verify_json = post_json(
+    let verify_json = request_json(
         client,
+        "POST",
         &format!("{base}/verify"),
         cfg.facilitator_auth_bearer.as_deref(),
-        &req_body,
+        Some(&req_body),
         timeout,
     )
     .await
     .map_err(|e| match e {
-        PostJsonError::ClientStatus => FacilitatorError::VerifyRejected,
-        PostJsonError::Transport | PostJsonError::ServerStatus | PostJsonError::InvalidJson => {
+        HttpJsonError::ClientStatus => FacilitatorError::VerifyRejected,
+        HttpJsonError::Transport | HttpJsonError::ServerStatus | HttpJsonError::InvalidJson => {
             FacilitatorError::VerifyTransport
         }
     })?;
 
-    let is_valid = verify_json
-        .get("isValid")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let Some(is_valid) = verify_json.get("isValid").and_then(|v| v.as_bool()) else {
+        return Err(FacilitatorError::VerifyTransport);
+    };
     if !is_valid {
         return Err(FacilitatorError::VerifyRejected);
     }
@@ -133,8 +149,10 @@ pub async fn verify_payment(
 }
 
 /// Step 2 of x402 v2 external payment: call `POST /settle` for a previously verified payment.
-/// Transport drops, timeouts, 5xx responses, and unreadable responses after dispatching `/settle`
-/// return `FacilitatorError::SettleUncertain` so callers keep the anti-replay claim locked.
+/// Distinguishes:
+/// - `SettlePending`: facilitator returned `errorReason: "settlement_pending"` (or status=pending)
+/// - `SettleUncertain`: timeout, transport drop, 5xx, or unreadable response after dispatch
+/// - `SettleRejected`: explicit definite rejection before settlement
 pub async fn settle_payment(
     client: &Client<UpstreamConnector, Full<Bytes>>,
     cfg: &PaywallCfg,
@@ -142,52 +160,176 @@ pub async fn settle_payment(
     amount: &str,
     verified: &VerifiedExternalPayment,
 ) -> Result<FacilitatorSettlement, FacilitatorError> {
-    let settle_json = post_json(
+    let settle_json = request_json(
         client,
+        "POST",
         &format!("{}/settle", verified.base_url),
         cfg.facilitator_auth_bearer.as_deref(),
-        &verified.req_body,
+        Some(&verified.req_body),
         verified.timeout,
     )
     .await
     .map_err(|e| match e {
-        PostJsonError::ClientStatus => FacilitatorError::SettleRejected,
-        PostJsonError::Transport | PostJsonError::ServerStatus | PostJsonError::InvalidJson => {
+        HttpJsonError::ClientStatus => FacilitatorError::SettleRejected,
+        HttpJsonError::Transport | HttpJsonError::ServerStatus | HttpJsonError::InvalidJson => {
             FacilitatorError::SettleUncertain
         }
     })?;
 
-    let settled = settle_json
+    let settled_opt = settle_json
         .get("success")
         .or_else(|| settle_json.get("settled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !settled {
-        return Err(FacilitatorError::SettleRejected);
-    }
+        .and_then(|v| v.as_bool());
 
-    let payer = settle_json
-        .get("payer")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or(verified.payer_hint.as_deref())
-        .unwrap_or("x402-payer")
-        .to_string();
     let tx_hash = settle_json
         .get("transaction")
         .or_else(|| settle_json.get("txHash"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let network = settle_json
+        .get("network")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(canonical_x402_network)
+        .unwrap_or_else(|| canonical_x402_network(&cfg.network));
+    let payer_opt = settle_json
+        .get("payer")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or(verified.payer_hint.as_deref())
+        .map(str::to_string);
 
-    let payment_response_b64 =
-        build_facilitator_response_b64(cfg, path, amount, &payer, tx_hash.as_deref());
+    match settled_opt {
+        Some(true) => {
+            let payer = payer_opt.unwrap_or_else(|| "x402-payer".to_string());
+            let payment_response_b64 =
+                build_facilitator_response_b64(cfg, path, amount, &payer, tx_hash.as_deref());
+            Ok(FacilitatorSettlement {
+                payer,
+                network,
+                transaction: tx_hash,
+                payment_response_b64,
+            })
+        }
+        Some(false) => {
+            if is_pending_reason(&settle_json) {
+                return Err(FacilitatorError::SettlePending {
+                    transaction: tx_hash,
+                    network: Some(network),
+                    payer: payer_opt,
+                });
+            }
+            Err(FacilitatorError::SettleRejected)
+        }
+        None => {
+            if is_pending_reason(&settle_json) {
+                return Err(FacilitatorError::SettlePending {
+                    transaction: tx_hash,
+                    network: Some(network),
+                    payer: payer_opt,
+                });
+            }
+            // Unrecognized/missing boolean after /settle was dispatched -> treat as uncertain
+            Err(FacilitatorError::SettleUncertain)
+        }
+    }
+}
 
-    Ok(FacilitatorSettlement {
-        payer,
-        transaction: tx_hash,
-        payment_response_b64,
-    })
+/// Reconcile an existing `settlement_pending` journal entry against the facilitator without
+/// re-running `/verify`, `/settle`, or upstream tool execution.
+pub async fn reconcile_pending_settlement(
+    client: &Client<UpstreamConnector, Full<Bytes>>,
+    cfg: &PaywallCfg,
+    path: &str,
+    amount: &str,
+    entry: &SettlementJournalEntry,
+) -> ReconcileOutcome {
+    let Some(base_url) = cfg
+        .facilitator_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ReconcileOutcome::StillPending;
+    };
+    let Some(ref tx) = entry.transaction.as_deref().filter(|s| !s.is_empty()) else {
+        return ReconcileOutcome::StillPending;
+    };
+    let base = base_url.trim_end_matches('/');
+    let timeout = Duration::from_millis(cfg.facilitator_timeout_ms.max(500));
+
+    let res = request_json(
+        client,
+        "GET",
+        &format!("{base}/status/{tx}"),
+        cfg.facilitator_auth_bearer.as_deref(),
+        None,
+        timeout,
+    )
+    .await;
+
+    let Ok(json) = res else {
+        return ReconcileOutcome::StillPending;
+    };
+
+    let status_str = json
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase());
+    let confirmed = json
+        .get("success")
+        .or_else(|| json.get("settled"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        || matches!(status_str.as_deref(), Some("settled" | "confirmed" | "finalized"));
+
+    if confirmed {
+        let payer = json
+            .get("payer")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| entry.payer.clone())
+            .unwrap_or_else(|| "x402-payer".to_string());
+        let network = json
+            .get("network")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(canonical_x402_network)
+            .or_else(|| entry.network.clone())
+            .unwrap_or_else(|| canonical_x402_network(&cfg.network));
+        let tx_final = json
+            .get("transaction")
+            .or_else(|| json.get("txHash"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| entry.transaction.clone());
+        let payment_response_b64 =
+            build_facilitator_response_b64(cfg, path, amount, &payer, tx_final.as_deref());
+        return ReconcileOutcome::Confirmed(FacilitatorSettlement {
+            payer,
+            network,
+            transaction: tx_final,
+            payment_response_b64,
+        });
+    }
+
+    if is_pending_reason(&json) {
+        return ReconcileOutcome::StillPending;
+    }
+
+    let explicitly_failed = matches!(
+        status_str.as_deref(),
+        Some("failed" | "rejected" | "reverted" | "expired")
+    ) || json.get("success").and_then(|v| v.as_bool()) == Some(false)
+        || json.get("failed").and_then(|v| v.as_bool()) == Some(true);
+    if explicitly_failed {
+        ReconcileOutcome::Rejected
+    } else {
+        ReconcileOutcome::StillPending
+    }
 }
 
 /// Verify and immediately settle an x402 `PAYMENT-SIGNATURE` header (used for top-up & non-MCP
@@ -203,19 +345,36 @@ pub async fn verify_and_settle(
     settle_payment(client, cfg, path, amount, &verified).await
 }
 
-async fn post_json(
+fn is_pending_reason(v: &serde_json::Value) -> bool {
+    for key in ["errorReason", "reason", "status", "error"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            let low = s.to_ascii_lowercase();
+            if low == "pending" || low.contains("settlement_pending") || low.contains("pending") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Execute an HTTP JSON call against the facilitator with ONE end-to-end timeout covering
+/// connection, headers, AND full response body download (preventing slow-body hangs).
+async fn request_json(
     client: &Client<UpstreamConnector, Full<Bytes>>,
+    method: &str,
     url: &str,
     bearer: Option<&str>,
-    body: &str,
+    body: Option<&str>,
     timeout: Duration,
-) -> Result<serde_json::Value, PostJsonError> {
-    let uri: Uri = url.parse().map_err(|_| PostJsonError::Transport)?;
+) -> Result<serde_json::Value, HttpJsonError> {
+    let uri: Uri = url.parse().map_err(|_| HttpJsonError::Transport)?;
     let mut rb = Request::builder()
-        .method("POST")
+        .method(method)
         .uri(uri.clone())
-        .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json");
+    if body.is_some() {
+        rb = rb.header(header::CONTENT_TYPE, "application/json");
+    }
     if let Some(auth) = uri.authority() {
         rb = rb.header(header::HOST, auth.as_str());
     }
@@ -223,25 +382,31 @@ async fn post_json(
         rb = rb.header(header::AUTHORIZATION, format!("Bearer {tok}"));
     }
     let req = rb
-        .body(Full::new(Bytes::from(body.to_string())))
-        .map_err(|_| PostJsonError::Transport)?;
+        .body(Full::new(Bytes::from(body.unwrap_or("").to_string())))
+        .map_err(|_| HttpJsonError::Transport)?;
 
-    let res = tokio::time::timeout(timeout, client.request(req))
-        .await
-        .map_err(|_| PostJsonError::Transport)?
-        .map_err(|_| PostJsonError::Transport)?;
+    let fut = async move {
+        let res = client
+            .request(req)
+            .await
+            .map_err(|_| HttpJsonError::Transport)?;
 
-    let status = res.status();
-    if status.is_client_error() {
-        return Err(PostJsonError::ClientStatus);
-    }
-    if !status.is_success() {
-        return Err(PostJsonError::ServerStatus);
-    }
-    let bytes = Limited::new(res.into_body(), MAX_FACILITATOR_BODY_BYTES)
-        .collect()
+        let status = res.status();
+        if status.is_client_error() {
+            return Err(HttpJsonError::ClientStatus);
+        }
+        if !status.is_success() {
+            return Err(HttpJsonError::ServerStatus);
+        }
+        let bytes = Limited::new(res.into_body(), MAX_FACILITATOR_BODY_BYTES)
+            .collect()
+            .await
+            .map_err(|_| HttpJsonError::Transport)?
+            .to_bytes();
+        serde_json::from_slice(&bytes).map_err(|_| HttpJsonError::InvalidJson)
+    };
+
+    tokio::time::timeout(timeout, fut)
         .await
-        .map_err(|_| PostJsonError::Transport)?
-        .to_bytes();
-    serde_json::from_slice(&bytes).map_err(|_| PostJsonError::InvalidJson)
+        .map_err(|_| HttpJsonError::Transport)?
 }

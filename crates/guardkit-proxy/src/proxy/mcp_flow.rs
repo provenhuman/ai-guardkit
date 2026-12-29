@@ -1,12 +1,23 @@
 //! MCP (Model Context Protocol) Security Gateway proxy flow (OWASP MCP Top 10 / 2026-07-28).
 //!
-//! Enforces shadow-mode compliance, strips `Accept-Encoding` on `tools/list` so upstream
-//! compression cannot bypass Tool Poisoning & SHA-256 pinning, and inspects both JSON and SSE.
+//! Enforces:
+//! - Single immutable `Config` snapshot per request (no mid-request reload skew)
+//! - Exact admission ordering: OAuth 2.1 -> MCP policy/args/read-only quota -> per-tool scopes ->
+//!   durable settlement journal check -> payment authorization (atomic reserve / `/verify`) ->
+//!   MCP execution quota commit -> upstream execution -> strict JSON/SSE outcome classification ->
+//!   deferred settlement (`finalize_authorized_paywall` ONLY on `McpCallResultOutcome::Success`).
+//! - Honest pre-settlement headers (`X-Guard-Payment: authorized:<payer>` / `reserved:<payer>`,
+//!   `X-Guard-Payment-Status`, `X-Guard-Payment-Method`; NEVER `paid:` before settlement).
+//! - Compression stripping on `tools/list` + atomic scoped SHA-256 pinning (JSON & SSE).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use guardkit_core::mcp::{
+    classify_tools_call_json_response, classify_tools_call_sse_response, McpCallResultOutcome,
+};
+use guardkit_core::paywall::{compute_intent_hash, PaymentStatus};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderName, HeaderValue};
@@ -16,14 +27,15 @@ use super::forward::{
     coalesce_cookie_headers, strip_hop_by_hop, strip_protected_upstream_cookies,
 };
 use super::paywall_flow::{
-    abort_authorized_paywall, authorize_paywall, finalize_authorized_paywall,
-    AuthorizePaywallOutcome, AuthorizedPayment,
+    authorize_paywall, check_settlement_journal_retry, finalize_authorized_paywall,
+    AuthorizePaywallOutcome, AuthorizedPayment, FinalizePaywallOutcome, JournalReplayOutcome,
 };
 use super::{collect_limited, full_body, plain_response, BodyReadError, ConnTlsMeta, Handler, ProxyBody};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_mcp_request(
     req: Request<Incoming>,
+    cfg: &guardkit_core::Config,
     peer: SocketAddr,
     client_ip_str: &str,
     tls_meta: Option<&ConnTlsMeta>,
@@ -38,7 +50,6 @@ pub(crate) async fn handle_mcp_request(
     shadow_mode: bool,
     h: &Handler,
 ) -> (Response<ProxyBody>, Option<String>, bool, Option<String>) {
-    let cfg = h.core.config();
     let path = guardkit_core::obs::normalize_path(req.uri().path());
     let (parts, body) = req.into_parts();
     let req_bytes = match collect_limited(body, cfg.mcp.max_body_bytes).await {
@@ -69,9 +80,18 @@ pub(crate) async fn handle_mcp_request(
     let mcp_version_hdr = parts
         .headers
         .get("mcp-protocol-version")
-        .and_then(|v| v.to_str().ok());
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let req_tools_list_cursor: Option<String> = serde_json::from_slice::<serde_json::Value>(&req_bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("params")
+                .and_then(|p| p.get("cursor"))
+                .and_then(|c| c.as_str())
+                .map(str::to_string)
+        });
 
-    // MCP OAuth 2.1 Resource Server verification (RFC 9728 / RFC 8707 audience & scope enforcement)
+    // 1) MCP OAuth 2.1 Resource Server verification (RFC 9728 / RFC 8707)
     let mut oauth_principal: Option<guardkit_core::mcp_oauth::OAuthPrincipal> = None;
     let mut shadowed_block = false;
     if cfg.mcp.oauth.enabled {
@@ -145,7 +165,9 @@ pub(crate) async fn handle_mcp_request(
         .or_else(|| oauth_principal.as_ref().map(|p| p.agent_label()));
     let effective_agent = effective_agent_owned.as_deref();
 
-    let (rpc_method, rpc_id, tool_name) = match h.core.inspect_mcp_request_with_version(
+    // 2) Read-only MCP policy, version, arguments, and quota pre-check (NEVER consumes quota yet!)
+    let (rpc_method, rpc_id, tool_name) = match h.core.check_mcp_request_with_cfg(
+        cfg,
         &path,
         &req_bytes,
         &verdict.session_id,
@@ -153,7 +175,7 @@ pub(crate) async fn handle_mcp_request(
         effective_agent,
         mcp_method_hdr,
         mcp_name_hdr,
-        mcp_version_hdr,
+        mcp_version_hdr.as_deref(),
     ) {
         guardkit_core::mcp::McpRequestOutcome::Allow {
             rpc_method,
@@ -195,7 +217,7 @@ pub(crate) async fn handle_mcp_request(
         }
     };
 
-    // Per-tool OAuth 2.1 scope check (`mcp.oauth.tool_scopes`)
+    // 3) Per-tool OAuth 2.1 scope check (`mcp.oauth.tool_scopes`) — still 0 quota / 0 payment!
     if let (Some(ref principal), Some(ref tool)) = (&oauth_principal, &tool_name) {
         if let Err((required, www_authenticate)) =
             guardkit_core::mcp_oauth::check_tool_scopes(&cfg.mcp.oauth, principal, tool)
@@ -225,19 +247,64 @@ pub(crate) async fn handle_mcp_request(
         }
     }
 
-    // Paywall Phase 1 (verify/peek ONLY — never settles or deducts credit until upstream succeeds).
-    // Runs strictly AFTER MCP OAuth 2.1 + tool allowlist/denylist/arg-scan/per-tool scopes,
-    // and ONLY for billable `tools/call` executions (read-only `tools/list` / `initialize` stay free).
+    // 4) Paywall Phase 1 for billable `tools/call` (journal retry check + atomic reserve / `/verify`)
+    // Runs strictly AFTER OAuth 2.1 + MCP policy + per-tool scopes, and BEFORE consuming MCP execution quota!
     let mut pending_payment: Option<AuthorizedPayment> = None;
     if mcp_paywall_required && !shadow_mode && rpc_method == "tools/call" {
+        let intent_hash = compute_intent_hash("POST", &path, &req_bytes);
+        match check_settlement_journal_retry(
+            h,
+            cfg,
+            &path,
+            "POST",
+            req_headers,
+            &verdict.session_id,
+            &intent_hash,
+            &cfg.paywall.price_usd,
+        )
+        .await
+        {
+            JournalReplayOutcome::Proceed => {}
+            JournalReplayOutcome::ConfirmedCached {
+                payer,
+                payment_response_b64,
+                cached_body,
+                cached_content_type,
+            } => {
+                let body_out = cached_body.unwrap_or_else(|| {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {"settled": true}
+                    })
+                    .to_string()
+                });
+                let ct = cached_content_type.unwrap_or_else(|| "application/json".to_string());
+                let resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, ct)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header("payment-response", payment_response_b64)
+                    .header("x-guard-payment-status", PaymentStatus::Settled.as_str())
+                    .body(full_body(body_out))
+                    .unwrap();
+                return (resp, tool_name, false, Some(payer));
+            }
+            JournalReplayOutcome::Immediate(r) => {
+                let is_block = r.status().as_u16() >= 400;
+                return (r, tool_name, is_block, None);
+            }
+        }
+
         match authorize_paywall(
             h,
-            &cfg,
+            cfg,
             &path,
             "POST",
             req_headers,
             &verdict.session_id,
             verified_wba_operator,
+            &intent_hash,
         )
         .await
         {
@@ -250,7 +317,40 @@ pub(crate) async fn handle_mcp_request(
         }
     }
 
-    // Rebuild upstream request with buffered JSON-RPC payload and normalized path
+    // 5) Atomically commit 1 unit of MCP `tools/call` execution quota right before upstream execution.
+    //    402 challenges, OAuth denials, and per-tool scope denials NEVER reach here!
+    if rpc_method == "tools/call" && !shadowed_block {
+        if let Err(reason) = h.core.commit_mcp_execution_with_cfg(
+            cfg,
+            &path,
+            tool_name.as_deref(),
+            &verdict.session_id,
+            Some(client_ip_str),
+            effective_agent,
+        ) {
+            if let Some(auth) = pending_payment.take() {
+                auth.abort();
+            }
+            if !shadow_mode {
+                let err_json = guardkit_core::mcp::jsonrpc_error_body(&rpc_id, -32001, reason);
+                return (
+                    Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .header("x-guard-reason", reason)
+                        .body(full_body(err_json))
+                        .unwrap(),
+                    tool_name,
+                    true,
+                    None,
+                );
+            }
+            shadowed_block = true;
+        }
+    }
+
+    // 6) Rebuild upstream request with buffered JSON-RPC payload and normalized path
     let target_str = match parts.uri.query() {
         Some(q) => format!("{}{path}?{q}", h.upstream),
         None => format!("{}{path}", h.upstream),
@@ -259,7 +359,7 @@ pub(crate) async fn handle_mcp_request(
         Ok(u) => u,
         Err(_) => {
             if let Some(auth) = pending_payment.take() {
-                abort_authorized_paywall(h, auth);
+                auth.abort();
             }
             return (
                 plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
@@ -288,6 +388,8 @@ pub(crate) async fn handle_mcp_request(
     up_parts.headers.remove("x-guard-unknowns");
     up_parts.headers.remove("x-guard-proto");
     up_parts.headers.remove("x-guard-payment");
+    up_parts.headers.remove("x-guard-payment-status");
+    up_parts.headers.remove("x-guard-payment-method");
     up_parts.headers.remove("x-guard-shadow");
     up_parts.headers.remove("x-guard-purpose");
     up_parts.headers.remove("x-guard-mcp-tool");
@@ -296,8 +398,6 @@ pub(crate) async fn handle_mcp_request(
     up_parts.headers.remove("x-guard-oauth-client");
     up_parts.headers.remove("x-guard-oauth-scopes");
     up_parts.headers.remove("x-guard-oauth-issuer");
-    // Anti-token-passthrough (MCP Authorization Spec): strip client's OAuth Authorization token
-    // before forwarding to upstream MCP server so it cannot be replayed against downstream APIs.
     if cfg.mcp.oauth.enabled && cfg.mcp.oauth.forbid_token_passthrough {
         up_parts.headers.remove(header::AUTHORIZATION);
     }
@@ -348,8 +448,8 @@ pub(crate) async fn handle_mcp_request(
         }
     }
 
-    // Prevent upstream gzip/brotli compression from blinding tools/list poisoning & pin inspection
-    if rpc_method == "tools/list" {
+    // Prevent upstream gzip/brotli compression from blinding tools/list or billable tools/call inspection
+    if rpc_method == "tools/list" || pending_payment.is_some() {
         up_parts.headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
@@ -423,14 +523,38 @@ pub(crate) async fn handle_mcp_request(
             }
         }
     }
-    let effective_payer_hint = paid_payer.or_else(|| pending_payment.as_ref().and_then(|p| p.payer_hint()));
-    if let Some(payer) = effective_payer_hint {
+
+    // Honest payment lifecycle headers:
+    // - Pre-settlement MCP call sends `authorized:<payer>` or `reserved:<payer>` + explicit status
+    // - Already-settled payment sends `paid:<payer>` + `x-guard-payment-status: settled`
+    if let Some(payer) = paid_payer {
         if let Ok(v) = HeaderValue::from_str(&format!("paid:{payer}")) {
             up_parts
                 .headers
                 .insert(HeaderName::from_static("x-guard-payment"), v);
         }
+        up_parts.headers.insert(
+            HeaderName::from_static("x-guard-payment-status"),
+            HeaderValue::from_static(PaymentStatus::Settled.as_str()),
+        );
+    } else if let Some((pay_hdr, status, pm)) =
+        pending_payment.as_ref().and_then(|p| p.upstream_payment_header())
+    {
+        if let Ok(v) = HeaderValue::from_str(&pay_hdr) {
+            up_parts
+                .headers
+                .insert(HeaderName::from_static("x-guard-payment"), v);
+        }
+        up_parts.headers.insert(
+            HeaderName::from_static("x-guard-payment-status"),
+            HeaderValue::from_static(status.as_str()),
+        );
+        up_parts.headers.insert(
+            HeaderName::from_static("x-guard-payment-method"),
+            HeaderValue::from_static(pm),
+        );
     }
+
     if let Some(meta) = tls_meta {
         if let Ok(v) = HeaderValue::from_str(&meta.ja4) {
             up_parts
@@ -463,7 +587,7 @@ pub(crate) async fn handle_mcp_request(
         Ok(Ok(r)) => r,
         Ok(Err(_)) => {
             if let Some(auth) = pending_payment.take() {
-                abort_authorized_paywall(h, auth);
+                auth.abort();
             }
             return (
                 plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
@@ -474,7 +598,7 @@ pub(crate) async fn handle_mcp_request(
         }
         Err(_) => {
             if let Some(auth) = pending_payment.take() {
-                abort_authorized_paywall(h, auth);
+                auth.abort();
             }
             return (
                 plain_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"),
@@ -495,8 +619,7 @@ pub(crate) async fn handle_mcp_request(
         }
     }
 
-    // For `tools/list`, inspect upstream response (both JSON and Streamable HTTP SSE)
-    // for Tool Poisoning & SHA-256 pin mismatches (fail-closed if compressed)!
+    // 7) For `tools/list`, inspect upstream response (both JSON and Streamable HTTP SSE)
     if rpc_method == "tools/list" {
         let max_res = cfg.mcp.max_body_bytes.saturating_mul(4).max(256 * 1024);
         let res_bytes = match collect_limited(res_body, max_res).await {
@@ -546,12 +669,39 @@ pub(crate) async fn handle_mcp_request(
                 .and_then(|v| v.to_str().ok())
                 .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
                 .unwrap_or(false);
-            if is_sse {
-                h.core
-                    .inspect_mcp_tools_list_sse(&path, &res_bytes, &verdict.session_id)
+            let access_profile = if let Some(ref principal) = oauth_principal {
+                let mut scopes = principal.scopes.clone();
+                scopes.sort();
+                scopes.dedup();
+                if scopes.is_empty() {
+                    Some("oauth:default".to_string())
+                } else {
+                    Some(format!("oauth:{}", scopes.join(",")))
+                }
             } else {
-                h.core
-                    .inspect_mcp_tools_list(&path, &res_bytes, &verdict.session_id)
+                verified_agent.map(|a| format!("agent:{a}"))
+            };
+            let catalog_ctx = guardkit_core::mcp::McpCatalogContext::from_parts(
+                &path,
+                access_profile.as_deref(),
+                mcp_version_hdr.as_deref(),
+            );
+            if is_sse {
+                h.core.inspect_mcp_tools_list_sse_ctx(
+                    cfg,
+                    &catalog_ctx,
+                    &verdict.session_id,
+                    req_tools_list_cursor.as_deref(),
+                    &res_bytes,
+                )
+            } else {
+                h.core.inspect_mcp_tools_list_ctx(
+                    cfg,
+                    &catalog_ctx,
+                    &verdict.session_id,
+                    req_tools_list_cursor.as_deref(),
+                    &res_bytes,
+                )
             }
         };
 
@@ -601,10 +751,16 @@ pub(crate) async fn handle_mcp_request(
         );
     }
 
-    // Paywall Phase 2: settle/deduct ONLY after upstream `tools/call` succeeded (2xx + no JSON-RPC error)
+    // 8) Paywall Phase 2: buffer & strictly classify BOTH JSON and SSE `tools/call` responses.
+    //    Settle/commit ONLY on HTTP 2xx AND `McpCallResultOutcome::Success` (matching rpc_id,
+    //    no JSON-RPC error, no `result.isError: true`, complete valid payload).
     if let Some(auth) = pending_payment.take() {
         if !res_parts.status.is_success() {
-            abort_authorized_paywall(h, auth);
+            auth.abort();
+            res_parts.headers.insert(
+                HeaderName::from_static("x-guard-payment-status"),
+                HeaderValue::from_static(PaymentStatus::Rejected.as_str()),
+            );
             return (
                 Response::from_parts(res_parts, res_body.boxed()),
                 tool_name,
@@ -613,51 +769,11 @@ pub(crate) async fn handle_mcp_request(
             );
         }
 
-        let is_sse = res_parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
-            .unwrap_or(false);
-
-        if is_sse {
-            match finalize_authorized_paywall(
-                h,
-                &cfg,
-                &path,
-                "POST",
-                &verdict.session_id,
-                verified_wba_operator,
-                auth,
-            )
-            .await
-            {
-                Ok((settled_payer, pay_resp_b64)) => {
-                    if let Some(pay_resp) = pay_resp_b64 {
-                        if let Ok(v) = HeaderValue::from_str(&pay_resp) {
-                            res_parts
-                                .headers
-                                .insert(HeaderName::from_static("payment-response"), v);
-                        }
-                    }
-                    return (
-                        Response::from_parts(res_parts, res_body.boxed()),
-                        tool_name,
-                        shadowed_block,
-                        settled_payer,
-                    );
-                }
-                Err(err_resp) => {
-                    return (err_resp, tool_name, true, None);
-                }
-            }
-        }
-
         let max_res = cfg.mcp.max_body_bytes.saturating_mul(4).max(256 * 1024);
         let res_bytes = match collect_limited(res_body, max_res).await {
             Ok(b) => b,
             Err(_) => {
-                abort_authorized_paywall(h, auth);
+                auth.abort();
                 return (
                     plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                     tool_name,
@@ -667,12 +783,37 @@ pub(crate) async fn handle_mcp_request(
             }
         };
 
-        let has_jsonrpc_error = serde_json::from_slice::<serde_json::Value>(&res_bytes)
-            .ok()
-            .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()));
+        let content_type_str = res_parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let is_sse = content_type_str
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
-        if has_jsonrpc_error {
-            abort_authorized_paywall(h, auth);
+        let call_outcome = if is_sse {
+            classify_tools_call_sse_response(&rpc_id, &res_bytes)
+        } else {
+            classify_tools_call_json_response(&rpc_id, &res_bytes)
+        };
+
+        if call_outcome != McpCallResultOutcome::Success {
+            auth.abort();
+            let reason_label = match call_outcome {
+                McpCallResultOutcome::RpcError => "mcp_rpc_error",
+                McpCallResultOutcome::ToolError => "mcp_tool_error",
+                McpCallResultOutcome::UnknownOutcome(r) => r,
+                McpCallResultOutcome::Success => "ok",
+            };
+            res_parts.headers.insert(
+                HeaderName::from_static("x-guard-payment-status"),
+                HeaderValue::from_static(PaymentStatus::Rejected.as_str()),
+            );
+            res_parts.headers.insert(
+                HeaderName::from_static("x-guard-outcome"),
+                HeaderValue::from_static(reason_label),
+            );
             res_parts.headers.remove(header::CONTENT_LENGTH);
             if let Ok(v) = HeaderValue::from_str(&res_bytes.len().to_string()) {
                 res_parts.headers.insert(header::CONTENT_LENGTH, v);
@@ -685,24 +826,43 @@ pub(crate) async fn handle_mcp_request(
             );
         }
 
+        let cached_for_pending = (
+            String::from_utf8_lossy(&res_bytes).into_owned(),
+            content_type_str,
+        );
         match finalize_authorized_paywall(
             h,
-            &cfg,
+            cfg,
             &path,
             "POST",
             &verdict.session_id,
             verified_wba_operator,
             auth,
+            Some(cached_for_pending),
         )
         .await
         {
-            Ok((settled_payer, pay_resp_b64)) => {
-                if let Some(pay_resp) = pay_resp_b64 {
+            FinalizePaywallOutcome::Settled {
+                payer: settled_payer,
+                method: settled_method,
+                payment_response_b64,
+            } => {
+                if let Some(pay_resp) = payment_response_b64 {
                     if let Ok(v) = HeaderValue::from_str(&pay_resp) {
                         res_parts
                             .headers
                             .insert(HeaderName::from_static("payment-response"), v);
                     }
+                }
+                res_parts.headers.insert(
+                    HeaderName::from_static("x-guard-payment-status"),
+                    HeaderValue::from_static(PaymentStatus::Settled.as_str()),
+                );
+                if let Some(pm) = settled_method {
+                    res_parts.headers.insert(
+                        HeaderName::from_static("x-guard-payment-method"),
+                        HeaderValue::from_static(pm),
+                    );
                 }
                 res_parts.headers.remove(header::CONTENT_LENGTH);
                 if let Ok(v) = HeaderValue::from_str(&res_bytes.len().to_string()) {
@@ -715,8 +875,11 @@ pub(crate) async fn handle_mcp_request(
                     settled_payer,
                 );
             }
-            Err(err_resp) => {
-                return (err_resp, tool_name, true, None);
+            FinalizePaywallOutcome::Pending(resp) => {
+                return (resp, tool_name, false, None);
+            }
+            FinalizePaywallOutcome::Uncertain(resp) | FinalizePaywallOutcome::Rejected(resp) => {
+                return (resp, tool_name, true, None);
             }
         }
     }

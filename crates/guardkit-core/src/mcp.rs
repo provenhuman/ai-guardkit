@@ -7,7 +7,7 @@
 //! - Heuristic scan for hidden prompt-injection & zero-width Unicode smuggling in tool descriptions
 //! - Integrates every tool invocation & poisoning alert into the Ed25519 hash-chained audit log
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -180,12 +180,114 @@ pub struct ToolPin {
     pub sha256: String,
 }
 
+/// Canonical, order- and page-split-independent snapshot of a complete MCP `tools/list` catalog.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpCatalogSnapshot {
+    /// Hash schema version (`2` covers `{name, description, inputSchema, outputSchema, annotations}`).
+    pub schema_version: u32,
+    /// Monotonic version counter per catalog scope.
+    pub version: u64,
+    /// Canonical SHA-256 over the sorted `(tool_name -> v2_hash)` map (invariant to order & pagination split).
+    pub catalog_sha256: String,
+    /// Per-tool v1 hashes (`{name, description, inputSchema}`) for backward compatibility.
+    pub tools_v1: BTreeMap<String, String>,
+    /// Per-tool v2 hashes (`{name, description, inputSchema, outputSchema, annotations}`).
+    pub tools_v2: BTreeMap<String, String>,
+    pub observed_s: u64,
+}
+
+/// Managed lifecycle state for one MCP catalog scope (`route + access_profile + protocol_version`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpCatalogRecord {
+    pub scope_key: String,
+    pub approved: Option<McpCatalogSnapshot>,
+    pub observed: Option<McpCatalogSnapshot>,
+    /// Newly observed drifted catalog awaiting explicit admin approval (`POST /mcp/pins`).
+    pub pending: Option<McpCatalogSnapshot>,
+    /// Previous approved baselines retained for `restore` (bounded to last 16 versions).
+    #[serde(default)]
+    pub history: Vec<McpCatalogSnapshot>,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// In-flight multi-page `tools/list` accumulator bound to `(sid, scope_key)` so an isolated final
+/// page or cursor replay can never replace an approved catalog baseline.
+#[derive(Clone, Debug)]
+struct PendingCatalogScan {
+    expected_cursor: String,
+    seen_cursors: HashSet<String>,
+    tools_v1: BTreeMap<String, String>,
+    tools_v2: BTreeMap<String, String>,
+    started_s: u64,
+}
+
+/// Non-secret context isolating MCP tool catalogs by route, access profile (scopes/agent), and protocol version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpCatalogContext {
+    pub route: String,
+    pub access_profile: String,
+    pub protocol_version: String,
+}
+
+impl McpCatalogContext {
+    pub fn from_parts(
+        route: &str,
+        access_profile: Option<&str>,
+        protocol_version: Option<&str>,
+    ) -> Self {
+        let norm_route = {
+            let t = route.trim().trim_end_matches('/');
+            if t.is_empty() {
+                "/".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let profile = access_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("public")
+            .to_string();
+        let ver = protocol_version
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        Self {
+            route: norm_route,
+            access_profile: profile,
+            protocol_version: ver,
+        }
+    }
+
+    /// Canonical scope key without secrets. Keeps plain `route` for default public profile so
+    /// existing `/mcp::tool` pins stay 100% compatible while isolating distinct access profiles/versions.
+    pub fn scope_key(&self) -> String {
+        if self.access_profile == "public" && self.protocol_version == "default" {
+            self.route.clone()
+        } else {
+            format!(
+                "{}|p={}|v={}",
+                self.route, self.access_profile, self.protocol_version
+            )
+        }
+    }
+}
+
 const MAX_QUOTA_KEYS: usize = 16_384;
+const MAX_PENDING_SCANS: usize = 4096;
+const PENDING_SCAN_TTL_S: u64 = 120;
+const MAX_CATALOG_HISTORY: usize = 16;
 
 #[derive(Default)]
 pub struct McpInspector {
     /// Pinned canonical SHA-256 hash per MCP tool name (TOFU or admin-registered).
     pub tool_pins: HashMap<String, String>,
+    /// Managed full-catalog baselines keyed by `McpCatalogContext::scope_key()`.
+    pub catalogs: HashMap<String, McpCatalogRecord>,
+    /// Active multi-page `tools/list` scans keyed by `"{sid}|{scope_key}"`.
+    pending_scans: HashMap<String, PendingCatalogScan>,
     /// Per-session `tools/call` invocation counters `(count, last_seen_s)`.
     session_calls: HashMap<String, (u64, u64)>,
     /// Per-IP / per-verified-agent `tools/call` invocation counters `(count, last_seen_s)` (immune to cookie/sid rotation).
@@ -212,6 +314,89 @@ impl McpInspector {
 
     pub fn reset_pins(&mut self) {
         self.tool_pins.clear();
+        self.catalogs.clear();
+        self.pending_scans.clear();
+    }
+
+    pub fn list_catalogs(&self) -> Vec<McpCatalogRecord> {
+        let mut out: Vec<McpCatalogRecord> = self.catalogs.values().cloned().collect();
+        out.sort_by(|a, b| a.scope_key.cmp(&b.scope_key));
+        out
+    }
+
+    /// Explicitly promote a scope's `pending` observed catalog to `approved` (updating `tool_pins`
+    /// and archiving the previous approved snapshot into `history`).
+    pub fn approve_pending_catalog(&mut self, scope_key: &str) -> Result<u64, &'static str> {
+        let Some(rec) = self.catalogs.get_mut(scope_key) else {
+            return Err("catalog_scope_not_found");
+        };
+        let Some(mut pending) = rec.pending.take() else {
+            return Err("no_pending_catalog");
+        };
+        let next_ver = rec
+            .approved
+            .as_ref()
+            .map(|a| a.version.saturating_add(1))
+            .unwrap_or(1);
+        pending.version = next_ver;
+        if let Some(prev) = rec.approved.replace(pending.clone()) {
+            rec.history.push(prev);
+            if rec.history.len() > MAX_CATALOG_HISTORY {
+                let drop_n = rec.history.len() - MAX_CATALOG_HISTORY;
+                rec.history.drain(0..drop_n);
+            }
+        }
+        rec.revoked = false;
+        self.replace_scope_pins(scope_key, &pending.tools_v1);
+        Ok(next_ver)
+    }
+
+    /// Restore a previously approved catalog snapshot version from `history`.
+    pub fn restore_catalog_version(
+        &mut self,
+        scope_key: &str,
+        target_version: u64,
+    ) -> Result<McpCatalogSnapshot, &'static str> {
+        let Some(rec) = self.catalogs.get_mut(scope_key) else {
+            return Err("catalog_scope_not_found");
+        };
+        let Some(pos) = rec.history.iter().position(|h| h.version == target_version) else {
+            return Err("catalog_version_not_found");
+        };
+        let restored = rec.history.remove(pos);
+        if let Some(prev) = rec.approved.replace(restored.clone()) {
+            rec.history.push(prev);
+            if rec.history.len() > MAX_CATALOG_HISTORY {
+                let drop_n = rec.history.len() - MAX_CATALOG_HISTORY;
+                rec.history.drain(0..drop_n);
+            }
+        }
+        rec.pending = None;
+        rec.revoked = false;
+        self.replace_scope_pins(scope_key, &restored.tools_v1);
+        Ok(restored)
+    }
+
+    /// Revoke an MCP catalog scope so subsequent `tools/list` responses fail closed until re-approved.
+    pub fn revoke_catalog_scope(&mut self, scope_key: &str) -> Result<(), &'static str> {
+        let Some(rec) = self.catalogs.get_mut(scope_key) else {
+            return Err("catalog_scope_not_found");
+        };
+        rec.revoked = true;
+        Ok(())
+    }
+
+    fn replace_scope_pins(&mut self, scope_key: &str, tools_v1: &BTreeMap<String, String>) {
+        let prefix = format!("{scope_key}::");
+        self.tool_pins.retain(|k, _| !k.starts_with(&prefix));
+        for (name, h) in tools_v1 {
+            let k = if scope_key.trim().is_empty() {
+                name.clone()
+            } else {
+                scoped_pin_key(scope_key, name)
+            };
+            self.tool_pins.insert(k, h.clone());
+        }
     }
 
     pub fn list_pins(&self) -> Vec<ToolPin> {
@@ -262,11 +447,59 @@ impl McpInspector {
         )
     }
 
-    /// Inspect an inbound MCP JSON-RPC 2.0 request with protocol version validation
-    /// (`MCP-Protocol-Version` header and `initialize` `params.protocolVersion`).
+    /// Inspect an inbound MCP JSON-RPC 2.0 request and immediately consume execution quota on allow
+    /// (compatibility wrapper; proxy pipeline uses `check_request_with_version` + `commit_call_execution`
+    /// so `402 Payment Required` and per-tool scope denials do NOT burn execution quota).
     #[allow(clippy::too_many_arguments)]
     pub fn inspect_request_with_version(
         &mut self,
+        cfg: &McpCfg,
+        body: &[u8],
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+        mcp_method_hdr: Option<&str>,
+        mcp_name_hdr: Option<&str>,
+        protocol_version_hdr: Option<&str>,
+    ) -> McpRequestOutcome {
+        let out = self.check_request_with_version(
+            cfg,
+            body,
+            sid,
+            client_ip,
+            verified_agent,
+            mcp_method_hdr,
+            mcp_name_hdr,
+            protocol_version_hdr,
+        );
+        if let McpRequestOutcome::Allow {
+            ref rpc_method,
+            ref tool_name,
+            ref rpc_id,
+        } = out
+        {
+            if rpc_method == "tools/call" {
+                if let Err(reason) =
+                    self.commit_call_execution(cfg, sid, client_ip, verified_agent)
+                {
+                    return McpRequestOutcome::Block {
+                        rpc_id: rpc_id.clone(),
+                        tool_name: tool_name.clone(),
+                        reason,
+                        quota_exceeded: true,
+                    };
+                }
+            }
+        }
+        out
+    }
+
+    /// Read-only MCP policy, protocol version, argument, and quota check (NEVER increments
+    /// execution quota counters; call `commit_call_execution` only after per-tool OAuth scopes
+    /// and paywall admission succeed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_request_with_version(
+        &self,
         cfg: &McpCfg,
         body: &[u8],
         sid: &str,
@@ -458,26 +691,6 @@ impl McpInspector {
                 }
             }
 
-            let now = now_s();
-            if cfg.max_calls_per_session > 0 {
-                if self.session_calls.len() >= MAX_QUOTA_KEYS && !self.session_calls.contains_key(sid) {
-                    evict_oldest_quota_entries(&mut self.session_calls, MAX_QUOTA_KEYS / 4);
-                }
-                let entry = self.session_calls.entry(sid.to_string()).or_insert((0, now));
-                entry.0 += 1;
-                entry.1 = now;
-            }
-            if cfg.max_calls_per_ip > 0 {
-                if let Some(pk) = principal_key {
-                    if self.ip_calls.len() >= MAX_QUOTA_KEYS && !self.ip_calls.contains_key(&pk) {
-                        evict_oldest_quota_entries(&mut self.ip_calls, MAX_QUOTA_KEYS / 4);
-                    }
-                    let entry = self.ip_calls.entry(pk).or_insert((0, now));
-                    entry.0 += 1;
-                    entry.1 = now;
-                }
-            }
-
             return McpRequestOutcome::Allow {
                 rpc_method,
                 tool_name,
@@ -502,6 +715,55 @@ impl McpInspector {
         }
     }
 
+    /// Atomically check and consume 1 unit of MCP `tools/call` execution quota (called ONLY after
+    /// OAuth 2.1, per-tool scopes, and paywall authorization succeed — right before upstream).
+    pub fn commit_call_execution(
+        &mut self,
+        cfg: &McpCfg,
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+    ) -> Result<(), &'static str> {
+        if cfg.max_calls_per_session > 0 {
+            let cur = self.session_calls.get(sid).map(|(c, _)| *c).unwrap_or(0);
+            if cur >= cfg.max_calls_per_session {
+                return Err("mcp_call_quota_exceeded");
+            }
+        }
+        let principal_key = verified_agent
+            .map(|a| format!("agent:{a}"))
+            .or_else(|| client_ip.map(|ip| format!("ip:{ip}")));
+        if cfg.max_calls_per_ip > 0 {
+            if let Some(ref pk) = principal_key {
+                let cur = self.ip_calls.get(pk).map(|(c, _)| *c).unwrap_or(0);
+                if cur >= cfg.max_calls_per_ip {
+                    return Err("mcp_ip_quota_exceeded");
+                }
+            }
+        }
+
+        let now = now_s();
+        if cfg.max_calls_per_session > 0 {
+            if self.session_calls.len() >= MAX_QUOTA_KEYS && !self.session_calls.contains_key(sid) {
+                evict_oldest_quota_entries(&mut self.session_calls, MAX_QUOTA_KEYS / 4);
+            }
+            let entry = self.session_calls.entry(sid.to_string()).or_insert((0, now));
+            entry.0 += 1;
+            entry.1 = now;
+        }
+        if cfg.max_calls_per_ip > 0 {
+            if let Some(pk) = principal_key {
+                if self.ip_calls.len() >= MAX_QUOTA_KEYS && !self.ip_calls.contains_key(&pk) {
+                    evict_oldest_quota_entries(&mut self.ip_calls, MAX_QUOTA_KEYS / 4);
+                }
+                let entry = self.ip_calls.entry(pk).or_insert((0, now));
+                entry.0 += 1;
+                entry.1 = now;
+            }
+        }
+        Ok(())
+    }
+
     /// Inspect an outbound MCP `tools/list` JSON-RPC 2.0 response for Tool Poisoning & rug-pulls
     /// (unscoped compatibility wrapper; delegates to two-phase atomic validation).
     pub fn inspect_tools_list_response(
@@ -510,6 +772,47 @@ impl McpInspector {
         body: &[u8],
     ) -> McpResponseOutcome {
         self.inspect_tools_list_response_scoped(cfg, "", body)
+    }
+
+    /// Inspect an outbound MCP `tools/list` JSON-RPC 2.0 response with full multi-page cursor
+    /// linking, access-profile isolation, v2 metadata hashing, and managed catalog baselines.
+    pub fn inspect_tools_list_response_with_context(
+        &mut self,
+        cfg: &McpCfg,
+        ctx: &McpCatalogContext,
+        sid: &str,
+        request_cursor: Option<&str>,
+        body: &[u8],
+    ) -> McpResponseOutcome {
+        let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+            if !body.is_empty() && (cfg.pin_tool_definitions || cfg.scan_tool_poisoning) {
+                return McpResponseOutcome::Poisoned {
+                    tool_name: "unknown".into(),
+                    reason: "unparseable_tools_list_payload",
+                };
+            }
+            return McpResponseOutcome::Clean { pinned_count: 0 };
+        };
+        let scope = ctx.scope_key();
+        self.inspect_tools_list_envelopes_ctx(cfg, &scope, sid, request_cursor, &[parsed])
+    }
+
+    /// Inspect an outbound MCP `tools/list` SSE response with full multi-page cursor linking &
+    /// access-profile isolation.
+    pub fn inspect_tools_list_sse_with_context(
+        &mut self,
+        cfg: &McpCfg,
+        ctx: &McpCatalogContext,
+        sid: &str,
+        request_cursor: Option<&str>,
+        sse_body: &[u8],
+    ) -> McpResponseOutcome {
+        let parsed_frames = match parse_sse_json_frames(cfg, sse_body) {
+            Ok(f) => f,
+            Err(poisoned) => return poisoned,
+        };
+        let scope = ctx.scope_key();
+        self.inspect_tools_list_envelopes_ctx(cfg, &scope, sid, request_cursor, &parsed_frames)
     }
 
     /// Inspect an outbound MCP `tools/list` JSON-RPC 2.0 response with scope isolation (`<scope>::<tool>`),
@@ -530,7 +833,7 @@ impl McpInspector {
             }
             return McpResponseOutcome::Clean { pinned_count: 0 };
         };
-        self.inspect_tools_list_envelopes_scoped(cfg, scope, &[parsed])
+        self.inspect_tools_list_envelopes_ctx(cfg, scope, "", None, &[parsed])
     }
 
     /// Inspect a Streamable HTTP SSE (`text/event-stream`) response to `tools/list`
@@ -547,69 +850,47 @@ impl McpInspector {
         scope: &str,
         sse_body: &[u8],
     ) -> McpResponseOutcome {
-        let text = String::from_utf8_lossy(sse_body);
-        let mut parsed_frames: Vec<Value> = Vec::new();
-        let mut current_data = String::new();
-
-        let parse_frame = |buf: &mut String, out: &mut Vec<Value>| -> Result<(), McpResponseOutcome> {
-            let trimmed = buf.trim();
-            if trimmed.is_empty() {
-                buf.clear();
-                return Ok(());
-            }
-            match serde_json::from_slice::<Value>(trimmed.as_bytes()) {
-                Ok(v) => {
-                    out.push(v);
-                    buf.clear();
-                    Ok(())
-                }
-                Err(_) => {
-                    buf.clear();
-                    if cfg.pin_tool_definitions || cfg.scan_tool_poisoning {
-                        Err(McpResponseOutcome::Poisoned {
-                            tool_name: "unknown".into(),
-                            reason: "unparseable_tools_list_payload",
-                        })
-                    } else {
-                        Ok(())
-                    }
-                }
-            }
+        let parsed_frames = match parse_sse_json_frames(cfg, sse_body) {
+            Ok(f) => f,
+            Err(poisoned) => return poisoned,
         };
-
-        for raw_line in text.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if line.is_empty() {
-                if let Err(poisoned) = parse_frame(&mut current_data, &mut parsed_frames) {
-                    return poisoned;
-                }
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                let payload = rest.strip_prefix(' ').unwrap_or(rest);
-                if !current_data.is_empty() {
-                    current_data.push('\n');
-                }
-                current_data.push_str(payload);
-            }
-        }
-        if let Err(poisoned) = parse_frame(&mut current_data, &mut parsed_frames) {
-            return poisoned;
-        }
-
-        self.inspect_tools_list_envelopes_scoped(cfg, scope, &parsed_frames)
+        self.inspect_tools_list_envelopes_ctx(cfg, scope, "", None, &parsed_frames)
     }
 
-    /// Two-phase atomic validator for parsed `tools/list` JSON-RPC envelopes.
-    /// Validates every tool across all envelopes before committing any new TOFU pin.
-    fn inspect_tools_list_envelopes_scoped(
+    /// Two-phase atomic validator with linked multi-page accumulation and managed catalog baselines.
+    fn inspect_tools_list_envelopes_ctx(
         &mut self,
         cfg: &McpCfg,
         scope: &str,
+        sid: &str,
+        request_cursor: Option<&str>,
         payloads: &[Value],
     ) -> McpResponseOutcome {
-        let mut seen_names = std::collections::HashSet::<String>::new();
-        let mut pending_pins: Vec<(String, String)> = Vec::new();
-        let mut pinned_count = 0usize;
-        let mut has_next_cursor = false;
+        let req_cursor = request_cursor.map(str::trim).filter(|s| !s.is_empty());
+        let now = now_s();
+        self.pending_scans
+            .retain(|_, sc| now.saturating_sub(sc.started_s) <= PENDING_SCAN_TTL_S);
+
+        let scan_key = format!("{sid}|{scope}");
+
+        // Check revocation before accepting catalog updates
+        if cfg.pin_tool_definitions
+            && self
+                .catalogs
+                .get(scope)
+                .is_some_and(|r| r.revoked)
+        {
+            return McpResponseOutcome::Poisoned {
+                tool_name: scope.to_string(),
+                reason: "catalog_scope_revoked",
+            };
+        }
+
+        // Phase 1: Validate every tool across all envelopes (ZERO state mutations!)
+        let mut page_tools_v1: BTreeMap<String, String> = BTreeMap::new();
+        let mut page_tools_v2: BTreeMap<String, String> = BTreeMap::new();
+        let mut resp_next_cursor: Option<String> = None;
+        let mut saw_tools_array = false;
 
         let mut envelopes: Vec<&Value> = Vec::new();
         for p in payloads {
@@ -623,19 +904,22 @@ impl McpInspector {
             let Some(result) = env.get("result") else {
                 continue;
             };
-            if result
+            if let Some(nc) = result
                 .get("nextCursor")
                 .and_then(Value::as_str)
-                .is_some_and(|c| !c.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                has_next_cursor = true;
+                resp_next_cursor = Some(nc.to_string());
             }
             let Some(tools) = result.get("tools").and_then(Value::as_array) else {
                 continue;
             };
+            saw_tools_array = true;
 
             for tool in tools {
                 let Some(name_raw) = tool.get("name").and_then(Value::as_str) else {
+                    self.pending_scans.remove(&scan_key);
                     return McpResponseOutcome::Poisoned {
                         tool_name: "unknown".into(),
                         reason: "tool_missing_name",
@@ -643,12 +927,14 @@ impl McpInspector {
                 };
                 let name = name_raw.trim().to_string();
                 if name.is_empty() {
+                    self.pending_scans.remove(&scan_key);
                     return McpResponseOutcome::Poisoned {
                         tool_name: "unknown".into(),
                         reason: "tool_missing_name",
                     };
                 }
-                if !seen_names.insert(name.clone()) {
+                if page_tools_v1.contains_key(&name) {
+                    self.pending_scans.remove(&scan_key);
                     return McpResponseOutcome::Poisoned {
                         tool_name: name,
                         reason: "duplicate_tool_name_in_list",
@@ -659,6 +945,7 @@ impl McpInspector {
                 if cfg.scan_tool_poisoning {
                     if let Some(desc) = tool.get("description").and_then(Value::as_str) {
                         if has_invisible_smuggling(desc) {
+                            self.pending_scans.remove(&scan_key);
                             return McpResponseOutcome::Poisoned {
                                 tool_name: name,
                                 reason: "tool_description_invisible_unicode",
@@ -666,6 +953,7 @@ impl McpInspector {
                         }
                         let low = desc.to_ascii_lowercase();
                         if POISON_PATTERNS.iter().any(|pat| low.contains(pat)) {
+                            self.pending_scans.remove(&scan_key);
                             return McpResponseOutcome::Poisoned {
                                 tool_name: name,
                                 reason: "tool_description_prompt_injection",
@@ -674,9 +962,10 @@ impl McpInspector {
                     }
                 }
 
-                // 2) Cryptographic SHA-256 pinning (scoped lookup + legacy flat fallback, staged)
+                // 2) Pin verification against existing approved pins (staged, zero writes!)
                 if cfg.pin_tool_definitions {
-                    let hash = hash_tool_definition(tool);
+                    let h1 = hash_tool_definition(tool);
+                    let h2 = hash_tool_definition_v2(tool);
                     let store_key = if scope.trim().is_empty() {
                         name.clone()
                     } else {
@@ -686,38 +975,360 @@ impl McpInspector {
                         .tool_pins
                         .get(&store_key)
                         .or_else(|| self.tool_pins.get(&name));
-                    match existing {
-                        Some(ex) if ex != &hash => {
+                    if let Some(ex) = existing {
+                        if ex != &h1 {
+                            self.pending_scans.remove(&scan_key);
                             return McpResponseOutcome::Poisoned {
                                 tool_name: name,
                                 reason: "tool_definition_pin_mismatch",
                             };
                         }
-                        Some(_) => {
-                            pinned_count += 1;
-                        }
-                        None => {
-                            pending_pins.push((store_key, hash));
-                            pinned_count += 1;
-                        }
                     }
+                    page_tools_v1.insert(name.clone(), h1);
+                    page_tools_v2.insert(name, h2);
                 }
             }
         }
 
-        if has_next_cursor && cfg.pin_tool_definitions {
-            return McpResponseOutcome::Incomplete {
-                reason: "tools_list_paginated_incomplete",
+        if !cfg.pin_tool_definitions || !saw_tools_array {
+            return McpResponseOutcome::Clean {
+                pinned_count: page_tools_v1.len(),
             };
         }
 
-        // Phase 2: Atomic commit of all validated TOFU pins
-        for (key, hash) in pending_pins {
-            self.tool_pins.insert(key, hash);
+        // Phase 2: Linked pagination state machine
+        let (full_v1, full_v2) = match (req_cursor, resp_next_cursor) {
+            // Single-page complete catalog
+            (None, None) => {
+                self.pending_scans.remove(&scan_key);
+                (page_tools_v1, page_tools_v2)
+            }
+            // Page 1 of a paginated catalog -> accumulate without committing TOFU
+            (None, Some(next_c)) => {
+                if self.pending_scans.len() >= MAX_PENDING_SCANS
+                    && !self.pending_scans.contains_key(&scan_key)
+                {
+                    if let Some(oldest) = self
+                        .pending_scans
+                        .iter()
+                        .min_by_key(|(_, v)| v.started_s)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.pending_scans.remove(&oldest);
+                    }
+                }
+                let mut seen = HashSet::new();
+                seen.insert(next_c.clone());
+                self.pending_scans.insert(
+                    scan_key,
+                    PendingCatalogScan {
+                        expected_cursor: next_c,
+                        seen_cursors: seen,
+                        tools_v1: page_tools_v1,
+                        tools_v2: page_tools_v2,
+                        started_s: now,
+                    },
+                );
+                return McpResponseOutcome::Incomplete {
+                    reason: "tools_list_paginated_incomplete",
+                };
+            }
+            // Continuation page (intermediate or final) -> MUST link to an active scan in the same context!
+            (Some(cur_c), next_opt) => {
+                let Some(mut scan) = self.pending_scans.remove(&scan_key) else {
+                    return McpResponseOutcome::Incomplete {
+                        reason: "tools_list_unlinked_cursor_page",
+                    };
+                };
+                if scan.expected_cursor != cur_c {
+                    // Cursor mismatch or replay -> abort accumulation, leave approved baseline untouched!
+                    return McpResponseOutcome::Incomplete {
+                        reason: "tools_list_unlinked_cursor_page",
+                    };
+                }
+                for (name, h1) in page_tools_v1 {
+                    if scan.tools_v1.contains_key(&name) {
+                        return McpResponseOutcome::Poisoned {
+                            tool_name: name,
+                            reason: "duplicate_tool_name_in_list",
+                        };
+                    }
+                    scan.tools_v1.insert(name, h1);
+                }
+                for (name, h2) in page_tools_v2 {
+                    scan.tools_v2.insert(name, h2);
+                }
+                if let Some(next_c) = next_opt {
+                    if !scan.seen_cursors.insert(next_c.clone()) {
+                        return McpResponseOutcome::Poisoned {
+                            tool_name: "unknown".into(),
+                            reason: "tools_list_cursor_loop",
+                        };
+                    }
+                    scan.expected_cursor = next_c;
+                    self.pending_scans.insert(scan_key, scan);
+                    return McpResponseOutcome::Incomplete {
+                        reason: "tools_list_paginated_incomplete",
+                    };
+                }
+                // Final linked page reached!
+                (scan.tools_v1, scan.tools_v2)
+            }
+        };
+
+        // Phase 3: Full-catalog canonical verification / atomic commit
+        let catalog_sha256 = hash_catalog_canonical(&full_v2);
+        let total_tools = full_v1.len();
+        let snap = McpCatalogSnapshot {
+            schema_version: 2,
+            version: 1,
+            catalog_sha256: catalog_sha256.clone(),
+            tools_v1: full_v1.clone(),
+            tools_v2: full_v2.clone(),
+            observed_s: now,
+        };
+
+        if let Some(rec) = self.catalogs.get_mut(scope) {
+            rec.observed = Some(snap.clone());
+            if let Some(ref approved) = rec.approved {
+                if approved.catalog_sha256 != catalog_sha256 {
+                    // Detect exact changed/added/removed tool without replacing approved baseline!
+                    let changed_tool = full_v2
+                        .iter()
+                        .find(|(k, v)| approved.tools_v2.get(*k) != Some(*v))
+                        .map(|(k, _)| k.clone())
+                        .or_else(|| {
+                            approved
+                                .tools_v2
+                                .keys()
+                                .find(|k| !full_v2.contains_key(*k))
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| "catalog".to_string());
+                    let is_existing_mutation = approved
+                        .tools_v2
+                        .get(&changed_tool)
+                        .is_some_and(|old_h| full_v2.get(&changed_tool).is_some_and(|nh| nh != old_h));
+                    rec.pending = Some(snap);
+                    return McpResponseOutcome::Poisoned {
+                        tool_name: changed_tool,
+                        reason: if is_existing_mutation {
+                            "tool_definition_pin_mismatch"
+                        } else {
+                            "catalog_tools_changed"
+                        },
+                    };
+                }
+                return McpResponseOutcome::Clean {
+                    pinned_count: total_tools,
+                };
+            }
         }
 
-        McpResponseOutcome::Clean { pinned_count }
+        // First complete observation for this scope (atomic TOFU commit)
+        for (name, h1) in &full_v1 {
+            let store_key = if scope.trim().is_empty() {
+                name.clone()
+            } else {
+                scoped_pin_key(scope, name)
+            };
+            self.tool_pins.insert(store_key, h1.clone());
+        }
+        self.catalogs.insert(
+            scope.to_string(),
+            McpCatalogRecord {
+                scope_key: scope.to_string(),
+                approved: Some(snap.clone()),
+                observed: Some(snap),
+                pending: None,
+                history: Vec::new(),
+                revoked: false,
+            },
+        );
+
+        McpResponseOutcome::Clean {
+            pinned_count: total_tools,
+        }
     }
+}
+
+fn parse_sse_json_frames(cfg: &McpCfg, sse_body: &[u8]) -> Result<Vec<Value>, McpResponseOutcome> {
+    let text = String::from_utf8_lossy(sse_body);
+    let mut parsed_frames: Vec<Value> = Vec::new();
+    let mut current_data = String::new();
+
+    let parse_frame = |buf: &mut String, out: &mut Vec<Value>| -> Result<(), McpResponseOutcome> {
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            buf.clear();
+            return Ok(());
+        }
+        match serde_json::from_slice::<Value>(trimmed.as_bytes()) {
+            Ok(v) => {
+                out.push(v);
+                buf.clear();
+                Ok(())
+            }
+            Err(_) => {
+                buf.clear();
+                if cfg.pin_tool_definitions || cfg.scan_tool_poisoning {
+                    Err(McpResponseOutcome::Poisoned {
+                        tool_name: "unknown".into(),
+                        reason: "unparseable_tools_list_payload",
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            parse_frame(&mut current_data, &mut parsed_frames)?;
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            if !current_data.is_empty() {
+                current_data.push('\n');
+            }
+            current_data.push_str(payload);
+        }
+    }
+    parse_frame(&mut current_data, &mut parsed_frames)?;
+    Ok(parsed_frames)
+}
+
+/// Canonical SHA-256 hash v2 covering `{schemaVersion: 2, name, description, inputSchema, outputSchema, annotations}`.
+pub fn hash_tool_definition_v2(tool: &Value) -> String {
+    let subset = serde_json::json!({
+        "schemaVersion": 2,
+        "name": tool.get("name").cloned().unwrap_or(Value::Null),
+        "description": tool.get("description").cloned().unwrap_or(Value::Null),
+        "inputSchema": tool.get("inputSchema").cloned().unwrap_or(Value::Null),
+        "outputSchema": tool.get("outputSchema").cloned().unwrap_or(Value::Null),
+        "annotations": tool.get("annotations").cloned().unwrap_or(Value::Null),
+    });
+    sha256hex(&canonical_json(&subset))
+}
+
+/// Order-independent and page-split-independent canonical SHA-256 of a complete sorted tool catalog.
+pub fn hash_catalog_canonical(tools_v2: &BTreeMap<String, String>) -> String {
+    let pairs: Vec<serde_json::Value> = tools_v2
+        .iter()
+        .map(|(k, v)| serde_json::json!([k, v]))
+        .collect();
+    sha256hex(&serde_json::json!({ "schemaVersion": 2, "tools": pairs }).to_string())
+}
+
+/// Classification of an upstream MCP `tools/call` response (JSON or SSE) used to decide
+/// whether a deferred payment / prepaid reservation may be settled (`Success` ONLY).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpCallResultOutcome {
+    /// Valid JSON-RPC response matching `expected_id`, with object `result` and `isError != true`.
+    Success,
+    /// Upstream returned a JSON-RPC protocol `error` object for `expected_id`.
+    RpcError,
+    /// Upstream returned a JSON-RPC `result` with MCP tool execution failure `isError: true`.
+    ToolError,
+    /// Empty/truncated/unparseable body, mismatched `id`, missing `result`, or SSE stream closed without final result.
+    UnknownOutcome(&'static str),
+}
+
+fn classify_rpc_envelope(env: &Value) -> McpCallResultOutcome {
+    if env.get("error").is_some_and(|e| !e.is_null()) {
+        return McpCallResultOutcome::RpcError;
+    }
+    let Some(res) = env.get("result").and_then(Value::as_object) else {
+        return McpCallResultOutcome::UnknownOutcome("missing_result");
+    };
+    if res.get("isError").and_then(Value::as_bool) == Some(true) {
+        return McpCallResultOutcome::ToolError;
+    }
+    McpCallResultOutcome::Success
+}
+
+/// Strictly classify an upstream JSON response to MCP `tools/call`.
+/// Only returns `Success` when a valid JSON-RPC envelope matching `expected_id` contains an
+/// object `result` without `error` and with `isError != true`.
+pub fn classify_tools_call_json_response(expected_id: &Value, body: &[u8]) -> McpCallResultOutcome {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return McpCallResultOutcome::UnknownOutcome("empty_body");
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return McpCallResultOutcome::UnknownOutcome("invalid_json");
+    };
+    let envelopes: Vec<&Value> = match &parsed {
+        Value::Array(arr) => arr.iter().collect(),
+        obj => vec![obj],
+    };
+    for env in envelopes {
+        if let Some(id) = env.get("id") {
+            if id == expected_id {
+                return classify_rpc_envelope(env);
+            }
+        }
+    }
+    McpCallResultOutcome::UnknownOutcome("rpc_id_mismatch")
+}
+
+/// Strictly classify an upstream Streamable HTTP SSE (`text/event-stream`) response to MCP `tools/call`.
+/// Skips intermediate notifications (e.g. `notifications/progress` without `id`), rejects malformed
+/// data frames or streams closed without a final response for `expected_id`, and distinguishes
+/// `RpcError`, `ToolError` (`result.isError == true`), and `Success`.
+pub fn classify_tools_call_sse_response(
+    expected_id: &Value,
+    sse_body: &[u8],
+) -> McpCallResultOutcome {
+    let text = String::from_utf8_lossy(sse_body);
+    let mut frames: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            let trimmed = current.trim();
+            if !trimmed.is_empty() {
+                frames.push(trimmed.to_string());
+            }
+            current.clear();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(payload);
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        frames.push(trimmed.to_string());
+    }
+    if frames.is_empty() {
+        return McpCallResultOutcome::UnknownOutcome("empty_sse_stream");
+    }
+
+    let mut matched: Option<McpCallResultOutcome> = None;
+    for frame in frames {
+        let Ok(parsed) = serde_json::from_str::<Value>(&frame) else {
+            return McpCallResultOutcome::UnknownOutcome("invalid_sse_json");
+        };
+        let envelopes: Vec<&Value> = match &parsed {
+            Value::Array(arr) => arr.iter().collect(),
+            obj => vec![obj],
+        };
+        for env in envelopes {
+            // Intermediate notifications (e.g. notifications/progress) have no "id"
+            if let Some(id) = env.get("id") {
+                if id == expected_id {
+                    matched = Some(classify_rpc_envelope(env));
+                }
+            }
+        }
+    }
+
+    matched.unwrap_or(McpCallResultOutcome::UnknownOutcome(
+        "sse_closed_without_result",
+    ))
 }
 
 /// Construct a scoped pin key (`<normalized_scope>::<tool_name>`) isolating tools across
@@ -1122,5 +1733,178 @@ mod tests {
             }
         );
         assert!(!ins.tool_pins.contains_key("/mcp/a::eps"));
+    }
+
+    #[test]
+    fn mcp_tools_call_outcome_classifier_handles_json_and_sse_edge_cases() {
+        let id = serde_json::json!(7);
+
+        // JSON cases
+        assert_eq!(
+            classify_tools_call_json_response(
+                &id,
+                br#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"ok"}]}}"#
+            ),
+            McpCallResultOutcome::Success
+        );
+        assert_eq!(
+            classify_tools_call_json_response(
+                &id,
+                br#"{"jsonrpc":"2.0","id":7,"result":{"isError":true,"content":[{"type":"text","text":"boom"}]}}"#
+            ),
+            McpCallResultOutcome::ToolError
+        );
+        assert_eq!(
+            classify_tools_call_json_response(
+                &id,
+                br#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"fail"}}"#
+            ),
+            McpCallResultOutcome::RpcError
+        );
+        assert_eq!(
+            classify_tools_call_json_response(&id, b""),
+            McpCallResultOutcome::UnknownOutcome("empty_body")
+        );
+        assert_eq!(
+            classify_tools_call_json_response(&id, br#"{"jsonrpc":"2.0","id":99,"result":{}}"#),
+            McpCallResultOutcome::UnknownOutcome("rpc_id_mismatch")
+        );
+        assert_eq!(
+            classify_tools_call_json_response(&id, br#"{"jsonrpc":"2.0","id":7}"#),
+            McpCallResultOutcome::UnknownOutcome("missing_result")
+        );
+
+        // SSE cases (with intermediate notifications/progress)
+        let sse_ok = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n\n",
+        );
+        assert_eq!(
+            classify_tools_call_sse_response(&id, sse_ok.as_bytes()),
+            McpCallResultOutcome::Success
+        );
+
+        let sse_rpc_err = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":10}}\n\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32050,\"message\":\"fail\"}}\n\n",
+        );
+        assert_eq!(
+            classify_tools_call_sse_response(&id, sse_rpc_err.as_bytes()),
+            McpCallResultOutcome::RpcError
+        );
+
+        let sse_tool_err = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"isError\":true}}\n\n";
+        assert_eq!(
+            classify_tools_call_sse_response(&id, sse_tool_err.as_bytes()),
+            McpCallResultOutcome::ToolError
+        );
+
+        let sse_truncated = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":90}}\n\n";
+        assert_eq!(
+            classify_tools_call_sse_response(&id, sse_truncated.as_bytes()),
+            McpCallResultOutcome::UnknownOutcome("sse_closed_without_result")
+        );
+    }
+
+    #[test]
+    fn mcp_catalog_linked_pagination_profiles_order_invariance_and_admin_lifecycle() {
+        let cfg = McpCfg {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut ins = McpInspector::new();
+
+        let ctx_read = McpCatalogContext::from_parts("/mcp", Some("oauth:mcp:read"), Some("2026-07-28"));
+        let ctx_admin = McpCatalogContext::from_parts("/mcp", Some("oauth:mcp:admin"), Some("2026-07-28"));
+        assert_ne!(ctx_read.scope_key(), ctx_admin.scope_key());
+
+        // 1) Linked 2-page pagination for `ctx_read`: page 1 returns Incomplete (0 commits), page 2 commits complete catalog!
+        let p1 = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"alpha","description":"Alpha","inputSchema":{},"annotations":{"readOnlyHint":true}}],"nextCursor":"cur-2"}}"#;
+        let p2 = br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"beta","description":"Beta","inputSchema":{},"outputSchema":{"type":"object"}}]}}"#;
+        assert_eq!(
+            ins.inspect_tools_list_response_with_context(&cfg, &ctx_read, "s1", None, p1),
+            McpResponseOutcome::Incomplete {
+                reason: "tools_list_paginated_incomplete"
+            }
+        );
+        assert!(!ins.catalogs.contains_key(&ctx_read.scope_key()));
+
+        // Unlinked standalone final page with forged cursor MUST NOT commit
+        assert_eq!(
+            ins.inspect_tools_list_response_with_context(&cfg, &ctx_read, "s-other", Some("cur-2"), p2),
+            McpResponseOutcome::Incomplete {
+                reason: "tools_list_unlinked_cursor_page"
+            }
+        );
+
+        // Linked final page on same sid & context commits full catalog atomically!
+        assert_eq!(
+            ins.inspect_tools_list_response_with_context(&cfg, &ctx_read, "s1", Some("cur-2"), p2),
+            McpResponseOutcome::Clean { pinned_count: 2 }
+        );
+        let hash_split_ab = ins.catalogs[&ctx_read.scope_key()]
+            .approved
+            .as_ref()
+            .unwrap()
+            .catalog_sha256
+            .clone();
+
+        // 2) Order- and page-split-invariance: single page in reverse order [beta, alpha] matches EXACT same catalog_sha256!
+        let single_rev = br#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"beta","description":"Beta","inputSchema":{},"outputSchema":{"type":"object"}},{"name":"alpha","description":"Alpha","inputSchema":{},"annotations":{"readOnlyHint":true}}]}}"#;
+        assert_eq!(
+            ins.inspect_tools_list_response_with_context(&cfg, &ctx_read, "s2", None, single_rev),
+            McpResponseOutcome::Clean { pinned_count: 2 }
+        );
+        assert_eq!(
+            ins.catalogs[&ctx_read.scope_key()]
+                .approved
+                .as_ref()
+                .unwrap()
+                .catalog_sha256,
+            hash_split_ab
+        );
+
+        // 3) Second access profile on the SAME `/mcp` path has its own isolated catalog (different tool set)
+        let admin_list = br#"{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"alpha","description":"Admin alpha","inputSchema":{}},{"name":"drop_db","description":"Admin drop","inputSchema":{}}]}}"#;
+        assert_eq!(
+            ins.inspect_tools_list_response_with_context(&cfg, &ctx_admin, "s3", None, admin_list),
+            McpResponseOutcome::Clean { pinned_count: 2 }
+        );
+
+        // 4) Mutation of `annotations` (v2 metadata!) or adding a tool flags drift into `pending` WITHOUT overwriting `approved`
+        let drifted = br#"{"jsonrpc":"2.0","id":5,"result":{"tools":[{"name":"alpha","description":"Alpha","inputSchema":{},"annotations":{"readOnlyHint":false}},{"name":"beta","description":"Beta","inputSchema":{},"outputSchema":{"type":"object"}},{"name":"gamma","description":"New tool","inputSchema":{}}]}}"#;
+        assert!(matches!(
+            ins.inspect_tools_list_response_with_context(&cfg, &ctx_read, "s4", None, drifted),
+            McpResponseOutcome::Poisoned { .. }
+        ));
+        assert_eq!(
+            ins.catalogs[&ctx_read.scope_key()]
+                .approved
+                .as_ref()
+                .unwrap()
+                .catalog_sha256,
+            hash_split_ab,
+            "approved baseline must remain intact until explicit admin approval"
+        );
+        assert!(ins.catalogs[&ctx_read.scope_key()].pending.is_some());
+
+        // 5) Admin approves pending -> version 2 becomes approved, version 1 archived in history; restore brings back v1!
+        let v2 = ins.approve_pending_catalog(&ctx_read.scope_key()).unwrap();
+        assert_eq!(v2, 2);
+        assert_eq!(
+            ins.inspect_tools_list_response_with_context(&cfg, &ctx_read, "s5", None, drifted),
+            McpResponseOutcome::Clean { pinned_count: 3 }
+        );
+
+        let restored = ins.restore_catalog_version(&ctx_read.scope_key(), 1).unwrap();
+        assert_eq!(restored.catalog_sha256, hash_split_ab);
+        assert_eq!(
+            ins.inspect_tools_list_response_with_context(&cfg, &ctx_read, "s6", None, single_rev),
+            McpResponseOutcome::Clean { pinned_count: 2 }
+        );
     }
 }

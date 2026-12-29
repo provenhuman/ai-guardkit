@@ -167,6 +167,8 @@ pub(crate) fn build_upstream_request(
     parts.headers.remove("x-guard-unknowns");
     parts.headers.remove("x-guard-proto");
     parts.headers.remove("x-guard-payment");
+    parts.headers.remove("x-guard-payment-status");
+    parts.headers.remove("x-guard-payment-method");
     parts.headers.remove("x-guard-shadow");
     parts.headers.remove("x-guard-purpose");
     parts.headers.remove("x-guard-mcp-tool");

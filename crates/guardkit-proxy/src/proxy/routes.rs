@@ -126,100 +126,305 @@ pub(crate) async fn try_guard_route(
         let topup_path = format!("{prefix}/topup");
         let raw_sig = guardkit_core::paywall::extract_payment_signature(headers);
         let Some(sig) = raw_sig else {
-            let ch = guardkit_core::paywall::build_topup_challenge(
+            return Some(super::paywall_flow::build_topup_402_or_500(
                 &cfg.paywall,
                 &topup_path,
                 "topup_payment_required",
-            );
-            return Some(
-                Response::builder()
-                    .status(StatusCode::PAYMENT_REQUIRED)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::CACHE_CONTROL, "no-store")
-                    .header("payment-required", ch.payment_required_b64)
-                    .header("crawler-price", ch.crawler_price)
-                    .body(full_body(ch.body_json))
-                    .unwrap(),
-            );
+            ));
         };
 
-        let settlement: Result<(String, Option<String>, String), (&'static str, bool)> =
-            if cfg.paywall.facilitator_url.is_some() {
-                let claim = core.lock_paywall().claim_external_payment(sig, 3600);
-                if let Some(claim_key) = claim {
-                    match crate::x402::verify_and_settle(
-                        &h.buffered_client,
+        let topup_intent = guardkit_core::paywall::compute_intent_hash("POST", &topup_path, b"");
+        let added = cfg.paywall.topup_pack_credits.max(1);
+        let topup_atomic = guardkit_core::paywall::decimal_to_atomic_units(
+            &cfg.paywall.topup_price_usd,
+            cfg.paywall.asset_decimals,
+        )
+        .unwrap_or_else(|_| cfg.paywall.topup_price_usd.clone());
+
+        // Check durable settlement journal BEFORE calling facilitator (reconciles pending topup
+        // without double-crediting or double-settling, and survives process restarts!)
+        if cfg.paywall.facilitator_url.is_some() {
+            let ck = guardkit_core::paywall::external_claim_key(sig);
+            let existing_entry = core.lock_paywall().get_settlement_journal(&ck);
+            if let Some(entry) = existing_entry {
+                if entry.intent_hash != topup_intent {
+                    return Some(super::paywall_flow::build_topup_402_or_500(
                         &cfg.paywall,
                         &topup_path,
-                        &cfg.paywall.topup_price_usd,
-                        sig,
-                    )
-                    .await
-                    {
-                        Ok(s) => Ok((s.payer, s.transaction, s.payment_response_b64)),
-                        Err(err) => {
-                            let is_uncertain =
-                                err == crate::x402::FacilitatorError::SettleUncertain;
-                            if is_uncertain {
-                                core.lock_paywall()
-                                    .mark_external_payment_uncertain(&claim_key, 86_400);
-                            } else {
-                                core.lock_paywall().release_external_payment(&claim_key);
+                        "payment_replay",
+                    ));
+                }
+                match entry.status {
+                    guardkit_core::paywall::SettlementJournalStatus::Pending => {
+                        match crate::x402::reconcile_pending_settlement(
+                            &h.buffered_client,
+                            &cfg.paywall,
+                            &topup_path,
+                            &cfg.paywall.topup_price_usd,
+                            &entry,
+                        )
+                        .await
+                        {
+                            crate::x402::ReconcileOutcome::Confirmed(s) => {
+                                let target_sid = entry
+                                    .topup_sid
+                                    .clone()
+                                    .unwrap_or_else(|| sid.clone());
+                                let grant_credits = entry.topup_credits.unwrap_or(added);
+                                let mut updated = entry.clone();
+                                updated.status =
+                                    guardkit_core::paywall::SettlementJournalStatus::Settled;
+                                updated.payer = Some(s.payer.clone());
+                                updated.network = Some(s.network.clone());
+                                updated.transaction = s.transaction.clone();
+                                updated.payment_response_b64 = Some(s.payment_response_b64.clone());
+                                updated.delivered = true;
+                                updated.updated_s = guardkit_core::now_s();
+                                let bal = {
+                                    let mut pw = core.lock_paywall();
+                                    pw.upsert_settlement_journal(updated);
+                                    pw.add_credits(&target_sid, grant_credits)
+                                };
+                                core.record_paywall_settlement(
+                                    &topup_path,
+                                    "POST",
+                                    &target_sid,
+                                    &s.payer,
+                                    "x402_facilitator",
+                                    s.transaction.as_deref(),
+                                );
+                                let (persisted, persist_status, persist_error) =
+                                    match core.flush_state_if_configured() {
+                                        Ok(true) => (true, "persisted", None),
+                                        Ok(false) => (false, "not_configured", None),
+                                        Err(e) => {
+                                            eprintln!(
+                                                "warning: immediate state flush after pending topup confirmation failed: {e}"
+                                            );
+                                            (false, "error", Some(e.to_string()))
+                                        }
+                                    };
+                                let body = serde_json::json!({
+                                    "settled": true,
+                                    "status": "settled",
+                                    "payer": s.payer,
+                                    "sid": target_sid,
+                                    "credits_added": grant_credits,
+                                    "balance": bal,
+                                    "transaction": s.transaction,
+                                    "persisted": persisted,
+                                    "persist_status": persist_status,
+                                    "persist_error": persist_error,
+                                })
+                                .to_string();
+                                return Some(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .header(header::CACHE_CONTROL, "no-store")
+                                        .header("payment-response", s.payment_response_b64)
+                                        .header(
+                                            "x-guard-payment-status",
+                                            guardkit_core::paywall::PaymentStatus::Settled.as_str(),
+                                        )
+                                        .body(full_body(body))
+                                        .unwrap(),
+                                );
                             }
-                            Err((err.as_reason(), is_uncertain))
+                            crate::x402::ReconcileOutcome::StillPending => {
+                                return Some(
+                                    super::paywall_flow::build_pending_settlement_response(
+                                        &topup_path,
+                                        entry.transaction.as_deref(),
+                                        entry.network.as_deref(),
+                                    ),
+                                );
+                            }
+                            crate::x402::ReconcileOutcome::Rejected => {
+                                let mut updated = entry;
+                                updated.status =
+                                    guardkit_core::paywall::SettlementJournalStatus::Rejected;
+                                updated.updated_s = guardkit_core::now_s();
+                                core.lock_paywall().upsert_settlement_journal(updated);
+                                let _ = core.flush_state_if_configured();
+                                return Some(super::paywall_flow::build_topup_402_or_500(
+                                    &cfg.paywall,
+                                    &topup_path,
+                                    "facilitator_settlement_failed",
+                                ));
+                            }
                         }
                     }
-                } else {
-                    Err(("payment_replay", false))
+                    guardkit_core::paywall::SettlementJournalStatus::Uncertain
+                    | guardkit_core::paywall::SettlementJournalStatus::Settled => {
+                        return Some(super::paywall_flow::build_topup_402_or_500(
+                            &cfg.paywall,
+                            &topup_path,
+                            "payment_replay",
+                        ));
+                    }
+                    guardkit_core::paywall::SettlementJournalStatus::Rejected => {}
+                }
+            }
+        }
+
+        enum TopupOutcome {
+            Settled {
+                payer: String,
+                tx_hash: Option<String>,
+                network: Option<String>,
+                pay_resp_b64: String,
+                claim_key: Option<String>,
+                payment_method: &'static str,
+            },
+            Pending {
+                claim_key: String,
+                transaction: Option<String>,
+                network: Option<String>,
+                payer: Option<String>,
+            },
+            Uncertain {
+                claim_key: String,
+            },
+            Rejected(&'static str),
+        }
+
+        let outcome = if cfg.paywall.facilitator_url.is_some() {
+            let claim = core.lock_paywall().claim_external_payment(sig, 3600);
+            if let Some(claim_key) = claim {
+                match crate::x402::verify_and_settle(
+                    &h.buffered_client,
+                    &cfg.paywall,
+                    &topup_path,
+                    &cfg.paywall.topup_price_usd,
+                    sig,
+                )
+                .await
+                {
+                    Ok(s) => TopupOutcome::Settled {
+                        payer: s.payer,
+                        tx_hash: s.transaction,
+                        network: Some(s.network),
+                        pay_resp_b64: s.payment_response_b64,
+                        claim_key: Some(claim_key),
+                        payment_method: "x402_facilitator",
+                    },
+                    Err(crate::x402::FacilitatorError::SettlePending {
+                        transaction,
+                        network,
+                        payer,
+                    }) => TopupOutcome::Pending {
+                        claim_key,
+                        transaction,
+                        network,
+                        payer,
+                    },
+                    Err(crate::x402::FacilitatorError::SettleUncertain) => {
+                        TopupOutcome::Uncertain { claim_key }
+                    }
+                    Err(err) => {
+                        core.lock_paywall().release_external_payment(&claim_key);
+                        TopupOutcome::Rejected(err.as_reason())
+                    }
                 }
             } else {
-                let mut topup_cfg = cfg.paywall.clone();
-                topup_cfg.price_usd = cfg.paywall.topup_price_usd.clone();
-                topup_cfg.free_paths.clear();
-                topup_cfg.protected_paths.clear();
-                match core
-                    .lock_paywall()
-                    .check_payment(&topup_cfg, &topup_path, headers, None)
-                {
-                    guardkit_core::paywall::PaywallOutcome::Paid {
-                        payer,
-                        payment_response_b64,
-                        ..
-                    } => Ok((payer, None, payment_response_b64)),
-                    guardkit_core::paywall::PaywallOutcome::Required { reason } => {
-                        Err((reason, false))
-                    }
-                    guardkit_core::paywall::PaywallOutcome::Free => Err(("unexpected_free", false)),
+                TopupOutcome::Rejected("payment_replay")
+            }
+        } else {
+            let mut topup_cfg = cfg.paywall.clone();
+            topup_cfg.price_usd = cfg.paywall.topup_price_usd.clone();
+            topup_cfg.free_paths.clear();
+            topup_cfg.protected_paths.clear();
+            match core
+                .lock_paywall()
+                .check_payment(&topup_cfg, &topup_path, headers, None)
+            {
+                guardkit_core::paywall::PaywallOutcome::Paid {
+                    payer,
+                    payment_response_b64,
+                    ..
+                } => TopupOutcome::Settled {
+                    payer,
+                    tx_hash: None,
+                    network: None,
+                    pay_resp_b64: payment_response_b64,
+                    claim_key: None,
+                    payment_method: "signed_receipt",
+                },
+                guardkit_core::paywall::PaywallOutcome::Required { reason } => {
+                    TopupOutcome::Rejected(reason)
                 }
-            };
+                guardkit_core::paywall::PaywallOutcome::Free => {
+                    TopupOutcome::Rejected("unexpected_free")
+                }
+            }
+        };
 
-        match settlement {
-            Ok((payer, tx_hash, pay_resp_b64)) => {
+        match outcome {
+            TopupOutcome::Settled {
+                payer,
+                tx_hash,
+                network,
+                pay_resp_b64,
+                claim_key,
+                payment_method,
+            } => {
                 let (effective_sid, set_sid_cookie) = ensure_sid_cookie(core, &sid);
-                let added = cfg.paywall.topup_pack_credits.max(1);
-                let bal = core.lock_paywall().add_credits(&effective_sid, added);
-                core.record_external_paywall_settlement(
+                let bal = {
+                    let mut pw = core.lock_paywall();
+                    if let Some(ck) = claim_key {
+                        let now = guardkit_core::now_s();
+                        pw.upsert_settlement_journal(
+                            guardkit_core::paywall::SettlementJournalEntry {
+                                claim_key: ck,
+                                status: guardkit_core::paywall::SettlementJournalStatus::Settled,
+                                intent_hash: topup_intent,
+                                resource: topup_path.clone(),
+                                amount_atomic: topup_atomic,
+                                payer: Some(payer.clone()),
+                                network,
+                                transaction: tx_hash.clone(),
+                                payment_response_b64: Some(pay_resp_b64.clone()),
+                                cached_result_body: None,
+                                cached_result_content_type: None,
+                                topup_sid: Some(effective_sid.clone()),
+                                topup_credits: Some(added),
+                                delivered: true,
+                                created_s: now,
+                                updated_s: now,
+                                expires_s: now.saturating_add(86_400),
+                            },
+                        );
+                    }
+                    pw.add_credits(&effective_sid, added)
+                };
+                core.record_paywall_settlement(
                     &topup_path,
                     "POST",
                     &effective_sid,
                     &payer,
+                    payment_method,
                     tx_hash.as_deref(),
                 );
-                let (persisted, persist_error) = match core.flush_state_if_configured() {
-                    Ok(wrote) => (wrote, None),
-                    Err(e) => {
-                        eprintln!("warning: immediate state flush after topup failed: {e}");
-                        (false, Some(e.to_string()))
-                    }
-                };
+                let (persisted, persist_status, persist_error) =
+                    match core.flush_state_if_configured() {
+                        Ok(true) => (true, "persisted", None),
+                        Ok(false) => (false, "not_configured", None),
+                        Err(e) => {
+                            eprintln!("warning: immediate state flush after topup failed: {e}");
+                            (false, "error", Some(e.to_string()))
+                        }
+                    };
                 let body = serde_json::json!({
                     "settled": true,
+                    "status": "settled",
                     "payer": payer,
                     "sid": effective_sid,
                     "credits_added": added,
                     "balance": bal,
                     "transaction": tx_hash,
                     "persisted": persisted,
+                    "persist_status": persist_status,
                     "persist_error": persist_error,
                 })
                 .to_string();
@@ -227,33 +432,92 @@ pub(crate) async fn try_guard_route(
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::CACHE_CONTROL, "no-store")
-                    .header("payment-response", pay_resp_b64);
+                    .header("payment-response", pay_resp_b64)
+                    .header(
+                        "x-guard-payment-status",
+                        guardkit_core::paywall::PaymentStatus::Settled.as_str(),
+                    );
                 if let Some(ck) = set_sid_cookie {
                     resp = resp.header(header::SET_COOKIE, ck);
                 }
                 return Some(resp.body(full_body(body)).unwrap());
             }
-            Err((_reason, true)) => {
+            TopupOutcome::Pending {
+                claim_key,
+                transaction,
+                network,
+                payer,
+            } => {
+                let (effective_sid, set_sid_cookie) = ensure_sid_cookie(core, &sid);
+                let now = guardkit_core::now_s();
+                core.lock_paywall().upsert_settlement_journal(
+                    guardkit_core::paywall::SettlementJournalEntry {
+                        claim_key,
+                        status: guardkit_core::paywall::SettlementJournalStatus::Pending,
+                        intent_hash: topup_intent,
+                        resource: topup_path.clone(),
+                        amount_atomic: topup_atomic,
+                        payer,
+                        network: network.clone(),
+                        transaction: transaction.clone(),
+                        payment_response_b64: None,
+                        cached_result_body: None,
+                        cached_result_content_type: None,
+                        topup_sid: Some(effective_sid),
+                        topup_credits: Some(added),
+                        delivered: false,
+                        created_s: now,
+                        updated_s: now,
+                        expires_s: now.saturating_add(86_400),
+                    },
+                );
+                let _ = core.flush_state_if_configured();
+                let mut resp = super::paywall_flow::build_pending_settlement_response(
+                    &topup_path,
+                    transaction.as_deref(),
+                    network.as_deref(),
+                );
+                if let Some(ck) = set_sid_cookie {
+                    if let Ok(hv) = hyper::header::HeaderValue::from_str(&ck) {
+                        resp.headers_mut().append(header::SET_COOKIE, hv);
+                    }
+                }
+                return Some(resp);
+            }
+            TopupOutcome::Uncertain { claim_key } => {
+                let now = guardkit_core::now_s();
+                core.lock_paywall().upsert_settlement_journal(
+                    guardkit_core::paywall::SettlementJournalEntry {
+                        claim_key,
+                        status: guardkit_core::paywall::SettlementJournalStatus::Uncertain,
+                        intent_hash: topup_intent,
+                        resource: topup_path.clone(),
+                        amount_atomic: topup_atomic,
+                        payer: None,
+                        network: None,
+                        transaction: None,
+                        payment_response_b64: None,
+                        cached_result_body: None,
+                        cached_result_content_type: None,
+                        topup_sid: None,
+                        topup_credits: Some(added),
+                        delivered: false,
+                        created_s: now,
+                        updated_s: now,
+                        expires_s: now.saturating_add(86_400),
+                    },
+                );
+                let _ = core.flush_state_if_configured();
                 return Some(super::paywall_flow::build_uncertain_settlement_response(
                     &topup_path,
                 ));
             }
-            Err((reason, false)) => {
-                let ch = guardkit_core::paywall::build_topup_challenge(
+            TopupOutcome::Rejected(reason) => {
+                return Some(super::paywall_flow::build_topup_402_or_500(
                     &cfg.paywall,
                     &topup_path,
                     reason,
-                );
-                return Some(
-                    Response::builder()
-                        .status(StatusCode::PAYMENT_REQUIRED)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .header(header::CACHE_CONTROL, "no-store")
-                        .header("payment-required", ch.payment_required_b64)
-                        .header("crawler-price", ch.crawler_price)
-                        .body(full_body(ch.body_json))
-                        .unwrap(),
-                );
+                ));
             }
         }
     }

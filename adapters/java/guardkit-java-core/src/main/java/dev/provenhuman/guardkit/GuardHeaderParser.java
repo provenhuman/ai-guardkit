@@ -124,6 +124,8 @@ public final class GuardHeaderParser {
                             .proto(singleSanitized(lookup, GuardHeaders.PROTO))
                             .agent(singleSanitized(lookup, GuardHeaders.AGENT))
                             .payment(singleSanitized(lookup, GuardHeaders.PAYMENT))
+                            .paymentStatus(singleSanitized(lookup, GuardHeaders.PAYMENT_STATUS))
+                            .paymentMethod(singleSanitized(lookup, GuardHeaders.PAYMENT_METHOD))
                             .purpose(singleSanitized(lookup, GuardHeaders.PURPOSE))
                             .mcpTool(singleSanitized(lookup, GuardHeaders.MCP_TOOL))
                             .unknowns(unknowns)

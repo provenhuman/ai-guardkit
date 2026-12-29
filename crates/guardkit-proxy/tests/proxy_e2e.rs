@@ -2265,7 +2265,7 @@ async fn proxy_review_regressions_spoofed_ua_block_shadow_mode_and_x402_purpose(
             Request::builder()
                 .uri(format!("http://{proxy_addr}/html"))
                 .header(header::USER_AGENT, "PerplexityBot/1.0")
-                .header("payment-signature", r#"{"x402Version":2,"payload":"ok"}"#)
+                .header("payment-signature", r#"{"x402Version":2,"payload":{"sig":"ok"}}"#)
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -4086,4 +4086,933 @@ async fn mcp_x402_charges_only_after_admission_and_locks_uncertain_settle() {
         .unwrap();
     assert_eq!(r_pre_ok.status(), StatusCode::OK);
     assert_eq!(core.lock_paywall().credits_of(&canonical_sid), 0);
+}
+
+#[tokio::test]
+async fn mcp_x402_tool_error_and_sse_outcomes_never_settle() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::mcp_oauth::mint_ed25519_jwt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Mock MCP upstream returning JSON isError:true, SSE RPC error, SSE isError:true,
+    // SSE truncated without final result, and SSE valid final result (positive control).
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let b = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let v: serde_json::Value =
+                                serde_json::from_slice(&b).unwrap_or_default();
+                            let id = v["id"].clone();
+                            let tool = v["params"]["name"].as_str().unwrap_or("");
+                            let (ct, body) = match tool {
+                                "json_tool_err" => (
+                                    "application/json",
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {"isError": true, "content": [{"type": "text", "text": "tool failed"}]}
+                                    })
+                                    .to_string(),
+                                ),
+                                "sse_rpc_err" => (
+                                    "text/event-stream",
+                                    format!(
+                                        "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progress\":50}}}}\n\nevent: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32050,\"message\":\"sse rpc fail\"}}}}\n\n"
+                                    ),
+                                ),
+                                "sse_tool_err" => (
+                                    "text/event-stream",
+                                    format!(
+                                        "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"isError\":true}}}}\n\n"
+                                    ),
+                                ),
+                                "sse_truncated" => (
+                                    "text/event-stream",
+                                    "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":90}}\n\n".to_string(),
+                                ),
+                                _ => (
+                                    "text/event-stream",
+                                    format!(
+                                        "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progress\":50}}}}\n\nevent: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"sse ok\"}}]}}}}\n\n"
+                                    ),
+                                ),
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, ct)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let settle_calls = Arc::new(AtomicUsize::new(0));
+    let vc_bg = verify_calls.clone();
+    let sc_bg = settle_calls.clone();
+    let fac_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = fac_listener.accept().await else {
+                break;
+            };
+            let vc = vc_bg.clone();
+            let sc = sc_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let vc = vc.clone();
+                            let sc = sc.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let _ = req.into_body().collect().await;
+                                let body = if path.ends_with("/verify") {
+                                    vc.fetch_add(1, Ordering::SeqCst);
+                                    r#"{"isValid":true,"payer":"0xsse-buyer"}"#
+                                } else {
+                                    sc.fetch_add(1, Ordering::SeqCst);
+                                    r#"{"success":true,"payer":"0xsse-buyer","transaction":"0xsse-tx"}"#
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let (pk, sk) = generate_keypair();
+    let mut cfg = Config::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.oauth.enabled = true;
+    cfg.mcp.oauth.resource_uri = "https://mcp.example.com/mcp".into();
+    cfg.mcp.oauth.authorization_servers = vec!["https://auth.example.com".into()];
+    cfg.mcp.oauth.required_scopes = vec!["mcp:tools".into()];
+    cfg.mcp.oauth.ed25519_keys.insert("idp-1".into(), pk);
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.05".into();
+    cfg.paywall.trigger_score = Some(40);
+    cfg.paywall.facilitator_url = Some(format!("http://{fac_addr}"));
+    let (proxy_addr, _core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    let now = guardkit_core::now_s();
+    let jwt = mint_ed25519_jwt(
+        Some("idp-1"),
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "sub": "buyer",
+            "aud": "https://mcp.example.com/mcp",
+            "scope": "mcp:tools",
+            "exp": now + 600,
+        }),
+        &sk,
+    )
+    .unwrap();
+    let make_sig = |n: &str| {
+        format!(
+            r#"{{"x402Version":2,"scheme":"exact","network":"eip155:8453","payload":{{"signature":"{n}"}}}}"#
+        )
+    };
+
+    for (idx, tool) in ["json_tool_err", "sse_rpc_err", "sse_tool_err", "sse_truncated"]
+        .iter()
+        .enumerate()
+    {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#,
+            idx + 1
+        );
+        let r = client
+            .request(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://{proxy_addr}/mcp"))
+                    .header(header::USER_AGENT, "curl/8.5.0")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("payment-signature", make_sig(&format!("err-sig-{idx}")))
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "tool={tool}");
+        assert!(
+            r.headers().get("payment-response").is_none(),
+            "tool={tool} must NOT emit PAYMENT-RESPONSE"
+        );
+        assert_eq!(
+            r.headers().get("x-guard-payment-status").unwrap(),
+            "rejected",
+            "tool={tool}"
+        );
+    }
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        settle_calls.load(Ordering::SeqCst),
+        0,
+        "JSON isError, SSE RPC error, SSE isError, and truncated SSE must NEVER settle"
+    );
+
+    // Positive control: SSE with progress notification + valid final result settles ONCE!
+    let r_ok = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("payment-signature", make_sig("ok-sse-sig"))
+                .body(Full::new(Bytes::from(
+                    r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"sse_ok","arguments":{}}}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    assert!(r_ok.headers().contains_key("payment-response"));
+    assert_eq!(r_ok.headers().get("x-guard-payment-status").unwrap(), "settled");
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn mcp_x402_settlement_pending_reconciles_once_and_survives_restart() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::mcp_oauth::mint_ed25519_jwt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let upstream_calls = Arc::new(AtomicUsize::new(0));
+    let up_c_bg = upstream_calls.clone();
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            let up_c = up_c_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let up_c = up_c.clone();
+                            async move {
+                                up_c.fetch_add(1, Ordering::SeqCst);
+                                let b = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let v: serde_json::Value =
+                                    serde_json::from_slice(&b).unwrap_or_default();
+                                let out = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": v["id"],
+                                    "result": {"content": [{"type": "text", "text": "expensive-result"}]}
+                                })
+                                .to_string();
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(out)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let settle_calls = Arc::new(AtomicUsize::new(0));
+    let tx_confirmed = Arc::new(AtomicBool::new(false));
+    let vc_bg = verify_calls.clone();
+    let sc_bg = settle_calls.clone();
+    let tc_bg = tx_confirmed.clone();
+    let fac_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fac_addr = fac_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = fac_listener.accept().await else {
+                break;
+            };
+            let vc = vc_bg.clone();
+            let sc = sc_bg.clone();
+            let tc = tc_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let vc = vc.clone();
+                            let sc = sc.clone();
+                            let tc = tc.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let _ = req.into_body().collect().await;
+                                let body = if path.ends_with("/verify") {
+                                    vc.fetch_add(1, Ordering::SeqCst);
+                                    r#"{"isValid":true,"payer":"0xpend-buyer"}"#
+                                } else if path.ends_with("/settle") {
+                                    sc.fetch_add(1, Ordering::SeqCst);
+                                    r#"{"success":false,"errorReason":"settlement_pending","network":"eip155:8453","transaction":"0xpend-tx-1","payer":"0xpend-buyer"}"#
+                                } else if path.starts_with("/status/") {
+                                    if tc.load(Ordering::SeqCst) {
+                                        r#"{"settled":true,"status":"settled","payer":"0xpend-buyer","network":"eip155:8453","transaction":"0xpend-tx-1"}"#
+                                    } else {
+                                        r#"{"settled":false,"status":"pending","errorReason":"settlement_pending","transaction":"0xpend-tx-1"}"#
+                                    }
+                                } else {
+                                    r#"{"error":"not_found"}"#
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let state_path = std::env::temp_dir().join(format!(
+        "guardkit-pending-test-{}.json",
+        guardkit_core::random_hex(6)
+    ));
+    let (pk, sk) = generate_keypair();
+    let make_cfg = || {
+        let mut cfg = Config::default();
+        cfg.mcp.enabled = true;
+        cfg.mcp.oauth.enabled = true;
+        cfg.mcp.oauth.resource_uri = "https://mcp.example.com/mcp".into();
+        cfg.mcp.oauth.authorization_servers = vec!["https://auth.example.com".into()];
+        cfg.mcp.oauth.required_scopes = vec!["mcp:tools".into()];
+        cfg.mcp.oauth.ed25519_keys.insert("idp-1".into(), pk.clone());
+        cfg.paywall.enabled = true;
+        cfg.paywall.price_usd = "0.05".into();
+        cfg.paywall.trigger_score = Some(40);
+        cfg.paywall.facilitator_url = Some(format!("http://{fac_addr}"));
+        cfg
+    };
+
+    let (proxy1, core1) = spawn_proxy(upstream, Some(make_cfg())).await;
+    core1.set_state_file(Some(state_path.clone()));
+    let client = http_client();
+
+    let now = guardkit_core::now_s();
+    let jwt = mint_ed25519_jwt(
+        Some("idp-1"),
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "sub": "buyer",
+            "aud": "https://mcp.example.com/mcp",
+            "scope": "mcp:tools",
+            "exp": now + 600,
+        }),
+        &sk,
+    )
+    .unwrap();
+    let sig = r#"{"x402Version":2,"scheme":"exact","network":"eip155:8453","payload":{"signature":"sig-pending-001"}}"#;
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_docs","arguments":{}}}"#;
+
+    // 1) Initial call -> facilitator returns settlement_pending -> 202 Accepted (1 verify, 1 upstream, 1 settle)
+    let r1 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy1}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("payment-signature", sig)
+                .body(Full::new(Bytes::from(call)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+    assert_eq!(r1.headers().get("x-guard-payment-status").unwrap(), "pending");
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+
+    // 2) Retry while still pending -> 202 Accepted with ZERO extra verify/upstream/settle!
+    let r2 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy1}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("payment-signature", sig)
+                .body(Full::new(Bytes::from(call)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::ACCEPTED);
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+
+    // 3) Simulate process restart: brand-new proxy loads persisted state_file!
+    let (proxy2, core2) = spawn_proxy(upstream, Some(make_cfg())).await;
+    core2.set_state_file(Some(state_path.clone()));
+    core2.load_state_file(&state_path).unwrap();
+
+    // Facilitator confirms transaction on /status/0xpend-tx-1 -> retry returns cached 200 OK + PAYMENT-RESPONSE!
+    tx_confirmed.store(true, Ordering::SeqCst);
+    let r3 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy2}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("payment-signature", sig)
+                .body(Full::new(Bytes::from(call)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert!(r3.headers().contains_key("payment-response"));
+    assert_eq!(r3.headers().get("x-guard-payment-status").unwrap(), "settled");
+    let r3_body = String::from_utf8_lossy(&r3.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(r3_body.contains("expensive-result"));
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+
+    // 4) Subsequent replay after delivery -> 402 payment_replay, still 1 upstream / 1 settle!
+    let r4 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy2}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("payment-signature", sig)
+                .body(Full::new(Bytes::from(call)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+
+    let _ = std::fs::remove_file(&state_path);
+}
+
+#[tokio::test]
+async fn mcp_prepaid_credit_atomic_reservation_blocks_parallel_double_execution() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::mcp_oauth::mint_ed25519_jwt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let upstream_calls = Arc::new(AtomicUsize::new(0));
+    let up_c_bg = upstream_calls.clone();
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            let up_c = up_c_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let up_c = up_c.clone();
+                            async move {
+                                up_c.fetch_add(1, Ordering::SeqCst);
+                                let b = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let v: serde_json::Value =
+                                    serde_json::from_slice(&b).unwrap_or_default();
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                let out = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": v["id"],
+                                    "result": {"ok": true}
+                                })
+                                .to_string();
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(out)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let (pk, sk) = generate_keypair();
+    let mut cfg = Config::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.oauth.enabled = true;
+    cfg.mcp.oauth.resource_uri = "https://mcp.example.com/mcp".into();
+    cfg.mcp.oauth.authorization_servers = vec!["https://auth.example.com".into()];
+    cfg.mcp.oauth.required_scopes = vec!["mcp:tools".into()];
+    cfg.mcp.oauth.ed25519_keys.insert("idp-1".into(), pk);
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.05".into();
+    cfg.paywall.trigger_score = Some(40);
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+
+    let now = guardkit_core::now_s();
+    let jwt = mint_ed25519_jwt(
+        Some("idp-1"),
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "sub": "buyer",
+            "aud": "https://mcp.example.com/mcp",
+            "scope": "mcp:tools",
+            "exp": now + 600,
+        }),
+        &sk,
+    )
+    .unwrap();
+
+    let sid_raw = "one-credit-race";
+    let sid_ck = format!("guard_sid={}", core.sign_session_id(sid_raw));
+    let canonical_sid = format!("ck:{sid_raw}");
+    core.lock_paywall().add_credits(&canonical_sid, 1);
+
+    // Fire 2 parallel tools/call with different RPC ids sharing 1 credit
+    let mut tasks = Vec::new();
+    for id in [1u64, 2u64] {
+        let c = http_client();
+        let jwt_c = jwt.clone();
+        let ck_c = sid_ck.clone();
+        tasks.push(tokio::spawn(async move {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"read_docs","arguments":{{}}}}}}"#
+            );
+            c.request(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://{proxy_addr}/mcp"))
+                    .header(header::USER_AGENT, "curl/8.5.0")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt_c}"))
+                    .header(header::COOKIE, ck_c)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }));
+    }
+    let mut statuses = Vec::new();
+    for t in tasks {
+        statuses.push(t.await.unwrap());
+    }
+    assert_eq!(statuses.iter().filter(|&&s| s == StatusCode::OK).count(), 1);
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|&&s| s == StatusCode::PAYMENT_REQUIRED)
+            .count(),
+        1
+    );
+    assert_eq!(
+        upstream_calls.load(Ordering::SeqCst),
+        1,
+        "one prepaid credit MUST allow at most ONE upstream execution"
+    );
+    assert_eq!(core.lock_paywall().credits_of(&canonical_sid), 0);
+    assert_eq!(core.lock_paywall().reserved_credits_of(&canonical_sid), 0);
+}
+
+#[tokio::test]
+async fn mcp_402_and_scope_denial_do_not_consume_execution_quota() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::mcp_oauth::mint_ed25519_jwt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let upstream_calls = Arc::new(AtomicUsize::new(0));
+    let up_c_bg = upstream_calls.clone();
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            let up_c = up_c_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let up_c = up_c.clone();
+                            async move {
+                                up_c.fetch_add(1, Ordering::SeqCst);
+                                let b = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let v: serde_json::Value =
+                                    serde_json::from_slice(&b).unwrap_or_default();
+                                let out = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": v["id"],
+                                    "result": {"ok": true}
+                                })
+                                .to_string();
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(out)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let (pk, sk) = generate_keypair();
+    let mut cfg = Config::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.max_calls_per_ip = 1;
+    cfg.mcp.max_calls_per_session = 1;
+    cfg.mcp.oauth.enabled = true;
+    cfg.mcp.oauth.resource_uri = "https://mcp.example.com/mcp".into();
+    cfg.mcp.oauth.authorization_servers = vec!["https://auth.example.com".into()];
+    cfg.mcp.oauth.required_scopes = vec!["mcp:tools".into()];
+    cfg.mcp
+        .oauth
+        .tool_scopes
+        .insert("write_db".into(), vec!["mcp:write".into()]);
+    cfg.mcp.oauth.ed25519_keys.insert("idp-1".into(), pk);
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.05".into();
+    cfg.paywall.trigger_score = Some(40);
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    let now = guardkit_core::now_s();
+    let jwt = mint_ed25519_jwt(
+        Some("idp-1"),
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "sub": "quota-buyer",
+            "aud": "https://mcp.example.com/mcp",
+            "scope": "mcp:tools",
+            "exp": now + 600,
+        }),
+        &sk,
+    )
+    .unwrap();
+    let sid_ck = format!("guard_sid={}", core.sign_session_id("quota-sess"));
+
+    let call_read = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_docs","arguments":{}}}"#;
+    let call_write = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_db","arguments":{}}}"#;
+
+    // 1) Unpaid read_docs -> 402 (must NOT consume execution quota!)
+    let r_402 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::COOKIE, &sid_ck)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(call_read)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_402.status(), StatusCode::PAYMENT_REQUIRED);
+
+    // 2) Insufficient per-tool scope on write_db -> 403 (must NOT consume execution quota!)
+    let r_403 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::COOKIE, &sid_ck)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(call_write)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_403.status(), StatusCode::FORBIDDEN);
+
+    // 3) Grant credits and retry paid read_docs -> 200 OK (consumes the 1 unit of execution quota!)
+    core.lock_paywall().add_credits("ck:quota-sess", 2);
+    let r_ok = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::COOKIE, &sid_ck)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(call_read)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+
+    // 4) Next separate paid call hits 429 quota exceeded without spending the 2nd credit!
+    let r_429 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::COOKIE, &sid_ck)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(call_read)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(core.lock_paywall().credits_of("ck:quota-sess"), 1);
+}
+
+#[tokio::test]
+async fn mcp_payment_status_headers_bad_reload_and_state_save_error_observability() {
+    use guardkit_core::mandate::generate_keypair;
+    use guardkit_core::mcp_oauth::mint_ed25519_jwt;
+
+    // Header-echoing MCP upstream
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(|req: Request<Incoming>| async move {
+                            let mut hdrs = serde_json::Map::new();
+                            for (k, v) in req.headers() {
+                                if let Ok(s) = v.to_str() {
+                                    hdrs.insert(k.as_str().to_string(), serde_json::json!(s));
+                                }
+                            }
+                            let b = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let v: serde_json::Value =
+                                serde_json::from_slice(&b).unwrap_or_default();
+                            let out = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": v["id"],
+                                "result": {"seen_headers": hdrs}
+                            })
+                            .to_string();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(out)))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let (pk, sk) = generate_keypair();
+    let mut cfg = Config::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.oauth.enabled = true;
+    cfg.mcp.oauth.resource_uri = "https://mcp.example.com/mcp".into();
+    cfg.mcp.oauth.authorization_servers = vec!["https://auth.example.com".into()];
+    cfg.mcp.oauth.required_scopes = vec!["mcp:tools".into()];
+    cfg.mcp.oauth.ed25519_keys.insert("idp-1".into(), pk);
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.05".into();
+    cfg.paywall.trigger_score = Some(40);
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+
+    // Point state_file at an existing directory so rename/write deterministically fails!
+    let bad_dir = std::env::temp_dir().join(format!(
+        "guardkit-unwritable-dir-{}",
+        guardkit_core::random_hex(6)
+    ));
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    core.set_state_file(Some(bad_dir.clone()));
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    tokio::spawn(proxy::serve_admin_listener(admin_listener, core.clone()));
+    let client = http_client();
+
+    // 1) POST /paywall/credits against unwritable state_file honestly reports persist_status="error"
+    let r_cred = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/paywall/credits"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"payer":"ck:hdr-sess","credits":1}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_cred.status(), StatusCode::OK);
+    let cred_json: serde_json::Value =
+        serde_json::from_slice(&r_cred.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(cred_json["persisted"], false);
+    assert_eq!(cred_json["persist_status"], "error");
+    assert!(cred_json["persist_error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(core.stats_snapshot().state_save_errors_total, 1);
+    assert_eq!(core.stats_snapshot().state_last_saved_s, 0);
+
+    // 2) Upstream MCP server receives `reserved:<payer>` + `x-guard-payment-status: reserved` (NEVER `paid:` pre-settlement!)
+    let now = guardkit_core::now_s();
+    let jwt = mint_ed25519_jwt(
+        Some("idp-1"),
+        &serde_json::json!({
+            "iss": "https://auth.example.com",
+            "sub": "hdr-buyer",
+            "aud": "https://mcp.example.com/mcp",
+            "scope": "mcp:tools",
+            "exp": now + 600,
+        }),
+        &sk,
+    )
+    .unwrap();
+    let sid_ck = format!("guard_sid={}", core.sign_session_id("hdr-sess"));
+    let r_mcp = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::COOKIE, &sid_ck)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_docs","arguments":{}}}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mcp.status(), StatusCode::OK);
+    assert_eq!(r_mcp.headers().get("x-guard-payment-status").unwrap(), "settled");
+    let mcp_json: serde_json::Value =
+        serde_json::from_slice(&r_mcp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let seen = &mcp_json["result"]["seen_headers"];
+    assert_eq!(seen["x-guard-payment"], "reserved:ck:hdr-sess");
+    assert_eq!(seen["x-guard-payment-status"], "reserved");
+    assert_eq!(seen["x-guard-payment-method"], "prepaid_credits");
+
+    // 3) POST /reload with invalid paywall price fails closed (400) and keeps previous config_version
+    let r_bad_reload = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/reload"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"paywall":{"enabled":true,"price_usd":"invalid-price"}}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_reload.status(), StatusCode::BAD_REQUEST);
+    let br_json: serde_json::Value =
+        serde_json::from_slice(&r_bad_reload.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(br_json["reloaded"], false);
+    assert_eq!(br_json["active_config_version"], 1);
+
+    let _ = std::fs::remove_dir_all(&bad_dir);
 }

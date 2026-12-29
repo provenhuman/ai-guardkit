@@ -474,6 +474,7 @@ async fn handle_inner(
 
     let mut payment_response_header: Option<String> = None;
     let mut paid_payer_header: Option<String> = None;
+    let mut payment_method_header: Option<&'static str> = None;
 
     let ai_purpose = if verified_agent_header.is_none() {
         guardkit_core::consent::classify_ai_purpose(&ua)
@@ -598,9 +599,11 @@ async fn handle_inner(
                     {
                         PaywallDecision::Allow {
                             payer,
+                            payment_method,
                             payment_response_b64,
                         } => {
                             paid_payer_header = payer;
+                            payment_method_header = payment_method;
                             payment_response_header = payment_response_b64;
                             None
                         }
@@ -757,6 +760,7 @@ async fn handle_inner(
     if is_mcp_post {
         let (mcp_resp, mcp_tool, mcp_blocked, mcp_paid_payer) = handle_mcp_request(
             req,
+            cfg,
             peer,
             &ip,
             tls_meta,
@@ -797,7 +801,7 @@ async fn handle_inner(
             },
             signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
             agent: verified_agent_header,
-            payment: final_payer.map(|p| format!("paid:{p}")),
+            payment: final_payer.map(|p| format!("settled:{p}")),
             mcp_tool,
             unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
         });
@@ -926,6 +930,16 @@ async fn handle_inner(
             upstream_req
                 .headers_mut()
                 .insert(HeaderName::from_static("x-guard-payment"), v);
+        }
+        upstream_req.headers_mut().insert(
+            HeaderName::from_static("x-guard-payment-status"),
+            HeaderValue::from_static(guardkit_core::paywall::PaymentStatus::Settled.as_str()),
+        );
+        if let Some(pm) = payment_method_header {
+            upstream_req.headers_mut().insert(
+                HeaderName::from_static("x-guard-payment-method"),
+                HeaderValue::from_static(pm),
+            );
         }
     }
     if let Some(purpose) = ai_purpose {

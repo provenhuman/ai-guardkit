@@ -620,8 +620,14 @@ impl GuardCore {
         let sessions = self.sessions.export_all();
         let mut g = self.lock();
         g.cleanup(&cfg.store, cfg.consent.cookie_ttl_days, now);
-        let paywall_credits = self.lock_paywall().export_credits();
-        let mcp_tool_pins = self.lock_mcp().tool_pins.clone();
+        let (paywall_credits, paywall_settlements) = {
+            let pw = self.lock_paywall();
+            (pw.export_credits(), pw.export_settlement_journal())
+        };
+        let (mcp_tool_pins, mcp_catalogs) = {
+            let m = self.lock_mcp();
+            (m.tool_pins.clone(), m.catalogs.clone())
+        };
         let mandate_usage = self
             .lock_mandates()
             .mandates
@@ -636,7 +642,9 @@ impl GuardCore {
             probe_owners: g.probe_owners.clone(),
             labyrinth_owners: g.labyrinth_owners.clone(),
             paywall_credits,
+            paywall_settlements,
             mcp_tool_pins,
+            mcp_catalogs,
             mandate_usage,
         }
     }
@@ -682,10 +690,17 @@ impl GuardCore {
         if !snap.paywall_credits.is_empty() {
             self.lock_paywall().import_credits(snap.paywall_credits);
         }
-        if !snap.mcp_tool_pins.is_empty() {
+        if !snap.paywall_settlements.is_empty() {
+            self.lock_paywall()
+                .import_settlement_journal(snap.paywall_settlements);
+        }
+        if !snap.mcp_tool_pins.is_empty() || !snap.mcp_catalogs.is_empty() {
             let mut m = self.lock_mcp();
             for (k, v) in snap.mcp_tool_pins {
                 m.tool_pins.entry(k).or_insert(v);
+            }
+            for (k, v) in snap.mcp_catalogs {
+                m.catalogs.entry(k).or_insert(v);
             }
         }
         if !snap.mandate_usage.is_empty() {

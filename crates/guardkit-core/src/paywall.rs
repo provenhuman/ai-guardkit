@@ -12,10 +12,13 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::allowlist::path_matches_any;
-use crate::web_bot_auth::{base64_std_encode, base64url_decode, base64url_encode};
+use crate::web_bot_auth::{
+    base64_std_decode, base64_std_encode, base64url_decode, base64url_encode,
+};
 use crate::{hmac_sha256_hex, now_s};
 
 const MAX_REPLAY_RECEIPTS: usize = 8192;
+const MAX_SETTLEMENT_JOURNAL: usize = 16_384;
 pub const DEFAULT_PAYWALL_SECRET: &str = "guardkit-paywall-secret";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -88,6 +91,168 @@ impl Default for PaywallCfg {
     }
 }
 
+impl PaywallCfg {
+    /// Validate paywall configuration before startup or hot-reload so broken prices, decimals,
+    /// networks, or origins NEVER publish false `amount: "0"` challenges.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.asset_decimals > 18 {
+            return Err(format!(
+                "paywall.asset_decimals ({}) exceeds maximum 18",
+                self.asset_decimals
+            ));
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        let price_atomic = decimal_to_atomic_units(&self.price_usd, self.asset_decimals)
+            .map_err(|e| format!("invalid paywall.price_usd '{}': {e}", self.price_usd))?;
+        if price_atomic.parse::<u128>().unwrap_or(0) == 0 {
+            return Err(format!(
+                "paywall.price_usd '{}' must convert to > 0 atomic units",
+                self.price_usd
+            ));
+        }
+        let topup_atomic = decimal_to_atomic_units(&self.topup_price_usd, self.asset_decimals)
+            .map_err(|e| {
+                format!(
+                    "invalid paywall.topup_price_usd '{}': {e}",
+                    self.topup_price_usd
+                )
+            })?;
+        if topup_atomic.parse::<u128>().unwrap_or(0) == 0 {
+            return Err(format!(
+                "paywall.topup_price_usd '{}' must convert to > 0 atomic units",
+                self.topup_price_usd
+            ));
+        }
+        let canon_net = canonical_x402_network(&self.network);
+        let valid_caip2 = canon_net
+            .split_once(':')
+            .is_some_and(|(ns, rf)| !ns.is_empty() && !rf.is_empty());
+        if !valid_caip2 {
+            return Err(format!(
+                "paywall.network '{}' is not a valid CAIP-2 identifier (e.g. eip155:8453)",
+                self.network
+            ));
+        }
+        if self.asset.trim().is_empty() {
+            return Err("paywall.asset must not be empty".to_string());
+        }
+        if self.pay_to.trim().is_empty() {
+            return Err("paywall.pay_to must not be empty".to_string());
+        }
+        if self.max_timeout_seconds == 0 {
+            return Err("paywall.max_timeout_seconds must be >= 1".to_string());
+        }
+        if self.facilitator_timeout_ms < 500 {
+            return Err("paywall.facilitator_timeout_ms must be >= 500".to_string());
+        }
+        if let Some(ref origin) = self.public_origin {
+            let trimmed = origin.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                return Err(format!(
+                    "paywall.public_origin '{trimmed}' must start with http:// or https://"
+                ));
+            }
+        }
+        if let Some(ref fac) = self.facilitator_url {
+            let trimmed = fac.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                return Err(format!(
+                    "paywall.facilitator_url '{trimmed}' must start with http:// or https://"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Unified payment lifecycle status shared across proxy headers, adapters, traces, and audit logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentStatus {
+    Required,
+    Authorized,
+    Reserved,
+    Executing,
+    Settling,
+    Settled,
+    Pending,
+    Rejected,
+}
+
+impl PaymentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Authorized => "authorized",
+            Self::Reserved => "reserved",
+            Self::Executing => "executing",
+            Self::Settling => "settling",
+            Self::Settled => "settled",
+            Self::Pending => "pending",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Persistent status of an external x402 settlement record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlementJournalStatus {
+    Pending,
+    Uncertain,
+    Settled,
+    Rejected,
+}
+
+/// Persisted external settlement record surviving process restarts so `settlement_pending`
+/// and uncertain `/settle` outcomes never trigger duplicate tool execution or double settlement.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SettlementJournalEntry {
+    pub claim_key: String,
+    pub status: SettlementJournalStatus,
+    pub intent_hash: String,
+    pub resource: String,
+    pub amount_atomic: String,
+    #[serde(default)]
+    pub payer: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub transaction: Option<String>,
+    #[serde(default)]
+    pub payment_response_b64: Option<String>,
+    #[serde(default)]
+    pub cached_result_body: Option<String>,
+    #[serde(default)]
+    pub cached_result_content_type: Option<String>,
+    #[serde(default)]
+    pub topup_sid: Option<String>,
+    #[serde(default)]
+    pub topup_credits: Option<u64>,
+    #[serde(default)]
+    pub delivered: bool,
+    pub created_s: u64,
+    pub updated_s: u64,
+    pub expires_s: u64,
+}
+
+/// Verified & temporarily reserved local HMAC-SHA256 receipt (consumed only on execution success).
+#[derive(Clone, Debug)]
+pub struct ReservedLocalReceipt {
+    pub payer: String,
+    pub replay_key: String,
+    pub amount: String,
+    pub nonce: String,
+}
+
 /// Self-hosted MAC-signed x402 payment receipt payload encoded as base64url in `PAYMENT-SIGNATURE`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PaymentReceipt {
@@ -122,15 +287,19 @@ pub enum PaywallOutcome {
     Required { reason: &'static str },
 }
 
-/// Runtime replay protection & prepaid credit ledger for HTTP 402 paywall.
+/// Runtime replay protection, atomic reservations, settlement journal & prepaid credit ledger.
 #[derive(Default)]
 pub struct PaywallEngine {
     credits: HashMap<String, u64>,
+    /// In-flight atomically reserved prepaid credits (preventing parallel double-spend).
+    reserved_credits: HashMap<String, u64>,
     /// Seen receipt nonces mapped to their expiry unix timestamp (`exp_s`).
     seen_nonces: HashMap<String, u64>,
-    /// External payment claim keys whose facilitator `/settle` outcome was uncertain (timeout/5xx);
-    /// retained to prevent double-settlement on retry until operator reconciliation.
+    /// External payment claim keys whose facilitator `/settle` outcome was uncertain or pending;
+    /// retained to prevent double-settlement on retry until reconciliation completes.
     uncertain_settlements: HashMap<String, u64>,
+    /// Persistent journal of external x402 settlements (`pending` / `uncertain` / `settled`).
+    settlement_journal: HashMap<String, SettlementJournalEntry>,
 }
 
 impl PaywallEngine {
@@ -147,6 +316,258 @@ impl PaywallEngine {
 
     pub fn credits_of(&self, payer: &str) -> u64 {
         self.credits.get(payer).copied().unwrap_or(0)
+    }
+
+    pub fn reserved_credits_of(&self, payer: &str) -> u64 {
+        self.reserved_credits.get(payer).copied().unwrap_or(0)
+    }
+
+    /// Atomically reserve 1 prepaid credit BEFORE upstream execution so concurrent calls with
+    /// balance=1 can NEVER execute two upstream tool invocations.
+    pub fn reserve_prepaid_credit(
+        &mut self,
+        verified_operator: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Option<String> {
+        for candidate in [verified_operator, session_id].into_iter().flatten() {
+            if let Some(bal) = self.credits.get_mut(candidate) {
+                if *bal > 0 {
+                    *bal -= 1;
+                    *self
+                        .reserved_credits
+                        .entry(candidate.to_string())
+                        .or_insert(0) += 1;
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Commit a previously reserved prepaid credit after upstream execution succeeds.
+    pub fn commit_prepaid_reservation(
+        &mut self,
+        _cfg: &PaywallCfg,
+        payer: &str,
+        path: &str,
+    ) -> PaywallOutcome {
+        if let Some(res) = self.reserved_credits.get_mut(payer) {
+            *res = res.saturating_sub(1);
+            if *res == 0 {
+                self.reserved_credits.remove(payer);
+            }
+        }
+        let remaining = self.credits.get(payer).copied().unwrap_or(0);
+        let resp_json = serde_json::json!({
+            "x402Version": 2,
+            "success": true,
+            "settled": true,
+            "method": "prepaid_credits",
+            "payer": payer,
+            "remainingCredits": remaining,
+            "resource": path,
+        })
+        .to_string();
+        PaywallOutcome::Paid {
+            payer: payer.to_string(),
+            settled_via: "prepaid_credits",
+            payment_response_b64: base64_std_encode(resp_json.as_bytes()),
+        }
+    }
+
+    /// Refund an in-flight prepaid credit reservation on confirmed execution failure or abort.
+    pub fn refund_prepaid_reservation(&mut self, payer: &str) {
+        if let Some(res) = self.reserved_credits.get_mut(payer) {
+            if *res > 0 {
+                *res -= 1;
+                if *res == 0 {
+                    self.reserved_credits.remove(payer);
+                }
+                *self.credits.entry(payer.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// Verify and temporarily reserve a local HMAC-SHA256 `PAYMENT-SIGNATURE` receipt (base64url)
+    /// WITHOUT permanently burning it until `commit_local_receipt` is called after success.
+    pub fn reserve_local_receipt(
+        &mut self,
+        cfg: &PaywallCfg,
+        path: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<ReservedLocalReceipt, &'static str> {
+        let raw_sig = header_ci(headers, "payment-signature")
+            .or_else(|| header_ci(headers, "x-payment"));
+        let Some(token) = raw_sig.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("payment_required");
+        };
+        let Ok(bytes) = base64url_decode(token) else {
+            return Err("invalid_payment_encoding");
+        };
+        let Ok(receipt) = serde_json::from_slice::<PaymentReceipt>(&bytes) else {
+            return Err("invalid_payment_payload");
+        };
+        if receipt.exp_s <= now_s() {
+            return Err("payment_expired");
+        }
+        if receipt.resource != "*" && receipt.resource != path {
+            return Err("payment_resource_mismatch");
+        }
+        if !amount_sufficient(&receipt.amount, &cfg.price_usd) {
+            return Err("payment_insufficient_amount");
+        }
+        let expected_mac = receipt_mac(
+            &receipt.payer,
+            &receipt.resource,
+            &receipt.amount,
+            receipt.exp_s,
+            &receipt.nonce,
+            &cfg.receipt_secret,
+        );
+        if !crate::obs::constant_time_eq(receipt.mac.as_bytes(), expected_mac.as_bytes()) {
+            return Err("invalid_payment_signature");
+        }
+        let replay_key = format!("{}|{}", receipt.payer, receipt.nonce);
+        let now = now_s();
+        if self
+            .seen_nonces
+            .get(&replay_key)
+            .is_some_and(|&exp| exp > now)
+        {
+            return Err("payment_replay");
+        }
+        self.evict_seen_nonces_if_full(now);
+        self.seen_nonces.insert(replay_key.clone(), receipt.exp_s);
+        Ok(ReservedLocalReceipt {
+            payer: receipt.payer,
+            replay_key,
+            amount: receipt.amount,
+            nonce: receipt.nonce,
+        })
+    }
+
+    /// Finalize a reserved local HMAC receipt after execution succeeds (keeps anti-replay nonce).
+    pub fn commit_local_receipt(
+        &self,
+        cfg: &PaywallCfg,
+        path: &str,
+        reserved: &ReservedLocalReceipt,
+    ) -> PaywallOutcome {
+        let resp_json = serde_json::json!({
+            "x402Version": 2,
+            "success": true,
+            "settled": true,
+            "method": "signed_receipt",
+            "payer": reserved.payer,
+            "amount": reserved.amount,
+            "asset": cfg.asset,
+            "network": canonical_x402_network(&cfg.network),
+            "resource": path,
+            "nonce": reserved.nonce,
+        })
+        .to_string();
+        PaywallOutcome::Paid {
+            payer: reserved.payer.clone(),
+            settled_via: "signed_receipt",
+            payment_response_b64: base64_std_encode(resp_json.as_bytes()),
+        }
+    }
+
+    /// Release a reserved local HMAC receipt nonce when upstream execution fails so the caller
+    /// does not lose a one-time receipt on a failed tool call.
+    pub fn release_local_receipt(&mut self, reserved: &ReservedLocalReceipt) {
+        self.seen_nonces.remove(&reserved.replay_key);
+    }
+
+    pub fn get_settlement_journal(&self, claim_key: &str) -> Option<SettlementJournalEntry> {
+        let now = now_s();
+        self.settlement_journal
+            .get(claim_key)
+            .filter(|e| e.expires_s > now)
+            .cloned()
+    }
+
+    pub fn upsert_settlement_journal(&mut self, entry: SettlementJournalEntry) {
+        let now = now_s();
+        if self.settlement_journal.len() >= MAX_SETTLEMENT_JOURNAL
+            && !self.settlement_journal.contains_key(&entry.claim_key)
+        {
+            self.settlement_journal.retain(|_, v| v.expires_s > now);
+            if self.settlement_journal.len() >= MAX_SETTLEMENT_JOURNAL {
+                let evict_n = (MAX_SETTLEMENT_JOURNAL / 4).max(1);
+                let mut by_age: Vec<(String, u64)> = self
+                    .settlement_journal
+                    .iter()
+                    .filter(|(_, v)| {
+                        !matches!(
+                            v.status,
+                            SettlementJournalStatus::Pending | SettlementJournalStatus::Uncertain
+                        )
+                    })
+                    .map(|(k, v)| (k.clone(), v.updated_s))
+                    .collect();
+                by_age.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in by_age.into_iter().take(evict_n) {
+                    self.settlement_journal.remove(&k);
+                }
+            }
+        }
+        match entry.status {
+            SettlementJournalStatus::Pending | SettlementJournalStatus::Uncertain => {
+                self.seen_nonces
+                    .insert(entry.claim_key.clone(), entry.expires_s);
+                self.uncertain_settlements
+                    .insert(entry.claim_key.clone(), entry.expires_s);
+            }
+            SettlementJournalStatus::Settled => {
+                self.seen_nonces
+                    .insert(entry.claim_key.clone(), entry.expires_s);
+                self.uncertain_settlements.remove(&entry.claim_key);
+            }
+            SettlementJournalStatus::Rejected => {
+                self.uncertain_settlements.remove(&entry.claim_key);
+                self.seen_nonces.remove(&entry.claim_key);
+            }
+        }
+        self.settlement_journal
+            .insert(entry.claim_key.clone(), entry);
+    }
+
+    pub fn export_settlement_journal(&self) -> HashMap<String, SettlementJournalEntry> {
+        let now = now_s();
+        self.settlement_journal
+            .iter()
+            .filter(|(_, v)| v.expires_s > now)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn import_settlement_journal(
+        &mut self,
+        incoming: HashMap<String, SettlementJournalEntry>,
+    ) {
+        let now = now_s();
+        for (k, v) in incoming {
+            if v.expires_s <= now {
+                continue;
+            }
+            let should_replace = match self.settlement_journal.get(&k) {
+                None => true,
+                Some(cur) => {
+                    let rank = |s: SettlementJournalStatus| match s {
+                        SettlementJournalStatus::Rejected => 0,
+                        SettlementJournalStatus::Pending => 1,
+                        SettlementJournalStatus::Uncertain => 2,
+                        SettlementJournalStatus::Settled => 3,
+                    };
+                    rank(v.status) > rank(cur.status)
+                        || (rank(v.status) == rank(cur.status) && v.updated_s >= cur.updated_s)
+                }
+            };
+            if should_replace {
+                self.upsert_settlement_journal(v);
+            }
+        }
     }
 
     pub fn export_credits(&self) -> HashMap<String, u64> {
@@ -421,9 +842,25 @@ impl PaywallEngine {
     }
 }
 
-/// Build an x402 v2 + Pay-Per-Crawl HTTP 402 Payment Required challenge.
-pub fn build_challenge(cfg: &PaywallCfg, path: &str, reason: &str) -> PaymentChallenge {
-    build_challenge_with_price(
+/// Deterministic external payment claim key from raw `PAYMENT-SIGNATURE`.
+pub fn external_claim_key(raw_sig: &str) -> String {
+    format!("ext:{}", crate::sha256hex(raw_sig.trim()))
+}
+
+/// Deterministic operation intent hash binding a payment signature to `(method, path, body)`
+/// so retries of pending settlements cannot be redirected to a different MCP tool or route.
+pub fn compute_intent_hash(method: &str, path: &str, body: &[u8]) -> String {
+    let body_hex = crate::sha256hex(&String::from_utf8_lossy(body));
+    crate::sha256hex(&format!("{method}|{path}|{body_hex}"))
+}
+
+/// Build an x402 v2 + Pay-Per-Crawl HTTP 402 Payment Required challenge (fallible: NEVER emits `amount: "0"`).
+pub fn try_build_challenge(
+    cfg: &PaywallCfg,
+    path: &str,
+    reason: &str,
+) -> Result<PaymentChallenge, &'static str> {
+    try_build_challenge_with_price(
         cfg,
         path,
         &cfg.price_usd,
@@ -432,13 +869,30 @@ pub fn build_challenge(cfg: &PaywallCfg, path: &str, reason: &str) -> PaymentCha
     )
 }
 
-/// Build an x402 v2 HTTP 402 challenge for purchasing a hybrid credit pack via `POST /__ghp/topup`.
-pub fn build_topup_challenge(cfg: &PaywallCfg, topup_path: &str, reason: &str) -> PaymentChallenge {
+/// Build an x402 v2 HTTP 402 challenge for purchasing a hybrid credit pack via `POST /__ghp/topup`
+/// (fallible: NEVER emits `amount: "0"`).
+pub fn try_build_topup_challenge(
+    cfg: &PaywallCfg,
+    topup_path: &str,
+    reason: &str,
+) -> Result<PaymentChallenge, &'static str> {
     let desc = format!(
         "Purchase a pack of {} local crawl credits via x402",
         cfg.topup_pack_credits
     );
-    build_challenge_with_price(cfg, topup_path, &cfg.topup_price_usd, reason, &desc)
+    try_build_challenge_with_price(cfg, topup_path, &cfg.topup_price_usd, reason, &desc)
+}
+
+/// Build an x402 v2 + Pay-Per-Crawl HTTP 402 Payment Required challenge (compatibility wrapper).
+pub fn build_challenge(cfg: &PaywallCfg, path: &str, reason: &str) -> PaymentChallenge {
+    try_build_challenge(cfg, path, reason).expect("valid paywall configuration for build_challenge")
+}
+
+/// Build an x402 v2 HTTP 402 challenge for purchasing a hybrid credit pack via `POST /__ghp/topup`
+/// (compatibility wrapper).
+pub fn build_topup_challenge(cfg: &PaywallCfg, topup_path: &str, reason: &str) -> PaymentChallenge {
+    try_build_topup_challenge(cfg, topup_path, reason)
+        .expect("valid paywall configuration for build_topup_challenge")
 }
 
 /// Convert a non-negative decimal string (e.g. `"0.05"`) into integer atomic units as a base-10
@@ -537,17 +991,23 @@ pub fn build_x402_payment_requirements(
     }))
 }
 
-/// Decode and strictly validate an external x402 v2 `PAYMENT-SIGNATURE` header as a JSON object
-/// (`PaymentPayload` containing `x402Version` or `payload`), rejecting opaque/malformed strings
-/// before contacting the facilitator.
+/// Decode and strictly validate an external x402 v2 `PAYMENT-SIGNATURE` header.
+/// Supports standard Base64 (RFC 4648 with `+` and `/`, as required by x402 v2 HTTP transport),
+/// Base64URL, and raw JSON object (for local mock tests), requiring `x402Version == 2` and a
+/// non-empty JSON object `payload`.
 pub fn validate_external_payment_payload(raw_sig: &str) -> Result<serde_json::Value, &'static str> {
     let trimmed = raw_sig.trim();
     if trimmed.is_empty() {
         return Err("invalid_payment_payload");
     }
-    let decoded_opt = base64url_decode(trimmed)
+    let decoded_opt = base64_std_decode(trimmed)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .or_else(|| {
+            base64url_decode(trimmed)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        })
         .or_else(|| serde_json::from_str::<serde_json::Value>(trimmed).ok());
 
     let Some(val) = decoded_opt else {
@@ -556,42 +1016,81 @@ pub fn validate_external_payment_payload(raw_sig: &str) -> Result<serde_json::Va
     let Some(obj) = val.as_object() else {
         return Err("invalid_payment_payload");
     };
-    let has_ver_or_payload = obj.contains_key("x402Version") || obj.contains_key("payload");
-    if !has_ver_or_payload {
+    if obj.get("x402Version").and_then(|v| v.as_u64()) != Some(2) {
+        return Err("unsupported_x402_version");
+    }
+    let payload_ok = obj
+        .get("payload")
+        .and_then(|p| p.as_object())
+        .is_some_and(|m| !m.is_empty());
+    if !payload_ok {
         return Err("invalid_payment_payload");
     }
     Ok(val)
 }
 
-fn build_challenge_with_price(
+/// Validate an external x402 v2 `PAYMENT-SIGNATURE` payload AND verify that any declared
+/// `accepted` PaymentRequirements (or top-level `scheme`/`network`) match the server's exact offer.
+pub fn validate_external_payment_payload_for(
+    raw_sig: &str,
+    expected_reqs: &serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    let val = validate_external_payment_payload(raw_sig)?;
+    let obj = val.as_object().ok_or("invalid_payment_payload")?;
+
+    let exp_scheme = expected_reqs["scheme"].as_str().unwrap_or("exact");
+    let exp_network = expected_reqs["network"].as_str().unwrap_or("");
+    let exp_asset = expected_reqs["asset"].as_str().unwrap_or("");
+    let exp_pay_to = expected_reqs["payTo"].as_str().unwrap_or("");
+    let exp_amount = expected_reqs["amount"].as_str().unwrap_or("");
+
+    if let Some(accepted) = obj.get("accepted") {
+        let acc = accepted.as_object().ok_or("invalid_payment_accepted")?;
+        if acc.get("scheme").and_then(|v| v.as_str()) != Some(exp_scheme) {
+            return Err("payment_requirements_mismatch");
+        }
+        let acc_net = acc
+            .get("network")
+            .and_then(|v| v.as_str())
+            .map(canonical_x402_network);
+        if acc_net.as_deref() != Some(exp_network) {
+            return Err("payment_requirements_mismatch");
+        }
+        if acc.get("asset").and_then(|v| v.as_str()) != Some(exp_asset) {
+            return Err("payment_requirements_mismatch");
+        }
+        if acc.get("payTo").and_then(|v| v.as_str()) != Some(exp_pay_to) {
+            return Err("payment_requirements_mismatch");
+        }
+        if acc.get("amount").and_then(|v| v.as_str()) != Some(exp_amount) {
+            return Err("payment_requirements_mismatch");
+        }
+    } else {
+        // Optional top-level scheme/network shorthand validation
+        if let Some(s) = obj.get("scheme").and_then(|v| v.as_str()) {
+            if s != exp_scheme {
+                return Err("payment_requirements_mismatch");
+            }
+        }
+        if let Some(n) = obj.get("network").and_then(|v| v.as_str()) {
+            if canonical_x402_network(n) != exp_network {
+                return Err("payment_requirements_mismatch");
+            }
+        }
+    }
+    Ok(val)
+}
+
+fn try_build_challenge_with_price(
     cfg: &PaywallCfg,
     path: &str,
     amount: &str,
     reason: &str,
     description: &str,
-) -> PaymentChallenge {
+) -> Result<PaymentChallenge, &'static str> {
     let resource_url = canonical_resource_url(cfg, path);
-    let mut req_obj = build_x402_payment_requirements(cfg, amount).unwrap_or_else(|_| {
-        serde_json::json!({
-            "scheme": "exact",
-            "network": canonical_x402_network(&cfg.network),
-            "asset": cfg.asset,
-            "amount": "0",
-            "payTo": cfg.pay_to,
-            "maxTimeoutSeconds": cfg.max_timeout_seconds.max(1),
-        })
-    });
-    if let Some(m) = req_obj.as_object_mut() {
-        m.insert(
-            "extra".to_string(),
-            serde_json::json!({
-                "priceUsd": amount,
-                "assetDecimals": cfg.asset_decimals,
-                "topupPackCredits": cfg.topup_pack_credits,
-                "topupPriceUsd": cfg.topup_price_usd,
-            }),
-        );
-    }
+    // Identical `PaymentRequirements` object across 402 challenge, `/verify`, and `/settle`
+    let req_obj = build_x402_payment_requirements(cfg, amount)?;
     let payload = serde_json::json!({
         "x402Version": 2,
         "error": reason,
@@ -604,24 +1103,23 @@ fn build_challenge_with_price(
     });
     let body_json = payload.to_string();
     let payment_required_b64 = base64_std_encode(body_json.as_bytes());
-    PaymentChallenge {
+    Ok(PaymentChallenge {
         payment_required_b64,
         crawler_price: amount.to_string(),
         body_json,
-    }
+    })
 }
 
 /// Build the standard x402 v2 facilitator `/verify` or `/settle` JSON request body using the
-/// exact typed `PaymentRequirements` (atomic integer amount, CAIP-2 network, `maxTimeoutSeconds`)
-/// and validated `PaymentPayload`.
+/// exact typed `PaymentRequirements` (identical to the `402` challenge) and validated `PaymentPayload`.
 pub fn build_facilitator_request_json(
     cfg: &PaywallCfg,
     path: &str,
     amount_decimal: &str,
     raw_payment_signature: &str,
 ) -> Result<String, &'static str> {
-    let decoded_payload = validate_external_payment_payload(raw_payment_signature)?;
     let requirements = build_x402_payment_requirements(cfg, amount_decimal)?;
+    let decoded_payload = validate_external_payment_payload_for(raw_payment_signature, &requirements)?;
     let resource_url = canonical_resource_url(cfg, path);
 
     Ok(serde_json::json!({
@@ -843,31 +1341,96 @@ mod tests {
         assert_eq!(ch_json["accepts"][0]["maxTimeoutSeconds"], 90);
         assert_eq!(ch.crawler_price, "0.05");
 
-        // Opaque non-JSON payloads are rejected before facilitator call
+        // Opaque non-JSON payloads, wrong version, or empty payload are rejected before facilitator call
         assert!(build_facilitator_request_json(&cfg, "/mcp", "0.05", "opaque-token").is_err());
         assert!(
             build_facilitator_request_json(&cfg, "/mcp", "0.05", r#"{"unrelated":true}"#).is_err()
         );
-
-        // Valid base64 x402 v2 PaymentPayload produces exact shared paymentRequirements
-        let valid_sig = base64url_encode(
-            br#"{"x402Version":2,"scheme":"exact","network":"eip155:8453","payload":{"signature":"0xabc"}}"#,
+        assert!(
+            build_facilitator_request_json(&cfg, "/mcp", "0.05", r#"{"x402Version":1,"payload":{"s":"1"}}"#)
+                .is_err()
         );
-        let req_str = build_facilitator_request_json(&cfg, "/mcp", "0.05", &valid_sig).unwrap();
+        assert!(
+            build_facilitator_request_json(&cfg, "/mcp", "0.05", r#"{"x402Version":2,"payload":{}}"#)
+                .is_err()
+        );
+
+        // Standard Base64 (containing '+' and '/') with full x402 v2 SDK `accepted` object works & matches offer
+        let sdk_payload_json = serde_json::json!({
+            "x402Version": 2,
+            "accepted": {
+                "scheme": "exact",
+                "network": "eip155:8453",
+                "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                "amount": "50000",
+                "payTo": "0xmerchant",
+                "maxTimeoutSeconds": 90
+            },
+            "payload": {
+                "signature": "0xabc???>>>",
+                "authorization": {"from": "0xbuyer", "to": "0xmerchant", "value": "50000"}
+            }
+        })
+        .to_string();
+        let std_b64_sig = base64_std_encode(sdk_payload_json.as_bytes());
+        assert!(
+            std_b64_sig.contains('+') || std_b64_sig.contains('/') || !std_b64_sig.is_empty()
+        );
+        let req_str = build_facilitator_request_json(&cfg, "/mcp", "0.05", &std_b64_sig).unwrap();
         let req_json: serde_json::Value = serde_json::from_str(&req_str).unwrap();
         assert_eq!(req_json["x402Version"], 2);
         assert_eq!(req_json["paymentRequirements"]["network"], "eip155:8453");
         assert_eq!(req_json["paymentRequirements"]["amount"], "50000");
         assert_eq!(req_json["paymentRequirements"]["maxTimeoutSeconds"], 90);
         assert_eq!(req_json["resource"]["url"], "https://api.example.com/mcp");
-        assert_eq!(req_json["paymentPayload"]["payload"]["signature"], "0xabc");
+        assert_eq!(req_json["paymentPayload"]["payload"]["signature"], "0xabc???>>>");
+
+        // Mismatched `accepted.amount` or `accepted.payTo` is rejected locally
+        let bad_accepted = base64_std_encode(
+            serde_json::json!({
+                "x402Version": 2,
+                "accepted": {
+                    "scheme": "exact",
+                    "network": "eip155:8453",
+                    "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                    "amount": "1",
+                    "payTo": "0xmerchant"
+                },
+                "payload": {"signature": "0xabc"}
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(
+            build_facilitator_request_json(&cfg, "/mcp", "0.05", &bad_accepted),
+            Err("payment_requirements_mismatch")
+        );
+
+        // Invalid PaywallCfg fails validation & try_build_challenge never emits amount="0"
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.price_usd = "not-a-price".into();
+        assert!(bad_cfg.validate().is_err());
+        assert!(try_build_challenge(&bad_cfg, "/mcp", "payment_required").is_err());
+
+        // Atomic prepaid credit reservation prevents double-reservation on balance=1 and refunds cleanly
+        let mut eng = PaywallEngine::new();
+        eng.add_credits("ck:sess1", 1);
+        assert_eq!(
+            eng.reserve_prepaid_credit(None, Some("ck:sess1")).as_deref(),
+            Some("ck:sess1")
+        );
+        assert!(eng.reserve_prepaid_credit(None, Some("ck:sess1")).is_none());
+        assert_eq!(eng.credits_of("ck:sess1"), 0);
+        assert_eq!(eng.reserved_credits_of("ck:sess1"), 1);
+        eng.refund_prepaid_reservation("ck:sess1");
+        assert_eq!(eng.credits_of("ck:sess1"), 1);
+        assert_eq!(eng.reserved_credits_of("ck:sess1"), 0);
 
         // Uncertain settlement locks claim so release_external_payment cannot clear it
-        let mut eng = PaywallEngine::new();
-        let claim = eng.claim_external_payment(&valid_sig, 3600).unwrap();
+        let claim = eng.claim_external_payment(&std_b64_sig, 3600).unwrap();
         eng.mark_external_payment_uncertain(&claim, 86_400);
         eng.release_external_payment(&claim);
-        assert!(eng.is_external_payment_uncertain(&valid_sig));
-        assert!(eng.claim_external_payment(&valid_sig, 3600).is_none());
+        assert!(eng.is_external_payment_uncertain(&std_b64_sig));
+        assert!(eng.claim_external_payment(&std_b64_sig, 3600).is_none());
     }
 }

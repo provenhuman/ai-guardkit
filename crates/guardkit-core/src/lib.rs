@@ -527,6 +527,7 @@ impl GuardCore {
         if !errs.is_empty() {
             return Err(format!("invalid policies: {}", errs.join("; ")));
         }
+        new_cfg.paywall.validate()?;
         #[cfg(feature = "ml-classifier")]
         let (loaded_model, model_source) = try_load_classifier_model(&new_cfg.classifier)?;
         #[cfg(not(feature = "ml-classifier"))]

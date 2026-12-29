@@ -19,6 +19,17 @@ public final class GuardContext {
         LOCAL
     }
 
+    public enum PaymentStatus {
+        REQUIRED,
+        AUTHORIZED,
+        RESERVED,
+        EXECUTING,
+        SETTLING,
+        SETTLED,
+        PENDING,
+        REJECTED
+    }
+
     private final int score;
     private final String action;
     private final String ja4;
@@ -26,6 +37,8 @@ public final class GuardContext {
     private final String proto;
     private final String agent;
     private final String payment;
+    private final PaymentStatus paymentStatus;
+    private final String paymentMethod;
     private final String purpose;
     private final String mcpTool;
     private final List<String> unknowns;
@@ -45,6 +58,8 @@ public final class GuardContext {
         this.proto = b.proto;
         this.agent = b.agent;
         this.payment = b.payment;
+        this.paymentStatus = parsePaymentStatus(b.paymentStatus, b.payment, b.source);
+        this.paymentMethod = b.paymentMethod;
         this.purpose = b.purpose;
         this.mcpTool = b.mcpTool;
         this.unknowns = b.unknowns == null
@@ -87,6 +102,14 @@ public final class GuardContext {
 
     public Optional<String> payment() {
         return Optional.ofNullable(payment);
+    }
+
+    public Optional<PaymentStatus> paymentStatus() {
+        return Optional.ofNullable(paymentStatus);
+    }
+
+    public Optional<String> paymentMethod() {
+        return Optional.ofNullable(paymentMethod);
     }
 
     public Optional<String> purpose() {
@@ -146,23 +169,76 @@ public final class GuardContext {
     }
 
     /**
-     * Returns {@code true} if the proxy verified an HTTP 402 / x402 payment or prepaid credit settlement.
+     * Returns {@code true} ONLY when the proxy confirmed a completed settlement
+     * ({@code X-Guard-Payment: paid:<payer>} or {@code settled:<payer>} with status {@code SETTLED}).
+     * Pre-settlement {@code authorized:<payer>} / {@code reserved:<payer>} headers do NOT return true here.
      */
     public boolean isPaid() {
         return payer().isPresent();
     }
 
     /**
-     * Extracts the settled payer identifier from {@code X-Guard-Payment: paid:<payer>}.
+     * Returns {@code true} when a payment is already settled OR pre-authorized/reserved for
+     * deferred settlement after tool execution (e.g. MCP {@code tools/call}).
+     */
+    public boolean isPaymentAuthorizedOrSettled() {
+        if (source != Source.PROXY) {
+            return false;
+        }
+        return paymentStatus == PaymentStatus.SETTLED
+                || paymentStatus == PaymentStatus.AUTHORIZED
+                || paymentStatus == PaymentStatus.RESERVED;
+    }
+
+    /**
+     * Extracts the confirmed settled payer identifier from {@code X-Guard-Payment: paid:<payer>}
+     * or {@code settled:<payer>}. Returns empty for pre-settlement {@code authorized:} / {@code reserved:}.
      */
     public Optional<String> payer() {
         if (source != Source.PROXY || payment == null) {
             return Optional.empty();
         }
+        if (paymentStatus != null && paymentStatus != PaymentStatus.SETTLED) {
+            return Optional.empty();
+        }
         if (payment.startsWith("paid:") && payment.length() > "paid:".length()) {
             return Optional.of(payment.substring("paid:".length()));
         }
+        if (payment.startsWith("settled:") && payment.length() > "settled:".length()) {
+            return Optional.of(payment.substring("settled:".length()));
+        }
         return Optional.empty();
+    }
+
+    private static PaymentStatus parsePaymentStatus(String rawStatus, String rawPayment, Source src) {
+        if (src != Source.PROXY) {
+            return null;
+        }
+        if (rawStatus != null && !rawStatus.isBlank()) {
+            switch (rawStatus.trim().toLowerCase(Locale.ROOT)) {
+                case "required": return PaymentStatus.REQUIRED;
+                case "authorized": return PaymentStatus.AUTHORIZED;
+                case "reserved": return PaymentStatus.RESERVED;
+                case "executing": return PaymentStatus.EXECUTING;
+                case "settling": return PaymentStatus.SETTLING;
+                case "settled": return PaymentStatus.SETTLED;
+                case "pending": return PaymentStatus.PENDING;
+                case "rejected": return PaymentStatus.REJECTED;
+                default: break;
+            }
+        }
+        if (rawPayment != null) {
+            if (rawPayment.startsWith("paid:") || rawPayment.startsWith("settled:")) {
+                return PaymentStatus.SETTLED;
+            }
+            if (rawPayment.startsWith("authorized:")) {
+                return PaymentStatus.AUTHORIZED;
+            }
+            if (rawPayment.startsWith("reserved:")) {
+                return PaymentStatus.RESERVED;
+            }
+        }
+        return null;
     }
 
     public boolean hasUnknown(String code) {
@@ -228,6 +304,8 @@ public final class GuardContext {
         private String proto;
         private String agent;
         private String payment;
+        private String paymentStatus;
+        private String paymentMethod;
         private String purpose;
         private String mcpTool;
         private List<String> unknowns = List.of();
@@ -269,6 +347,16 @@ public final class GuardContext {
 
         public Builder payment(String payment) {
             this.payment = payment;
+            return this;
+        }
+
+        public Builder paymentStatus(String paymentStatus) {
+            this.paymentStatus = paymentStatus;
+            return this;
+        }
+
+        public Builder paymentMethod(String paymentMethod) {
+            this.paymentMethod = paymentMethod;
             return this;
         }
 

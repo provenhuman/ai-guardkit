@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::StoreCfg;
 use crate::stats::Stats;
-use crate::{consent, watermark};
+use crate::{consent, paywall, watermark};
 
 pub(crate) const MAX_TS_PER_SESSION: usize = 32;
 pub(crate) const MAX_TOKENS_PER_SESSION: usize = 64;
@@ -80,7 +80,15 @@ pub struct StateSnapshot {
     pub probe_owners: HashMap<String, TokenOwner>,
     pub labyrinth_owners: HashMap<String, TokenOwner>,
     pub paywall_credits: HashMap<String, u64>,
+    /// Persistent journal of external x402 settlements (`pending` / `uncertain` / `settled`)
+    /// so restarts never lose locks or trigger duplicate `/settle` calls.
+    #[serde(default)]
+    pub paywall_settlements: HashMap<String, paywall::SettlementJournalEntry>,
     pub mcp_tool_pins: HashMap<String, String>,
+    /// Persisted full MCP catalog baselines (`approved` / `observed` / `pending` / `history`)
+    /// keyed by `(route, access_profile, protocol_version)` without storing secrets.
+    #[serde(default)]
+    pub mcp_catalogs: HashMap<String, crate::mcp::McpCatalogRecord>,
     pub mandate_usage: HashMap<String, (u64, bool)>,
 }
 

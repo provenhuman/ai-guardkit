@@ -591,11 +591,12 @@ async fn handle_admin(
             }
             let bal = core.lock_paywall().add_credits(payer, amount);
             core.mark_billing_dirty();
-            let (persisted, persist_error) = match core.flush_state_if_configured() {
-                Ok(wrote) => (wrote, None),
+            let (persisted, persist_status, persist_error) = match core.flush_state_if_configured() {
+                Ok(true) => (true, "persisted", None),
+                Ok(false) => (false, "not_configured", None),
                 Err(e) => {
                     eprintln!("warning: immediate state flush after credit grant failed: {e}");
-                    (false, Some(e.to_string()))
+                    (false, "error", Some(e.to_string()))
                 }
             };
             Response::builder()
@@ -606,6 +607,7 @@ async fn handle_admin(
                         "payer": payer,
                         "balance": bal,
                         "persisted": persisted,
+                        "persist_status": persist_status,
                         "persist_error": persist_error,
                     })
                     .to_string(),
@@ -700,6 +702,16 @@ async fn handle_admin(
                 .body(full_body(json))
                 .unwrap()
         }
+        ("GET", "/mcp/catalogs") => {
+            let catalogs = core.lock_mcp().list_catalogs();
+            let json = serde_json::to_string_pretty(&catalogs).unwrap_or_else(|_| "[]".into());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(json))
+                .unwrap()
+        }
         ("POST", "/mcp/pins") => {
             let bytes = match read_admin_body(req.into_body()).await {
                 Ok(b) => b,
@@ -711,11 +723,64 @@ async fn handle_admin(
             };
             if v.get("reset").and_then(|x| x.as_bool()) == Some(true) {
                 core.lock_mcp().reset_pins();
+                let _ = core.flush_state_if_configured();
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(full_body(r#"{"reset":true}"#))
                     .unwrap();
+            }
+            if let Some(scope) = v.get("approve_scope").and_then(|x| x.as_str()) {
+                return match core.lock_mcp().approve_pending_catalog(scope) {
+                    Ok(ver) => {
+                        let _ = core.flush_state_if_configured();
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(full_body(
+                                serde_json::json!({ "approved_scope": scope, "version": ver })
+                                    .to_string(),
+                            ))
+                            .unwrap()
+                    }
+                    Err(e) => plain_response(StatusCode::BAD_REQUEST, e),
+                };
+            }
+            if let Some(scope) = v.get("restore_scope").and_then(|x| x.as_str()) {
+                let target_ver = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0);
+                return match core.lock_mcp().restore_catalog_version(scope, target_ver) {
+                    Ok(snap) => {
+                        let _ = core.flush_state_if_configured();
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(full_body(
+                                serde_json::json!({
+                                    "restored_scope": scope,
+                                    "version": snap.version,
+                                    "catalog_sha256": snap.catalog_sha256,
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap()
+                    }
+                    Err(e) => plain_response(StatusCode::BAD_REQUEST, e),
+                };
+            }
+            if let Some(scope) = v.get("revoke_scope").and_then(|x| x.as_str()) {
+                return match core.lock_mcp().revoke_catalog_scope(scope) {
+                    Ok(()) => {
+                        let _ = core.flush_state_if_configured();
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(full_body(
+                                serde_json::json!({ "revoked_scope": scope }).to_string(),
+                            ))
+                            .unwrap()
+                    }
+                    Err(e) => plain_response(StatusCode::BAD_REQUEST, e),
+                };
             }
             let tool = v.get("tool").and_then(|x| x.as_str()).unwrap_or("");
             let sha = v.get("sha256").and_then(|x| x.as_str()).unwrap_or("");

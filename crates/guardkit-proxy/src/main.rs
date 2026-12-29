@@ -548,6 +548,13 @@ fn main() {
         return;
     }
 
+    if let Some(ref cfg) = core_cfg {
+        if let Err(e) = cfg.paywall.validate() {
+            eprintln!("error: invalid paywall configuration: {e}");
+            std::process::exit(2);
+        }
+    }
+
     let core = proxy::GuardCore::new(core_cfg);
 
     if let Some(ref path_str) = state_file {

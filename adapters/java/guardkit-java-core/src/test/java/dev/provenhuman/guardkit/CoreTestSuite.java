@@ -208,9 +208,37 @@ public final class CoreTestSuite {
                 .source(GuardContext.Source.PROXY)
                 .action("allow")
                 .payment("paid:0xabc123")
+                .paymentStatus("settled")
+                .paymentMethod("x402_facilitator")
                 .build();
         check(paid.isPaid() && "0xabc123".equals(paid.payer().orElse(null)), "payer must parse");
+        check(paid.paymentStatus().orElse(null) == GuardContext.PaymentStatus.SETTLED, "settled status must parse");
+        check("x402_facilitator".equals(paid.paymentMethod().orElse(null)), "payment method must parse");
         check(GuardPolicy.evaluateRequirePaidX402(paid, paidRule, cfg).isAllowed(), "paid request must pass");
+
+        // Pre-settlement authorized/reserved headers must NOT satisfy RequirePaidX402 (settled-only!)
+        GuardContext authorized = GuardContext.builder()
+                .source(GuardContext.Source.PROXY)
+                .action("allow")
+                .payment("authorized:0xabc123")
+                .paymentStatus("authorized")
+                .paymentMethod("x402_facilitator")
+                .build();
+        check(!authorized.isPaid() && authorized.payer().isEmpty(), "authorized pre-settlement must not count as paid");
+        check(authorized.isPaymentAuthorizedOrSettled(), "authorized must satisfy isPaymentAuthorizedOrSettled");
+        check(authorized.paymentStatus().orElse(null) == GuardContext.PaymentStatus.AUTHORIZED, "authorized status");
+        check(!GuardPolicy.evaluateRequirePaidX402(authorized, paidRule, cfg).isAllowed(),
+                "RequirePaidX402 must reject pre-settlement authorized header");
+
+        GuardContext reserved = GuardContext.builder()
+                .source(GuardContext.Source.PROXY)
+                .action("allow")
+                .payment("reserved:ck:sess1")
+                .paymentStatus("reserved")
+                .paymentMethod("prepaid_credits")
+                .build();
+        check(!reserved.isPaid(), "reserved prepaid credit must not count as settled paid");
+        check(reserved.isPaymentAuthorizedOrSettled(), "reserved must satisfy isPaymentAuthorizedOrSettled");
     }
 
     public static void testRequireHumanPolicyStrictChecks() {

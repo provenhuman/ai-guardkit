@@ -18,6 +18,8 @@ public final class GuardHeaders {
     public static final String PROTO = "X-Guard-Proto";
     public static final String AGENT = "X-Guard-Agent";
     public static final String PAYMENT = "X-Guard-Payment";
+    public static final String PAYMENT_STATUS = "X-Guard-Payment-Status";
+    public static final String PAYMENT_METHOD = "X-Guard-Payment-Method";
     public static final String PURPOSE = "X-Guard-Purpose";
     public static final String UNKNOWNS = "X-Guard-Unknowns";
     public static final String SHADOW = "X-Guard-Shadow";

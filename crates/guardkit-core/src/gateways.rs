@@ -190,6 +190,168 @@ impl GuardCore {
         out
     }
 
+    /// Read-only MCP policy check using the request's immutable config snapshot (does NOT increment
+    /// execution quota or `mcp_calls_allowed` until `commit_mcp_execution_with_cfg` runs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_mcp_request_with_cfg(
+        &self,
+        cfg: &Config,
+        path: &str,
+        body: &[u8],
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+        mcp_method_hdr: Option<&str>,
+        mcp_name_hdr: Option<&str>,
+        protocol_version_hdr: Option<&str>,
+    ) -> mcp::McpRequestOutcome {
+        let out = self.lock_mcp().check_request_with_version(
+            &cfg.mcp,
+            body,
+            sid,
+            client_ip,
+            verified_agent,
+            mcp_method_hdr,
+            mcp_name_hdr,
+            protocol_version_hdr,
+        );
+        if let mcp::McpRequestOutcome::Block {
+            ref tool_name,
+            reason,
+            ..
+        } = out
+        {
+            self.lock().stats.mcp_calls_blocked += 1;
+            self.enqueue_audit(
+                "mcp_policy",
+                sid,
+                "POST",
+                path,
+                100,
+                "block",
+                vec![reason.to_string()],
+                verified_agent.map(str::to_string),
+                tool_name.clone().or_else(|| Some(reason.to_string())),
+            );
+        }
+        out
+    }
+
+    /// Atomically consume 1 unit of MCP `tools/call` execution quota and record execution admission
+    /// (called ONLY after OAuth 2.1, per-tool scopes, and paywall authorization succeed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_mcp_execution_with_cfg(
+        &self,
+        cfg: &Config,
+        path: &str,
+        tool_name: Option<&str>,
+        sid: &str,
+        client_ip: Option<&str>,
+        verified_agent: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let res = self
+            .lock_mcp()
+            .commit_call_execution(&cfg.mcp, sid, client_ip, verified_agent);
+        match res {
+            Ok(()) => {
+                self.lock().stats.mcp_calls_allowed += 1;
+                self.enqueue_audit(
+                    "mcp_execution",
+                    sid,
+                    "POST",
+                    path,
+                    0,
+                    "allow",
+                    Vec::new(),
+                    verified_agent.map(str::to_string),
+                    tool_name.map(str::to_string),
+                );
+                Ok(())
+            }
+            Err(reason) => {
+                self.lock().stats.mcp_calls_blocked += 1;
+                self.enqueue_audit(
+                    "mcp_policy",
+                    sid,
+                    "POST",
+                    path,
+                    100,
+                    "block",
+                    vec![reason.to_string()],
+                    verified_agent.map(str::to_string),
+                    tool_name.map(str::to_string).or_else(|| Some(reason.to_string())),
+                );
+                Err(reason)
+            }
+        }
+    }
+
+    /// Inspect an outbound MCP `tools/list` response (JSON) with full catalog context & pagination cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_mcp_tools_list_ctx(
+        &self,
+        cfg: &Config,
+        ctx: &mcp::McpCatalogContext,
+        sid: &str,
+        request_cursor: Option<&str>,
+        body: &[u8],
+    ) -> mcp::McpResponseOutcome {
+        let out = self.lock_mcp().inspect_tools_list_response_with_context(
+            &cfg.mcp,
+            ctx,
+            sid,
+            request_cursor,
+            body,
+        );
+        self.record_mcp_response_outcome(&ctx.route, sid, &out);
+        out
+    }
+
+    /// Inspect an outbound MCP `tools/list` SSE response with full catalog context & pagination cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_mcp_tools_list_sse_ctx(
+        &self,
+        cfg: &Config,
+        ctx: &mcp::McpCatalogContext,
+        sid: &str,
+        request_cursor: Option<&str>,
+        sse_body: &[u8],
+    ) -> mcp::McpResponseOutcome {
+        let out = self.lock_mcp().inspect_tools_list_sse_with_context(
+            &cfg.mcp,
+            ctx,
+            sid,
+            request_cursor,
+            sse_body,
+        );
+        self.record_mcp_response_outcome(&ctx.route, sid, &out);
+        out
+    }
+
+    /// Inspect an outbound MCP `tools/list` response (JSON) using the request's config snapshot.
+    pub fn inspect_mcp_tools_list_with_cfg(
+        &self,
+        cfg: &Config,
+        path: &str,
+        body: &[u8],
+        sid: &str,
+    ) -> mcp::McpResponseOutcome {
+        let ctx = mcp::McpCatalogContext::from_parts(path, None, None);
+        self.inspect_mcp_tools_list_ctx(cfg, &ctx, sid, None, body)
+    }
+
+    /// Inspect an outbound MCP `tools/list` SSE response using the request's config snapshot.
+    pub fn inspect_mcp_tools_list_sse_with_cfg(
+        &self,
+        cfg: &Config,
+        path: &str,
+        sse_body: &[u8],
+        sid: &str,
+    ) -> mcp::McpResponseOutcome {
+        let ctx = mcp::McpCatalogContext::from_parts(path, None, None);
+        self.inspect_mcp_tools_list_sse_ctx(cfg, &ctx, sid, None, sse_body)
+    }
+
     /// Inspect an outbound MCP `tools/list` response (JSON) for Tool Poisoning & atomic scoped rug-pulls.
     pub fn inspect_mcp_tools_list(
         &self,
@@ -198,11 +360,7 @@ impl GuardCore {
         sid: &str,
     ) -> mcp::McpResponseOutcome {
         let cfg = self.config();
-        let out = self
-            .lock_mcp()
-            .inspect_tools_list_response_scoped(&cfg.mcp, path, body);
-        self.record_mcp_response_outcome(path, sid, &out);
-        out
+        self.inspect_mcp_tools_list_with_cfg(&cfg, path, body, sid)
     }
 
     /// Inspect an outbound MCP `tools/list` Streamable HTTP SSE (`text/event-stream`) response.
@@ -213,11 +371,7 @@ impl GuardCore {
         sid: &str,
     ) -> mcp::McpResponseOutcome {
         let cfg = self.config();
-        let out = self
-            .lock_mcp()
-            .inspect_tools_list_sse_scoped(&cfg.mcp, path, sse_body);
-        self.record_mcp_response_outcome(path, sid, &out);
-        out
+        self.inspect_mcp_tools_list_sse_with_cfg(&cfg, path, sse_body, sid)
     }
 
     fn record_mcp_response_outcome(
@@ -348,7 +502,38 @@ impl GuardCore {
         outcome
     }
 
-    /// Record a successful external x402 facilitator settlement (e.g. Base/Solana USDC).
+    /// Record a confirmed paywall settlement with explicit payment method (`x402_facilitator`,
+    /// `prepaid_credits`, `signed_receipt`) in metrics & tamper-evident audit chain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_paywall_settlement(
+        &self,
+        path: &str,
+        method: &str,
+        sid: &str,
+        payer: &str,
+        payment_method: &'static str,
+        tx_hash: Option<&str>,
+    ) {
+        self.mark_billing_dirty();
+        self.lock().stats.paywall_paid += 1;
+        let detail = match tx_hash {
+            Some(t) => format!("method:{payment_method}|tx:{t}"),
+            None => format!("method:{payment_method}"),
+        };
+        self.enqueue_audit(
+            "paywall_settled",
+            sid,
+            method,
+            path,
+            0,
+            "allow",
+            vec![payment_method.to_string(), "settled".to_string()],
+            Some(format!("settled:{payer}")),
+            Some(detail),
+        );
+    }
+
+    /// Record a successful external x402 facilitator settlement (compatibility wrapper).
     pub fn record_external_paywall_settlement(
         &self,
         path: &str,
@@ -357,19 +542,7 @@ impl GuardCore {
         payer: &str,
         tx_hash: Option<&str>,
     ) {
-        self.mark_billing_dirty();
-        self.lock().stats.paywall_paid += 1;
-        self.enqueue_audit(
-            "paywall",
-            sid,
-            method,
-            path,
-            0,
-            "allow",
-            vec!["x402_facilitator".to_string()],
-            Some(payer.to_string()),
-            tx_hash.map(|t| format!("tx:{t}")),
-        );
+        self.record_paywall_settlement(path, method, sid, payer, "x402_facilitator", tx_hash);
     }
 
     /// Verify RFC 9421 Web Bot Auth headers, updating metrics and tamper-evident audit log.

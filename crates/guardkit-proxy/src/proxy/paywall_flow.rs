@@ -1,51 +1,111 @@
 //! Unified HTTP 402 / x402 v2 paywall evaluation shared across Web Bot Auth, AI purpose
 //! policies, MCP `tools/call`, and risk-score paywall triggers.
 //!
-//! Splits payment into two phases:
-//! 1. `authorize_paywall`: checks free paths, peeks prepaid credits (without deducting), or
-//!    runs external facilitator `POST /verify` (without settling).
-//! 2. `finalize_authorized_paywall`: deducts 1 prepaid credit or runs external `POST /settle`,
-//!    locking anti-replay claims permanently on uncertain `/settle` failures so retries cannot
-//!    double-settle.
+//! Splits payment into two phases with RAII drop-safety:
+//! 1. `authorize_paywall`: checks free paths, atomically reserves 1 prepaid credit (preventing
+//!    parallel double-execution), reserves a local HMAC receipt without permanently consuming it,
+//!    or runs external facilitator `POST /verify` (without settling).
+//! 2. `finalize_authorized_paywall`: commits the reservation or dispatches external `POST /settle`,
+//!    persisting `pending` / `uncertain` / `settled` records in the durable settlement journal so
+//!    retries and process restarts never cause double execution or double settlement.
 
 use std::collections::HashMap;
 
+use guardkit_core::paywall::{
+    decimal_to_atomic_units, external_claim_key, PaymentStatus, ReservedLocalReceipt,
+    SettlementJournalEntry, SettlementJournalStatus,
+};
+use guardkit_core::{now_s, GuardCore};
 use hyper::{header, Response, StatusCode};
 
-use super::{full_body, Handler, ProxyBody};
-use crate::x402::{FacilitatorError, VerifiedExternalPayment};
+use super::{full_body, plain_response, Handler, ProxyBody};
+use crate::x402::{FacilitatorError, ReconcileOutcome, VerifiedExternalPayment};
 
 pub(crate) enum PaywallDecision {
     Allow {
         payer: Option<String>,
+        payment_method: Option<&'static str>,
         payment_response_b64: Option<String>,
     },
     Challenge(Response<ProxyBody>),
 }
 
-pub(crate) enum AuthorizedPayment {
+/// Drop-safe payment authorization handle: if an async task is cancelled/dropped before
+/// `finalize_authorized_paywall` or `abort_authorized_paywall`, any in-flight prepaid credit
+/// reservation, local receipt nonce, or `/verify`-only claim is automatically released.
+pub(crate) struct AuthorizedPayment {
+    core: GuardCore,
+    inner: AuthorizedPaymentInner,
+    disarmed: bool,
+}
+
+enum AuthorizedPaymentInner {
     Free,
-    PrepaidPending {
+    PrepaidReserved {
         payer: String,
     },
-    LocalReceipt {
-        payer: String,
-        payment_response_b64: String,
+    LocalReceiptReserved {
+        receipt: ReservedLocalReceipt,
     },
     ExternalPending {
         claim_key: String,
-        verified: VerifiedExternalPayment,
+        verified: Box<VerifiedExternalPayment>,
         amount_decimal: String,
+        intent_hash: String,
     },
 }
 
-impl AuthorizedPayment {
-    pub(crate) fn payer_hint(&self) -> Option<&str> {
-        match self {
-            Self::Free => None,
-            Self::PrepaidPending { payer } | Self::LocalReceipt { payer, .. } => Some(payer.as_str()),
-            Self::ExternalPending { verified, .. } => verified.payer_hint.as_deref(),
+impl Drop for AuthorizedPayment {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
         }
+        match &self.inner {
+            AuthorizedPaymentInner::Free => {}
+            AuthorizedPaymentInner::PrepaidReserved { payer } => {
+                self.core.lock_paywall().refund_prepaid_reservation(payer);
+            }
+            AuthorizedPaymentInner::LocalReceiptReserved { receipt } => {
+                self.core.lock_paywall().release_local_receipt(receipt);
+            }
+            AuthorizedPaymentInner::ExternalPending { claim_key, .. } => {
+                self.core.lock_paywall().release_external_payment(claim_key);
+            }
+        }
+    }
+}
+
+impl AuthorizedPayment {
+    /// Upstream `X-Guard-Payment` value reflecting pre-settlement state honestly
+    /// (`reserved:<payer>` or `authorized:<payer>`, NEVER `paid:<payer>` before settlement!).
+    pub(crate) fn upstream_payment_header(&self) -> Option<(String, PaymentStatus, &'static str)> {
+        match &self.inner {
+            AuthorizedPaymentInner::Free => None,
+            AuthorizedPaymentInner::PrepaidReserved { payer } => Some((
+                format!("reserved:{payer}"),
+                PaymentStatus::Reserved,
+                "prepaid_credits",
+            )),
+            AuthorizedPaymentInner::LocalReceiptReserved { receipt } => Some((
+                format!("authorized:{}", receipt.payer),
+                PaymentStatus::Authorized,
+                "signed_receipt",
+            )),
+            AuthorizedPaymentInner::ExternalPending { verified, .. } => {
+                let p = verified.payer_hint.as_deref().unwrap_or("x402-payer");
+                Some((
+                    format!("authorized:{p}"),
+                    PaymentStatus::Authorized,
+                    "x402_facilitator",
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn abort(mut self) {
+        // Let Drop release the reservation/claim cleanly
+        self.disarmed = false;
+        drop(self);
     }
 }
 
@@ -54,7 +114,153 @@ pub(crate) enum AuthorizePaywallOutcome {
     Challenge(Response<ProxyBody>),
 }
 
-/// Phase 1: Authorize payment without deducting prepaid credits or dispatching `/settle`.
+/// Outcome of inspecting an existing durable `settlement_journal` entry before running upstream.
+pub(crate) enum JournalReplayOutcome {
+    /// No prior journal record exists for this signature; proceed normally.
+    Proceed,
+    /// Pending settlement was reconciled and confirmed — return cached result / response immediately!
+    ConfirmedCached {
+        payer: String,
+        payment_response_b64: String,
+        cached_body: Option<String>,
+        cached_content_type: Option<String>,
+    },
+    /// Return an immediate HTTP response (`202 Pending`, `402 Replay`, `402 Rejected`, etc.).
+    Immediate(Response<ProxyBody>),
+}
+
+/// Finalization result for an authorized payment after execution succeeds.
+pub(crate) enum FinalizePaywallOutcome {
+    Settled {
+        payer: Option<String>,
+        method: Option<&'static str>,
+        payment_response_b64: Option<String>,
+    },
+    /// Facilitator returned `settlement_pending` — caller must persist cached result and return `202`.
+    Pending(Response<ProxyBody>),
+    /// Uncertain post-dispatch `/settle` failure — claim remains locked (`>=24h`), returns `502`.
+    Uncertain(Response<ProxyBody>),
+    /// Explicit rejection before transfer — returns `402`.
+    Rejected(Response<ProxyBody>),
+}
+
+/// Check the durable `settlement_journal` for an existing external `PAYMENT-SIGNATURE` BEFORE
+/// running `/verify` or upstream tool execution.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_settlement_journal_retry(
+    h: &Handler,
+    cfg: &guardkit_core::Config,
+    norm_path: &str,
+    method: &str,
+    headers: &HashMap<String, String>,
+    sid: &str,
+    intent_hash: &str,
+    amount_decimal: &str,
+) -> JournalReplayOutcome {
+    if cfg.paywall.facilitator_url.is_none() {
+        return JournalReplayOutcome::Proceed;
+    }
+    let Some(raw_sig) = guardkit_core::paywall::extract_payment_signature(headers) else {
+        return JournalReplayOutcome::Proceed;
+    };
+    let claim_key = external_claim_key(raw_sig);
+    let Some(entry) = h.core.lock_paywall().get_settlement_journal(&claim_key) else {
+        return JournalReplayOutcome::Proceed;
+    };
+
+    // Never allow re-using a signature for a different operation / MCP tool
+    if entry.intent_hash != intent_hash {
+        h.core
+            .record_paywall_challenged(norm_path, method, sid, None, "payment_replay");
+        return JournalReplayOutcome::Immediate(build_402_response(
+            &cfg.paywall,
+            norm_path,
+            "payment_replay",
+        ));
+    }
+
+    match entry.status {
+        SettlementJournalStatus::Pending => {
+            match crate::x402::reconcile_pending_settlement(
+                &h.buffered_client,
+                &cfg.paywall,
+                norm_path,
+                amount_decimal,
+                &entry,
+            )
+            .await
+            {
+                ReconcileOutcome::Confirmed(s) => {
+                    let now = now_s();
+                    let mut updated = entry.clone();
+                    updated.status = SettlementJournalStatus::Settled;
+                    updated.payer = Some(s.payer.clone());
+                    updated.network = Some(s.network.clone());
+                    updated.transaction = s.transaction.clone();
+                    updated.payment_response_b64 = Some(s.payment_response_b64.clone());
+                    updated.delivered = true;
+                    updated.updated_s = now;
+                    h.core.lock_paywall().upsert_settlement_journal(updated);
+                    h.core.record_paywall_settlement(
+                        norm_path,
+                        method,
+                        sid,
+                        &s.payer,
+                        "x402_facilitator",
+                        s.transaction.as_deref(),
+                    );
+                    let _ = h.core.flush_state_if_configured();
+                    JournalReplayOutcome::ConfirmedCached {
+                        payer: s.payer,
+                        payment_response_b64: s.payment_response_b64,
+                        cached_body: entry.cached_result_body,
+                        cached_content_type: entry.cached_result_content_type,
+                    }
+                }
+                ReconcileOutcome::StillPending => {
+                    JournalReplayOutcome::Immediate(build_pending_settlement_response(
+                        norm_path,
+                        entry.transaction.as_deref(),
+                        entry.network.as_deref(),
+                    ))
+                }
+                ReconcileOutcome::Rejected => {
+                    let mut updated = entry;
+                    updated.status = SettlementJournalStatus::Rejected;
+                    updated.updated_s = now_s();
+                    h.core.lock_paywall().upsert_settlement_journal(updated);
+                    let _ = h.core.flush_state_if_configured();
+                    h.core.record_paywall_challenged(
+                        norm_path,
+                        method,
+                        sid,
+                        None,
+                        "facilitator_settlement_failed",
+                    );
+                    JournalReplayOutcome::Immediate(build_402_response(
+                        &cfg.paywall,
+                        norm_path,
+                        "facilitator_settlement_failed",
+                    ))
+                }
+            }
+        }
+        SettlementJournalStatus::Uncertain | SettlementJournalStatus::Settled => {
+            h.core
+                .record_paywall_challenged(norm_path, method, sid, None, "payment_replay");
+            JournalReplayOutcome::Immediate(build_402_response(
+                &cfg.paywall,
+                norm_path,
+                "payment_replay",
+            ))
+        }
+        SettlementJournalStatus::Rejected => JournalReplayOutcome::Proceed,
+    }
+}
+
+/// Phase 1: Authorize payment atomically (reserves 1 prepaid credit, reserves local HMAC nonce,
+/// or verifies external x402 payment via `/verify` WITHOUT settling).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_paywall(
     h: &Handler,
     cfg: &guardkit_core::Config,
@@ -63,15 +269,24 @@ pub(crate) async fn authorize_paywall(
     headers: &HashMap<String, String>,
     sid: &str,
     verified_wba_operator: Option<&str>,
+    intent_hash: &str,
 ) -> AuthorizePaywallOutcome {
-    // 1) Free paths & prepaid credits (peek only, no deduction yet)
+    // 1) Free paths & atomic prepaid credit reservation (prevents concurrent double-execution!)
     {
-        let pw = h.core.lock_paywall();
+        let mut pw = h.core.lock_paywall();
         if pw.is_path_free(&cfg.paywall, norm_path) {
-            return AuthorizePaywallOutcome::Authorized(AuthorizedPayment::Free);
+            return AuthorizePaywallOutcome::Authorized(AuthorizedPayment {
+                core: h.core.clone(),
+                inner: AuthorizedPaymentInner::Free,
+                disarmed: true,
+            });
         }
-        if let Some(payer) = pw.peek_prepaid_payer(verified_wba_operator, Some(sid)) {
-            return AuthorizePaywallOutcome::Authorized(AuthorizedPayment::PrepaidPending { payer });
+        if let Some(payer) = pw.reserve_prepaid_credit(verified_wba_operator, Some(sid)) {
+            return AuthorizePaywallOutcome::Authorized(AuthorizedPayment {
+                core: h.core.clone(),
+                inner: AuthorizedPaymentInner::PrepaidReserved { payer },
+                disarmed: false,
+            });
         }
     }
 
@@ -103,41 +318,34 @@ pub(crate) async fn authorize_paywall(
             .await
             {
                 Ok(verified) => {
-                    return AuthorizePaywallOutcome::Authorized(
-                        AuthorizedPayment::ExternalPending {
+                    return AuthorizePaywallOutcome::Authorized(AuthorizedPayment {
+                        core: h.core.clone(),
+                        inner: AuthorizedPaymentInner::ExternalPending {
                             claim_key,
-                            verified,
+                            verified: Box::new(verified),
                             amount_decimal: cfg.paywall.price_usd.clone(),
+                            intent_hash: intent_hash.to_string(),
                         },
-                    );
+                        disarmed: false,
+                    });
                 }
                 Err(fac_err) => {
                     // /settle was never dispatched -> safe to release replay claim
                     h.core.lock_paywall().release_external_payment(&claim_key);
 
-                    // Fallback: allow self-hosted HMAC receipt if a local admin issued one
-                    if let guardkit_core::paywall::PaywallOutcome::Paid {
-                        payer,
-                        payment_response_b64,
-                        ..
-                    } = h
+                    // Fallback: allow self-hosted base64url HMAC receipt if a local admin issued one
+                    if let Ok(reserved) = h
                         .core
                         .lock_paywall()
-                        .check_payment_with_sid(&cfg.paywall, norm_path, headers, None, None)
+                        .reserve_local_receipt(&cfg.paywall, norm_path, headers)
                     {
-                        h.core.record_external_paywall_settlement(
-                            norm_path,
-                            method,
-                            sid,
-                            &payer,
-                            Some("signed_receipt"),
-                        );
-                        return AuthorizePaywallOutcome::Authorized(
-                            AuthorizedPayment::LocalReceipt {
-                                payer,
-                                payment_response_b64,
+                        return AuthorizePaywallOutcome::Authorized(AuthorizedPayment {
+                            core: h.core.clone(),
+                            inner: AuthorizedPaymentInner::LocalReceiptReserved {
+                                receipt: reserved,
                             },
-                        );
+                            disarmed: false,
+                        });
                     }
                     let reason = fac_err.as_reason();
                     h.core.record_paywall_challenged(
@@ -157,31 +365,33 @@ pub(crate) async fn authorize_paywall(
         }
     }
 
-    // 3) Self-hosted HMAC receipt / missing header path
+    // 3) Self-hosted HMAC receipt reservation / missing header path
     match h
         .core
-        .check_paywall(norm_path, method, headers, sid, verified_wba_operator)
+        .lock_paywall()
+        .reserve_local_receipt(&cfg.paywall, norm_path, headers)
     {
-        guardkit_core::paywall::PaywallOutcome::Free => {
-            AuthorizePaywallOutcome::Authorized(AuthorizedPayment::Free)
-        }
-        guardkit_core::paywall::PaywallOutcome::Paid {
-            payer,
-            payment_response_b64,
-            ..
-        } => AuthorizePaywallOutcome::Authorized(AuthorizedPayment::LocalReceipt {
-            payer,
-            payment_response_b64,
+        Ok(reserved) => AuthorizePaywallOutcome::Authorized(AuthorizedPayment {
+            core: h.core.clone(),
+            inner: AuthorizedPaymentInner::LocalReceiptReserved { receipt: reserved },
+            disarmed: false,
         }),
-        guardkit_core::paywall::PaywallOutcome::Required { reason } => {
+        Err(reason) => {
+            h.core.record_paywall_challenged(
+                norm_path,
+                method,
+                sid,
+                verified_wba_operator,
+                reason,
+            );
             AuthorizePaywallOutcome::Challenge(build_402_response(&cfg.paywall, norm_path, reason))
         }
     }
 }
 
-/// Phase 2: Finalize an authorized payment (deduct prepaid credit or dispatch `POST /settle`).
-/// On `FacilitatorError::SettleUncertain`, locks the replay claim permanently (`>= 24h`) and
-/// returns `502 Bad Gateway` so retries cannot trigger double settlement.
+/// Phase 2: Finalize an authorized payment after execution succeeds.
+/// `cached_result` optionally stores the confirmed upstream response body + content-type so
+/// `settlement_pending` retries can deliver the result once confirmed without re-running upstream.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_authorized_paywall(
     h: &Handler,
@@ -190,113 +400,232 @@ pub(crate) async fn finalize_authorized_paywall(
     method: &str,
     sid: &str,
     verified_wba_operator: Option<&str>,
-    auth: AuthorizedPayment,
-) -> Result<(Option<String>, Option<String>), Response<ProxyBody>> {
-    match auth {
-        AuthorizedPayment::Free => Ok((None, None)),
-        AuthorizedPayment::LocalReceipt {
-            payer,
-            payment_response_b64,
-        } => Ok((Some(payer), Some(payment_response_b64))),
-        AuthorizedPayment::PrepaidPending { payer } => {
+    mut auth: AuthorizedPayment,
+    cached_result: Option<(String, Option<String>)>,
+) -> FinalizePaywallOutcome {
+    auth.disarmed = true;
+    match &auth.inner {
+        AuthorizedPaymentInner::Free => FinalizePaywallOutcome::Settled {
+            payer: None,
+            method: None,
+            payment_response_b64: None,
+        },
+        AuthorizedPaymentInner::PrepaidReserved { payer } => {
             let outcome = h
                 .core
                 .lock_paywall()
-                .consume_prepaid_credit(&cfg.paywall, &payer, norm_path);
+                .commit_prepaid_reservation(&cfg.paywall, payer, norm_path);
             match outcome {
-                Some(guardkit_core::paywall::PaywallOutcome::Paid {
+                guardkit_core::paywall::PaywallOutcome::Paid {
                     payer,
+                    settled_via,
                     payment_response_b64,
-                    ..
-                }) => {
-                    h.core.record_external_paywall_settlement(
+                } => {
+                    h.core.record_paywall_settlement(
                         norm_path,
                         method,
                         sid,
                         &payer,
-                        Some("prepaid_credits"),
+                        settled_via,
+                        None,
                     );
-                    Ok((Some(payer), Some(payment_response_b64)))
+                    FinalizePaywallOutcome::Settled {
+                        payer: Some(payer),
+                        method: Some(settled_via),
+                        payment_response_b64: Some(payment_response_b64),
+                    }
                 }
-                _ => {
+                _ => FinalizePaywallOutcome::Rejected(build_402_response(
+                    &cfg.paywall,
+                    norm_path,
+                    "payment_required",
+                )),
+            }
+        }
+        AuthorizedPaymentInner::LocalReceiptReserved { receipt } => {
+            let outcome = h
+                .core
+                .lock_paywall()
+                .commit_local_receipt(&cfg.paywall, norm_path, receipt);
+            match outcome {
+                guardkit_core::paywall::PaywallOutcome::Paid {
+                    payer,
+                    settled_via,
+                    payment_response_b64,
+                } => {
+                    h.core.record_paywall_settlement(
+                        norm_path,
+                        method,
+                        sid,
+                        &payer,
+                        settled_via,
+                        Some(&receipt.nonce),
+                    );
+                    FinalizePaywallOutcome::Settled {
+                        payer: Some(payer),
+                        method: Some(settled_via),
+                        payment_response_b64: Some(payment_response_b64),
+                    }
+                }
+                _ => FinalizePaywallOutcome::Rejected(build_402_response(
+                    &cfg.paywall,
+                    norm_path,
+                    "payment_required",
+                )),
+            }
+        }
+        AuthorizedPaymentInner::ExternalPending {
+            claim_key,
+            verified,
+            amount_decimal,
+            intent_hash,
+        } => {
+            let amount_atomic =
+                decimal_to_atomic_units(amount_decimal, cfg.paywall.asset_decimals)
+                    .unwrap_or_else(|_| amount_decimal.clone());
+            match crate::x402::settle_payment(
+                &h.buffered_client,
+                &cfg.paywall,
+                norm_path,
+                amount_decimal,
+                verified,
+            )
+            .await
+            {
+                Ok(s) => {
+                    let now = now_s();
+                    h.core
+                        .lock_paywall()
+                        .upsert_settlement_journal(SettlementJournalEntry {
+                            claim_key: claim_key.clone(),
+                            status: SettlementJournalStatus::Settled,
+                            intent_hash: intent_hash.clone(),
+                            resource: norm_path.to_string(),
+                            amount_atomic,
+                            payer: Some(s.payer.clone()),
+                            network: Some(s.network.clone()),
+                            transaction: s.transaction.clone(),
+                            payment_response_b64: Some(s.payment_response_b64.clone()),
+                            cached_result_body: None,
+                            cached_result_content_type: None,
+                            topup_sid: None,
+                            topup_credits: None,
+                            delivered: true,
+                            created_s: now,
+                            updated_s: now,
+                            expires_s: now.saturating_add(86_400),
+                        });
+                    h.core.record_paywall_settlement(
+                        norm_path,
+                        method,
+                        sid,
+                        &s.payer,
+                        "x402_facilitator",
+                        s.transaction.as_deref(),
+                    );
+                    let _ = h.core.flush_state_if_configured();
+                    FinalizePaywallOutcome::Settled {
+                        payer: Some(s.payer),
+                        method: Some("x402_facilitator"),
+                        payment_response_b64: Some(s.payment_response_b64),
+                    }
+                }
+                Err(FacilitatorError::SettlePending {
+                    transaction,
+                    network,
+                    payer,
+                }) => {
+                    let now = now_s();
+                    let (cached_body, cached_ct) = match cached_result {
+                        Some((b, ct)) => (Some(b), ct),
+                        None => (None, None),
+                    };
+                    h.core
+                        .lock_paywall()
+                        .upsert_settlement_journal(SettlementJournalEntry {
+                            claim_key: claim_key.clone(),
+                            status: SettlementJournalStatus::Pending,
+                            intent_hash: intent_hash.clone(),
+                            resource: norm_path.to_string(),
+                            amount_atomic,
+                            payer,
+                            network: network.clone(),
+                            transaction: transaction.clone(),
+                            payment_response_b64: None,
+                            cached_result_body: cached_body,
+                            cached_result_content_type: cached_ct,
+                            topup_sid: None,
+                            topup_credits: None,
+                            delivered: false,
+                            created_s: now,
+                            updated_s: now,
+                            expires_s: now.saturating_add(86_400),
+                        });
+                    let _ = h.core.flush_state_if_configured();
+                    FinalizePaywallOutcome::Pending(build_pending_settlement_response(
+                        norm_path,
+                        transaction.as_deref(),
+                        network.as_deref(),
+                    ))
+                }
+                Err(FacilitatorError::SettleUncertain) => {
+                    let now = now_s();
+                    h.core
+                        .lock_paywall()
+                        .upsert_settlement_journal(SettlementJournalEntry {
+                            claim_key: claim_key.clone(),
+                            status: SettlementJournalStatus::Uncertain,
+                            intent_hash: intent_hash.clone(),
+                            resource: norm_path.to_string(),
+                            amount_atomic,
+                            payer: verified.payer_hint.clone(),
+                            network: None,
+                            transaction: None,
+                            payment_response_b64: None,
+                            cached_result_body: None,
+                            cached_result_content_type: None,
+                            topup_sid: None,
+                            topup_credits: None,
+                            delivered: false,
+                            created_s: now,
+                            updated_s: now,
+                            expires_s: now.saturating_add(86_400),
+                        });
                     h.core.record_paywall_challenged(
                         norm_path,
                         method,
                         sid,
                         verified_wba_operator,
-                        "payment_required",
+                        "facilitator_settle_uncertain",
                     );
-                    Err(build_402_response(
+                    let _ = h.core.flush_state_if_configured();
+                    FinalizePaywallOutcome::Uncertain(build_uncertain_settlement_response(
+                        norm_path,
+                    ))
+                }
+                Err(fac_err) => {
+                    let reason = fac_err.as_reason();
+                    h.core.lock_paywall().release_external_payment(claim_key);
+                    h.core.record_paywall_challenged(
+                        norm_path,
+                        method,
+                        sid,
+                        verified_wba_operator,
+                        reason,
+                    );
+                    FinalizePaywallOutcome::Rejected(build_402_response(
                         &cfg.paywall,
                         norm_path,
-                        "payment_required",
+                        reason,
                     ))
                 }
             }
         }
-        AuthorizedPayment::ExternalPending {
-            claim_key,
-            verified,
-            amount_decimal,
-        } => match crate::x402::settle_payment(
-            &h.buffered_client,
-            &cfg.paywall,
-            norm_path,
-            &amount_decimal,
-            &verified,
-        )
-        .await
-        {
-            Ok(s) => {
-                h.core.record_external_paywall_settlement(
-                    norm_path,
-                    method,
-                    sid,
-                    &s.payer,
-                    s.transaction.as_deref(),
-                );
-                Ok((Some(s.payer), Some(s.payment_response_b64)))
-            }
-            Err(fac_err) => {
-                let reason = fac_err.as_reason();
-                if fac_err == FacilitatorError::SettleUncertain {
-                    // NEVER release claim after uncertain /settle!
-                    h.core
-                        .lock_paywall()
-                        .mark_external_payment_uncertain(&claim_key, 86_400);
-                    h.core.record_paywall_challenged(
-                        norm_path,
-                        method,
-                        sid,
-                        verified_wba_operator,
-                        reason,
-                    );
-                    Err(build_uncertain_settlement_response(norm_path))
-                } else {
-                    h.core.lock_paywall().release_external_payment(&claim_key);
-                    h.core.record_paywall_challenged(
-                        norm_path,
-                        method,
-                        sid,
-                        verified_wba_operator,
-                        reason,
-                    );
-                    Err(build_402_response(&cfg.paywall, norm_path, reason))
-                }
-            }
-        },
     }
 }
 
-/// Abort a verified-but-unsettled payment when upstream execution fails before `/settle`.
-pub(crate) fn abort_authorized_paywall(h: &Handler, auth: AuthorizedPayment) {
-    if let AuthorizedPayment::ExternalPending { claim_key, .. } = auth {
-        h.core.lock_paywall().release_external_payment(&claim_key);
-    }
-}
-
-/// Single-step paywall evaluation for standard HTTP routes (runs `authorize_paywall` +
-/// `finalize_authorized_paywall` with uncertain-settle claim locking).
+/// Single-step paywall evaluation for standard HTTP routes (runs journal check + `authorize_paywall`
+/// + `finalize_authorized_paywall` with pending/uncertain journal persistence).
 pub(crate) async fn evaluate_paywall(
     h: &Handler,
     cfg: &guardkit_core::Config,
@@ -306,7 +635,46 @@ pub(crate) async fn evaluate_paywall(
     sid: &str,
     verified_wba_operator: Option<&str>,
 ) -> PaywallDecision {
-    match authorize_paywall(h, cfg, norm_path, method, headers, sid, verified_wba_operator).await {
+    let intent_hash = guardkit_core::paywall::compute_intent_hash(method, norm_path, b"");
+    match check_settlement_journal_retry(
+        h,
+        cfg,
+        norm_path,
+        method,
+        headers,
+        sid,
+        &intent_hash,
+        &cfg.paywall.price_usd,
+    )
+    .await
+    {
+        JournalReplayOutcome::Proceed => {}
+        JournalReplayOutcome::ConfirmedCached {
+            payer,
+            payment_response_b64,
+            ..
+        } => {
+            return PaywallDecision::Allow {
+                payer: Some(payer),
+                payment_method: Some("x402_facilitator"),
+                payment_response_b64: Some(payment_response_b64),
+            };
+        }
+        JournalReplayOutcome::Immediate(r) => return PaywallDecision::Challenge(r),
+    }
+
+    match authorize_paywall(
+        h,
+        cfg,
+        norm_path,
+        method,
+        headers,
+        sid,
+        verified_wba_operator,
+        &intent_hash,
+    )
+    .await
+    {
         AuthorizePaywallOutcome::Challenge(r) => PaywallDecision::Challenge(r),
         AuthorizePaywallOutcome::Authorized(auth) => {
             match finalize_authorized_paywall(
@@ -317,14 +685,22 @@ pub(crate) async fn evaluate_paywall(
                 sid,
                 verified_wba_operator,
                 auth,
+                None,
             )
             .await
             {
-                Ok((payer, payment_response_b64)) => PaywallDecision::Allow {
+                FinalizePaywallOutcome::Settled {
                     payer,
+                    method: pm,
+                    payment_response_b64,
+                } => PaywallDecision::Allow {
+                    payer,
+                    payment_method: pm,
                     payment_response_b64,
                 },
-                Err(r) => PaywallDecision::Challenge(r),
+                FinalizePaywallOutcome::Pending(r)
+                | FinalizePaywallOutcome::Uncertain(r)
+                | FinalizePaywallOutcome::Rejected(r) => PaywallDecision::Challenge(r),
             }
         }
     }
@@ -335,19 +711,57 @@ pub(crate) fn build_402_response(
     norm_path: &str,
     reason: &str,
 ) -> Response<ProxyBody> {
-    let ch = guardkit_core::paywall::build_challenge(cfg, norm_path, reason);
+    let Ok(ch) = guardkit_core::paywall::try_build_challenge(cfg, norm_path, reason) else {
+        return Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("x-guard-reason", "invalid_paywall_config")
+            .header("x-guard-payment-status", PaymentStatus::Rejected.as_str())
+            .body(full_body(
+                r#"{"error":"invalid_paywall_config","message":"Paywall price or asset configuration is invalid"}"#,
+            ))
+            .unwrap();
+    };
     Response::builder()
         .status(StatusCode::PAYMENT_REQUIRED)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
         .header("payment-required", ch.payment_required_b64)
         .header("crawler-price", ch.crawler_price)
+        .header("x-guard-payment-status", PaymentStatus::Required.as_str())
         .body(full_body(ch.body_json))
+        .unwrap()
+}
+
+pub(crate) fn build_pending_settlement_response(
+    norm_path: &str,
+    transaction: Option<&str>,
+    network: Option<&str>,
+) -> Response<ProxyBody> {
+    let body = serde_json::json!({
+        "status": "pending",
+        "error": "settlement_pending",
+        "resource": norm_path,
+        "transaction": transaction,
+        "network": network,
+        "retryable": true,
+        "message": "Facilitator settlement is pending confirmation; retry the identical request with the same PAYMENT-SIGNATURE to retrieve the result without re-executing or double-settling.",
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::ACCEPTED)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-guard-reason", "settlement_pending")
+        .header("x-guard-payment-status", PaymentStatus::Pending.as_str())
+        .body(full_body(body))
         .unwrap()
 }
 
 pub(crate) fn build_uncertain_settlement_response(norm_path: &str) -> Response<ProxyBody> {
     let body = serde_json::json!({
+        "status": "pending",
         "error": "facilitator_settle_uncertain",
         "resource": norm_path,
         "message": "Facilitator settlement outcome is uncertain; payment claim remains locked to prevent duplicate settlement.",
@@ -358,6 +772,29 @@ pub(crate) fn build_uncertain_settlement_response(norm_path: &str) -> Response<P
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-guard-reason", "facilitator_settle_uncertain")
+        .header("x-guard-payment-status", PaymentStatus::Pending.as_str())
         .body(full_body(body))
+        .unwrap()
+}
+
+pub(crate) fn build_topup_402_or_500(
+    cfg: &guardkit_core::paywall::PaywallCfg,
+    topup_path: &str,
+    reason: &str,
+) -> Response<ProxyBody> {
+    let Ok(ch) = guardkit_core::paywall::try_build_topup_challenge(cfg, topup_path, reason) else {
+        return plain_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Invalid paywall topup configuration",
+        );
+    };
+    Response::builder()
+        .status(StatusCode::PAYMENT_REQUIRED)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("payment-required", ch.payment_required_b64)
+        .header("crawler-price", ch.crawler_price)
+        .header("x-guard-payment-status", PaymentStatus::Required.as_str())
+        .body(full_body(ch.body_json))
         .unwrap()
 }
