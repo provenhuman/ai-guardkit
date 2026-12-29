@@ -19,7 +19,9 @@ import org.springframework.test.web.servlet.MockMvc;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.is;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -142,6 +144,45 @@ class GuardKitSpringBootTest {
                         .header(GuardHeaders.SCORE, "95")
                         .header(GuardHeaders.SHADOW, "true"))
                 .andExpect(status().isOk());
+    }
+
+    @Test
+    void restoresPreviousMdcOnNestedCompletionAndException() throws Exception {
+        MDC.put("guard.action", "outer-action");
+        MDC.put("unrelated.key", "keep-me");
+        try {
+            mockMvc.perform(get("/api/whoami")
+                            .header(GuardHeaders.ORIGIN_TOKEN, ORIGIN_TOKEN)
+                            .header(GuardHeaders.ACTION, "allow")
+                            .header(GuardHeaders.SCORE, "7"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.mdcAction", is("allow")));
+
+            assertEquals("outer-action", MDC.get("guard.action"));
+            assertEquals("keep-me", MDC.get("unrelated.key"));
+
+            // Also verify restoration when downstream chain throws an exception
+            var cfg = dev.provenhuman.guardkit.GuardConfig.builder()
+                    .originToken(ORIGIN_TOKEN)
+                    .build();
+            var req = new org.springframework.mock.web.MockHttpServletRequest("GET", "/boom");
+            req.addHeader(GuardHeaders.ORIGIN_TOKEN, ORIGIN_TOKEN);
+            req.addHeader(GuardHeaders.ACTION, "warn");
+            req.addHeader(GuardHeaders.SCORE, "25");
+            var res = new org.springframework.mock.web.MockHttpServletResponse();
+            assertThrows(RuntimeException.class, () ->
+                    new GuardKitServletFilter(cfg).doFilter(req, res, (r, s) -> {
+                        assertEquals("warn", MDC.get("guard.action"));
+                        throw new RuntimeException("boom");
+                    }));
+            assertEquals("outer-action", MDC.get("guard.action"));
+            assertEquals("keep-me", MDC.get("unrelated.key"));
+        } finally {
+            MDC.remove("guard.action");
+            MDC.remove("unrelated.key");
+        }
+        assertNull(MDC.get("guard.action"));
+        assertNull(MDC.get("unrelated.key"));
     }
 
     @SpringBootApplication

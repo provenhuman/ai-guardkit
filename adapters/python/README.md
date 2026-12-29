@@ -131,8 +131,13 @@ def editorial():
 | `agent` | `str \| None` | `X-Guard-Agent` |
 | `proto` | `str \| None` | `X-Guard-Proto` |
 | `unknowns` | `tuple[str, ...]` | `X-Guard-Unknowns` |
+| `shadow` | `bool` | `X-Guard-Shadow: true` (honored only when `source == "proxy"`) |
 | `source` | `"proxy" \| "local"` | Verdict origin |
 | `is_verified_agent` | `bool` (property) | `agent.startswith("verified:")` |
+
+### Shadow Mode Behavior
+
+By default, `GuardKitWSGI`, `GuardKitDjangoMiddleware`, and `GuardKitASGI` set `honor_shadow=True`: when `guardkit-proxy` forwards `X-Guard-Shadow: true` alongside `X-Guard-Action: block` (`source == "proxy"`), requests pass through so observe-only rollouts do not unexpectedly return `403`. Pass `honor_shadow=False` to enforce blocks locally regardless of the proxy shadow header. When `trust_proxy=False` (or falling back to `inspect_local`), `X-Guard-Shadow` is ignored (`shadow=False`).
 
 ---
 

@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -66,11 +67,12 @@ public class GuardKitServletFilter extends OncePerRequestFilter {
             return;
         }
 
-        List<String> addedMdcKeys = List.of();
+        Map<String, String> previousMdc = Map.of();
         if (config.populateMdc()) {
             Map<String, String> mdc = ctx.toMdcMap();
-            addedMdcKeys = new ArrayList<>(mdc.keySet());
+            previousMdc = new LinkedHashMap<>(mdc.size());
             for (Map.Entry<String, String> e : mdc.entrySet()) {
+                previousMdc.put(e.getKey(), MDC.get(e.getKey()));
                 MDC.put(e.getKey(), e.getValue());
             }
         }
@@ -78,8 +80,12 @@ public class GuardKitServletFilter extends OncePerRequestFilter {
         try (GuardContextHolder.Scope ignored = GuardContextHolder.openScope(ctx)) {
             filterChain.doFilter(request, response);
         } finally {
-            for (String key : addedMdcKeys) {
-                MDC.remove(key);
+            for (Map.Entry<String, String> prev : previousMdc.entrySet()) {
+                if (prev.getValue() == null) {
+                    MDC.remove(prev.getKey());
+                } else {
+                    MDC.put(prev.getKey(), prev.getValue());
+                }
             }
         }
     }

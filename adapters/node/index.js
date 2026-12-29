@@ -62,6 +62,7 @@ function inspectLocal(headers, method = 'GET') {
     agent: null,
     proto: null,
     unknowns: ['tls_unterminated', 'js_unobserved', 'timing_insufficient'],
+    shadow: false,
     isVerifiedAgent: false,
     source: 'local',
   };
@@ -81,6 +82,7 @@ function parseGuardHeaders(headers, method = 'GET', { trustProxy = true } = {}) 
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      const shadow = String(ciGet(headers, 'x-guard-shadow') || '').trim().toLowerCase() === 'true';
       return {
         score,
         action: String(rawAction).trim().toLowerCase(),
@@ -89,6 +91,7 @@ function parseGuardHeaders(headers, method = 'GET', { trustProxy = true } = {}) 
         agent,
         proto: ciGet(headers, 'x-guard-proto') || null,
         unknowns,
+        shadow,
         isVerifiedAgent: Boolean(agent && String(agent).startsWith('verified:')),
         source: 'proxy',
       };
@@ -97,12 +100,12 @@ function parseGuardHeaders(headers, method = 'GET', { trustProxy = true } = {}) 
   return inspectLocal(headers, method);
 }
 
-function expressMiddleware({ trustProxy = true, blockActions = ['block'] } = {}) {
+function expressMiddleware({ trustProxy = true, blockActions = ['block'], honorShadow = true } = {}) {
   const blocked = new Set(blockActions);
   return function guardkitExpress(req, res, next) {
     const ctx = parseGuardHeaders(req.headers, req.method, { trustProxy });
     req.guardkit = ctx;
-    if (blocked.has(ctx.action)) {
+    if (blocked.has(ctx.action) && !(honorShadow && ctx.source === 'proxy' && ctx.shadow)) {
       res.statusCode = 403;
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
@@ -113,12 +116,12 @@ function expressMiddleware({ trustProxy = true, blockActions = ['block'] } = {})
   };
 }
 
-function fastifyHook({ trustProxy = true, blockActions = ['block'] } = {}) {
+function fastifyHook({ trustProxy = true, blockActions = ['block'], honorShadow = true } = {}) {
   const blocked = new Set(blockActions);
   return async function guardkitFastifyOnRequest(request, reply) {
     const ctx = parseGuardHeaders(request.headers, request.method, { trustProxy });
     request.guardkit = ctx;
-    if (blocked.has(ctx.action)) {
+    if (blocked.has(ctx.action) && !(honorShadow && ctx.source === 'proxy' && ctx.shadow)) {
       reply.code(403).type('text/plain; charset=utf-8').header('Cache-Control', 'no-store').send('Forbidden');
       return reply;
     }

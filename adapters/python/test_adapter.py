@@ -104,6 +104,75 @@ class TestGuardKitPythonAdapters(unittest.TestCase):
         self.assertEqual(events[0]["status"], 200)
         self.assertEqual(events[1]["body"], b"tarpit")
 
+    def test_shadow_mode_parity_and_trust_boundary(self):
+        # 1) Spoofed X-Guard-Shadow with trust_proxy=False stays shadow=False (local fallback)
+        spoof = parse_guard_headers(
+            {"User-Agent": "curl/8.4.0", "X-Guard-Action": "block", "X-Guard-Score": "95", "X-Guard-Shadow": "true"},
+            "GET",
+            trust_proxy=False,
+        )
+        self.assertEqual(spoof.source, "local")
+        self.assertFalse(spoof.shadow)
+
+        ordinary = {"X-Guard-Score": "10", "X-Guard-Action": "allow"}
+        shadow_block = {"X-Guard-Score": "95", "X-Guard-Action": "block", "X-Guard-Shadow": "true"}
+        enforce_block = {"X-Guard-Score": "95", "X-Guard-Action": "block", "X-Guard-Shadow": "false"}
+
+        # WSGI
+        def wsgi_code(hdrs, honor_shadow=True):
+            codes = []
+            def app(env, start):
+                start("200 OK", [])
+                return [b"ok"]
+            env = {"REQUEST_METHOD": "GET"}
+            for k, v in hdrs.items():
+                env["HTTP_" + k.upper().replace("-", "_")] = v
+            GuardKitWSGI(app, honor_shadow=honor_shadow)(env, lambda s, h: codes.append(int(s.split()[0])))
+            return codes[0]
+
+        self.assertEqual(
+            [wsgi_code(ordinary), wsgi_code(shadow_block), wsgi_code(enforce_block), wsgi_code(shadow_block, False)],
+            [200, 200, 403, 403],
+        )
+
+        # Django
+        def dj_code(hdrs, honor_shadow=True):
+            mw = GuardKitDjangoMiddleware(lambda req: (200, "ok"), honor_shadow=honor_shadow)
+            res = mw(SimpleNamespace(method="GET", headers=hdrs))
+            return res[0] if isinstance(res, tuple) else res.status_code
+
+        self.assertEqual(
+            [dj_code(ordinary), dj_code(shadow_block), dj_code(enforce_block), dj_code(shadow_block, False)],
+            [200, 200, 403, 403],
+        )
+
+        # ASGI
+        async def asgi_code(hdrs, honor_shadow=True):
+            codes = []
+            async def send(ev):
+                if ev["type"] == "http.response.start":
+                    codes.append(ev["status"])
+            async def app(scope, receive, send):
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"ok"})
+            scope = {
+                "type": "http",
+                "method": "GET",
+                "headers": [(k.lower().encode(), v.encode()) for k, v in hdrs.items()],
+            }
+            await GuardKitASGI(app, honor_shadow=honor_shadow)(scope, None, send)
+            return codes[0]
+
+        async def run_asgi():
+            return [
+                await asgi_code(ordinary),
+                await asgi_code(shadow_block),
+                await asgi_code(enforce_block),
+                await asgi_code(shadow_block, False),
+            ]
+
+        self.assertEqual(asyncio.run(run_asgi()), [200, 200, 403, 403])
+
 
 if __name__ == "__main__":
     unittest.main()

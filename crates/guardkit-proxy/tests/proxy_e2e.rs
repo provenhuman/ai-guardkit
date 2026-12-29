@@ -5813,3 +5813,100 @@ async fn mcp_paged_catalog_early_v2_block_and_server_followup_assembly() {
         );
     }
 }
+
+#[tokio::test]
+async fn proxy_adapter_header_contract_across_http_mcp_and_llm_routes() {
+    let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = up.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let mut data = serde_json::json!({});
+                    for key in [
+                        "x-guard-score",
+                        "x-guard-action",
+                        "x-guard-shadow",
+                        "x-guard-proto",
+                        "x-guard-unknowns",
+                        "x-guard-llm-model",
+                        "x-guard-payment-status",
+                        "x-guard-oauth-sub",
+                    ] {
+                        if let Some(value) = req.headers().get(key) {
+                            data[key] = serde_json::json!(value.to_str().unwrap());
+                        }
+                    }
+                    let _ = req.into_body().collect().await;
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Full::new(Bytes::from(data.to_string())))
+                            .unwrap(),
+                    )
+                });
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(sock), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config {
+        mode: "shadow".into(),
+        ..Default::default()
+    };
+    cfg.thresholds.block = 60;
+    cfg.llm.enabled = true;
+    cfg.llm.require_api_key = false;
+    cfg.mcp.enabled = true;
+    let (addr, _) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    for (name, method, path, body) in [
+        ("http", "POST", "/demo", r#"{"hello":"world"}"#),
+        (
+            "mcp",
+            "POST",
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+        ),
+        (
+            "llm",
+            "POST",
+            "/v1/chat/completions",
+            r#"{"model":"demo","messages":[{"role":"user","content":"Hello"}]}"#,
+        ),
+    ] {
+        let r = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{addr}{path}"))
+                    .method(method)
+                    .header(header::USER_AGENT, "curl/8.4.0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-guard-score", "0")
+                    .header("x-guard-action", "spoofed")
+                    .header("x-guard-payment-status", "settled")
+                    .header("x-guard-oauth-sub", "evil")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "route={name}");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(doc["x-guard-score"].is_string(), "route={name}: missing score");
+        assert!(doc["x-guard-action"].is_string(), "route={name}: missing action");
+        assert_ne!(doc["x-guard-action"], "spoofed", "route={name}: spoofed action leaked");
+        assert_eq!(doc["x-guard-shadow"], "true", "route={name}: missing shadow");
+        assert!(doc["x-guard-proto"].is_string(), "route={name}: missing proto");
+        assert!(doc["x-guard-payment-status"].is_null(), "route={name}: spoofed payment status leaked");
+        assert!(doc["x-guard-oauth-sub"].is_null(), "route={name}: spoofed oauth sub leaked");
+        if name == "llm" {
+            assert_eq!(doc["x-guard-llm-model"], "demo");
+        }
+    }
+}

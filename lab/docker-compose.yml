@@ -13,8 +13,10 @@ services:
     depends_on:
       - target-app
     ports:
-      - "8080:8080"
-      - "9090:9090"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9090:9090"
+    environment:
+      GUARDKIT_ADMIN_TOKEN: "${GUARDKIT_ADMIN_TOKEN:-guardkit-lab-admin-token}"
     command:
       - "--listen"
       - "0.0.0.0:8080"
@@ -39,5 +41,7 @@ services:
       - "http://guardkit:8080"
       - "--admin"
       - "http://guardkit:9090"
+      - "--admin-token"
+      - "${GUARDKIT_ADMIN_TOKEN:-guardkit-lab-admin-token}"
       - "--rounds"
       - "5"

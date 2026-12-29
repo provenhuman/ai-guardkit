@@ -1,3 +1,10 @@
+{{- if and (not (hasPrefix "127.0.0.1:" .Values.adminListen)) (empty .Values.adminTokenSecretName) -}}
+{{- fail "adminTokenSecretName is required when adminListen binds non-loopback (create a Secret with key 'admin-token' or set adminListen: 127.0.0.1:9090)" -}}
+{{- end -}}
+{{- if and .Values.strictSecrets (empty .Values.existingConfigSecret) (not (contains "\"session_secret\"" .Values.configJson)) -}}
+{{- fail "strictSecrets=true requires existingConfigSecret (Secret with guard.json from 'guardkit init') or custom secrets in configJson" -}}
+{{- end -}}
+{{- if empty .Values.existingConfigSecret }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,6 +13,7 @@ data:
   guard.json: |
 {{ .Values.configJson | indent 4 }}
 ---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -46,7 +54,7 @@ spec:
             - "--config"
             - "/etc/guardkit/guard.json"
             - "--admin-listen"
-            - "0.0.0.0:9090"
+            - "{{ .Values.adminListen }}"
             - "--log-json"
             {{- if .Values.trustProxy }}
             - "--trust-proxy"
@@ -95,8 +103,13 @@ spec:
               readOnly: true
       volumes:
         - name: config
+          {{- if .Values.existingConfigSecret }}
+          secret:
+            secretName: {{ .Values.existingConfigSecret }}
+          {{- else }}
           configMap:
             name: {{ .Release.Name }}-guardkit-config
+          {{- end }}
 ---
 apiVersion: v1
 kind: Service

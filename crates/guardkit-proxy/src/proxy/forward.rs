@@ -310,6 +310,66 @@ pub(crate) fn build_upstream_request(
     Ok(Request::from_parts(parts, body))
 }
 
+/// Inject the canonical set of authoritative `X-Guard-*` verdict headers derived from
+/// GuardKit's inspection result (never from untrusted client input).
+pub(crate) fn inject_verdict_headers(
+    headers: &mut HeaderMap,
+    proto_label: &str,
+    verdict: &guardkit_core::Verdict,
+    tls_meta: Option<&ConnTlsMeta>,
+    verified_agent: Option<&str>,
+    shadow_mode: bool,
+) {
+    if let Ok(v) = HeaderValue::from_str(proto_label) {
+        headers.insert(HeaderName::from_static("x-guard-proto"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&verdict.score.to_string()) {
+        headers.insert(HeaderName::from_static("x-guard-score"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(verdict.action) {
+        headers.insert(HeaderName::from_static("x-guard-action"), v);
+    }
+    if let Some(agent) = verified_agent {
+        if let Ok(v) = HeaderValue::from_str(agent) {
+            headers.insert(HeaderName::from_static("x-guard-agent"), v);
+        }
+    } else if let Some(ref mid) = verdict.mandate_id {
+        let val = if mid.contains(':') {
+            mid.clone()
+        } else {
+            format!("verified:{mid}")
+        };
+        if let Ok(v) = HeaderValue::from_str(&val) {
+            headers.insert(HeaderName::from_static("x-guard-agent"), v);
+        }
+    }
+    if !verdict.unknowns.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&verdict.unknowns.join(",")) {
+            headers.insert(HeaderName::from_static("x-guard-unknowns"), v);
+        }
+    }
+    if let Some(meta) = tls_meta {
+        if let Ok(v) = HeaderValue::from_str(&meta.ja4) {
+            headers.insert(HeaderName::from_static("x-guard-ja4"), v);
+        }
+        headers.insert(
+            HeaderName::from_static("x-guard-tls-browser"),
+            HeaderValue::from_static(if meta.is_browser { "true" } else { "false" }),
+        );
+    }
+    if let Some(ref ja4h) = verdict.ja4h {
+        if let Ok(v) = HeaderValue::from_str(ja4h) {
+            headers.insert(HeaderName::from_static("x-guard-ja4h"), v);
+        }
+    }
+    if shadow_mode {
+        headers.insert(
+            HeaderName::from_static("x-guard-shadow"),
+            HeaderValue::from_static("true"),
+        );
+    }
+}
+
 pub(crate) fn coalesce_cookie_headers(headers: &mut HeaderMap) {
     let mut joined = String::new();
     let mut count = 0usize;

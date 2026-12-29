@@ -134,8 +134,8 @@ fastify.listen({ host: '127.0.0.1', port: 3000 });
 
 | Export | Description |
 |---|---|
-| `expressMiddleware({ trustProxy = true, blockActions = ['block'] })` | Express/Connect middleware attaching `req.guardkit` and returning `403 Forbidden` (`Cache-Control: no-store`) when `ctx.action` is in `blockActions`. |
-| `fastifyHook({ trustProxy = true, blockActions = ['block'] })` | Fastify `onRequest` hook attaching `request.guardkit` and blocking matching actions with `403 Forbidden`. |
+| `expressMiddleware({ trustProxy = true, blockActions = ['block'], honorShadow = true })` | Express/Connect middleware attaching `req.guardkit` and returning `403 Forbidden` (`Cache-Control: no-store`) when `ctx.action` is in `blockActions` (bypassed when `honorShadow && ctx.source === 'proxy' && ctx.shadow`). |
+| `fastifyHook({ trustProxy = true, blockActions = ['block'], honorShadow = true })` | Fastify `onRequest` hook attaching `request.guardkit` and blocking matching actions with `403 Forbidden` (honors trusted proxy shadow mode by default). |
 | `parseGuardHeaders(headers, method, { trustProxy })` | Parses authoritative `X-Guard-*` headers (`source: 'proxy'`) or falls back to `inspectLocal` (`source: 'local'`). |
 | `inspectLocal(headers, method)` | Lightweight standalone header scorer mirroring `guardkit-core` defaults when running without `guardkit-proxy`. |
 
@@ -150,8 +150,11 @@ Fields returned on `req.guardkit` / `request.guardkit`:
 | `agent` | `string \| null` | `X-Guard-Agent` |
 | `proto` | `string \| null` | `X-Guard-Proto` |
 | `unknowns` | `string[]` | `X-Guard-Unknowns` |
+| `shadow` | `boolean` | `X-Guard-Shadow: true` (honored only when `source === 'proxy'`) |
 | `isVerifiedAgent` | `boolean` | `agent.startsWith('verified:')` |
 | `source` | `'proxy' \| 'local'` | Origin of verdict |
+
+When `trustProxy: false` (or when falling back to `inspectLocal`), `X-Guard-Shadow` is ignored (`shadow: false`). Pass `honorShadow: false` to enforce `blockActions` even during proxy shadow mode.
 
 Additional GuardKit headers available directly on `req.headers`: `x-guard-ja4h`, `x-guard-payment`, `x-guard-purpose`, `x-guard-mcp-tool`, `x-guard-oauth-sub`, `x-guard-oauth-scopes`, `x-guard-llm-key`, `x-guard-shadow`, `traceparent`, `x-request-id`.
 

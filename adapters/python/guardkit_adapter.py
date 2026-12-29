@@ -39,6 +39,7 @@ class GuardContext:
     agent: str | None = None
     proto: str | None = None
     unknowns: tuple[str, ...] = ()
+    shadow: bool = False
     source: str = "proxy"
 
     @property
@@ -105,6 +106,7 @@ def parse_guard_headers(
             tls_browser = None if tls_raw is None else (tls_raw.lower() == "true")
             unk_raw = _ci_get(headers, "x-guard-unknowns") or ""
             unknowns = tuple(u.strip() for u in unk_raw.split(",") if u.strip())
+            shadow = (_ci_get(headers, "x-guard-shadow") or "").strip().lower() == "true"
             return GuardContext(
                 score=score,
                 action=raw_action.strip().lower(),
@@ -113,6 +115,7 @@ def parse_guard_headers(
                 agent=_ci_get(headers, "x-guard-agent"),
                 proto=_ci_get(headers, "x-guard-proto"),
                 unknowns=unknowns,
+                shadow=shadow,
                 source="proxy",
             )
     return inspect_local(headers, method)
@@ -135,17 +138,21 @@ class GuardKitWSGI:
         *,
         trust_proxy: bool = True,
         block_actions: tuple[str, ...] = ("block",),
+        honor_shadow: bool = True,
     ):
         self.app = app
         self.trust_proxy = trust_proxy
         self.block_actions = block_actions
+        self.honor_shadow = honor_shadow
 
     def __call__(self, environ: dict[str, Any], start_response: Callable):
         headers = _wsgi_headers(environ)
         method = str(environ.get("REQUEST_METHOD", "GET"))
         ctx = parse_guard_headers(headers, method, trust_proxy=self.trust_proxy)
         environ["guardkit"] = ctx
-        if ctx.action in self.block_actions:
+        if ctx.action in self.block_actions and not (
+            self.honor_shadow and ctx.source == "proxy" and ctx.shadow
+        ):
             start_response(
                 "403 Forbidden",
                 [("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")],
@@ -163,10 +170,12 @@ class GuardKitDjangoMiddleware:
         *,
         trust_proxy: bool = True,
         block_actions: tuple[str, ...] = ("block",),
+        honor_shadow: bool = True,
     ):
         self.get_response = get_response
         self.trust_proxy = trust_proxy
         self.block_actions = block_actions
+        self.honor_shadow = honor_shadow
 
     def __call__(self, request: Any):
         headers = getattr(request, "headers", None) or _wsgi_headers(
@@ -175,7 +184,9 @@ class GuardKitDjangoMiddleware:
         method = getattr(request, "method", "GET")
         ctx = parse_guard_headers(headers, method, trust_proxy=self.trust_proxy)
         request.guardkit = ctx
-        if ctx.action in self.block_actions:
+        if ctx.action in self.block_actions and not (
+            self.honor_shadow and ctx.source == "proxy" and ctx.shadow
+        ):
             try:
                 from django.http import HttpResponseForbidden  # type: ignore
 
@@ -194,10 +205,12 @@ class GuardKitASGI:
         *,
         trust_proxy: bool = True,
         block_actions: tuple[str, ...] = ("block",),
+        honor_shadow: bool = True,
     ):
         self.app = app
         self.trust_proxy = trust_proxy
         self.block_actions = block_actions
+        self.honor_shadow = honor_shadow
 
     async def __call__(self, scope: dict[str, Any], receive: Callable, send: Callable):
         if scope.get("type") != "http":
@@ -209,7 +222,9 @@ class GuardKitASGI:
         method = str(scope.get("method", "GET"))
         ctx = parse_guard_headers(headers, method, trust_proxy=self.trust_proxy)
         scope.setdefault("state", {})["guardkit"] = ctx
-        if ctx.action in self.block_actions:
+        if ctx.action in self.block_actions and not (
+            self.honor_shadow and ctx.source == "proxy" and ctx.shadow
+        ):
             await send(
                 {
                     "type": "http.response.start",

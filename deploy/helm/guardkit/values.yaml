@@ -2,7 +2,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/provenhuman/ai-guardkit
-  tag: "0.1.0"
+  tag: "0.4.0"
   pullPolicy: IfNotPresent
 
 upstreamUrl: "http://my-app:3000"
@@ -10,8 +10,16 @@ shadowMode: false
 trustProxy: true
 strictSecrets: true
 
-# Name of an existing k8s Secret containing key `admin-token`
+# Admin HTTP listener bind address. Kubelet probes (/healthz, /readyz) stay unauthenticated
+# by default; all admin endpoints require GUARDKIT_ADMIN_TOKEN when non-loopback.
+adminListen: "0.0.0.0:9090"
+
+# Name of an existing k8s Secret containing key `admin-token` (required when adminListen is non-loopback)
 adminTokenSecretName: ""
+
+# Recommended for production: name of an existing k8s Secret containing `guard.json`
+# generated via `guardkit init --preset anti-scraper --output guard.json`
+existingConfigSecret: ""
 
 service:
   type: ClusterIP
@@ -26,9 +34,15 @@ resources:
     cpu: 500m
     memory: 256Mi
 
+# Inline non-secret template used only when existingConfigSecret is empty.
+# When strictSecrets=true, supply custom secrets via existingConfigSecret (recommended)
+# or override session_secret / watermark_secret here.
 configJson: |
   {
     "mode": "enforce",
+    "proxy": {
+      "trusted_proxy_cidrs": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    },
     "rate_limit": { "enabled": true, "requests_per_second": 25.0, "burst": 50 },
     "consent": { "mode": "notice", "terms_version": "v1", "terms_url": "/terms" },
     "traps": { "prompt_injection": false, "watermark": true },

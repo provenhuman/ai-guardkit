@@ -163,9 +163,15 @@ pub(crate) async fn handle_llm_request(
         "x-guard-unknowns",
         "x-guard-proto",
         "x-guard-payment",
+        "x-guard-payment-status",
+        "x-guard-payment-method",
         "x-guard-shadow",
         "x-guard-purpose",
         "x-guard-mcp-tool",
+        "x-guard-oauth-sub",
+        "x-guard-oauth-client",
+        "x-guard-oauth-scopes",
+        "x-guard-oauth-issuer",
         "x-guard-origin-token",
         "x-guard-llm-key",
         "x-guard-llm-model",
@@ -235,9 +241,13 @@ pub(crate) async fn handle_llm_request(
             .headers
             .insert(HeaderName::from_static("x-forwarded-for"), v);
     }
-    up_parts.headers.insert(
-        HeaderName::from_static("x-guard-proto"),
-        HeaderValue::from_static(proto_label),
+    super::forward::inject_verdict_headers(
+        &mut up_parts.headers,
+        proto_label,
+        verdict,
+        tls_meta,
+        verified_agent,
+        shadow_mode,
     );
     if let Ok(v) = HeaderValue::from_str(traceparent) {
         up_parts
@@ -260,26 +270,6 @@ pub(crate) async fn handle_llm_request(
         up_parts
             .headers
             .insert(HeaderName::from_static("x-guard-llm-tokens"), v);
-    }
-    if let Some(meta) = tls_meta {
-        if let Ok(v) = HeaderValue::from_str(&meta.ja4) {
-            up_parts
-                .headers
-                .insert(HeaderName::from_static("x-guard-ja4"), v);
-        }
-    }
-    if let Some(ref ja4h) = verdict.ja4h {
-        if let Ok(v) = HeaderValue::from_str(ja4h) {
-            up_parts
-                .headers
-                .insert(HeaderName::from_static("x-guard-ja4h"), v);
-        }
-    }
-    if shadow_mode {
-        up_parts.headers.insert(
-            HeaderName::from_static("x-guard-shadow"),
-            HeaderValue::from_static("true"),
-        );
     }
 
     up_parts.uri = target_uri;

@@ -77,3 +77,55 @@ test('fastifyHook attaches request.guardkit and enforces block', async () => {
   assert.equal(req.guardkit.action, 'block');
   assert.equal(sentCode, 403);
 });
+
+test('shadow mode parity and trust boundary across Express and Fastify', async () => {
+  const spoof = parseGuardHeaders(
+    { 'user-agent': 'curl/8.4.0', 'x-guard-action': 'block', 'x-guard-score': '95', 'x-guard-shadow': 'true' },
+    'GET',
+    { trustProxy: false }
+  );
+  assert.equal(spoof.source, 'local');
+  assert.equal(spoof.shadow, false);
+
+  const ordinary = { 'x-guard-score': '10', 'x-guard-action': 'allow' };
+  const shadowBlock = { 'x-guard-score': '95', 'x-guard-action': 'block', 'x-guard-shadow': 'true' };
+  const enforceBlock = { 'x-guard-score': '95', 'x-guard-action': 'block', 'x-guard-shadow': 'false' };
+
+  const expressStatus = (headers, honorShadow = true) => {
+    const res = { statusCode: 0, setHeader() {}, end() {} };
+    expressMiddleware({ honorShadow })({ headers, method: 'GET' }, res, () => {
+      res.statusCode = 200;
+    });
+    return res.statusCode;
+  };
+  assert.deepEqual(
+    [
+      expressStatus(ordinary),
+      expressStatus(shadowBlock),
+      expressStatus(enforceBlock),
+      expressStatus(shadowBlock, false),
+    ],
+    [200, 200, 403, 403]
+  );
+
+  const fastifyStatus = async (headers, honorShadow = true) => {
+    const reply = {
+      statusCode: 200,
+      code(c) { this.statusCode = c; return this; },
+      type() { return this; },
+      header() { return this; },
+      send() { return this; },
+    };
+    await fastifyHook({ honorShadow })({ headers, method: 'GET' }, reply);
+    return reply.statusCode;
+  };
+  assert.deepEqual(
+    await Promise.all([
+      fastifyStatus(ordinary),
+      fastifyStatus(shadowBlock),
+      fastifyStatus(enforceBlock),
+      fastifyStatus(shadowBlock, false),
+    ]),
+    [200, 200, 403, 403]
+  );
+});
