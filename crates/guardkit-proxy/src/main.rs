@@ -20,6 +20,7 @@ fn usage_text() -> &'static str {
      \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
      \x20      guardkit --keygen\n\
      \x20      guardkit --verify-audit FILE\n\
+     \x20      guardkit --verify-manifest FILE --jwks FILE [--origin URL]\n\
      \n\
      Options:\n\
      \x20 --listen ADDR               Bind address (default: 127.0.0.1:8080)\n\
@@ -42,7 +43,8 @@ fn usage_text() -> &'static str {
      \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
      \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries\n\
      \x20 --keygen                    Generate a fresh Ed25519 keypair (JSON) for agent mandates\n\
-     \x20 --verify-audit FILE         Verify an exported /audit JSON hash-chain offline"
+     \x20 --verify-audit FILE         Verify an exported /audit JSON hash-chain offline\n\
+     \x20 --verify-manifest FILE      Verify a signed publisher manifest JSON offline against --jwks"
 }
 
 fn main() {
@@ -325,6 +327,9 @@ fn main() {
     let mut decode_file: Option<String> = None;
     let mut keygen = false;
     let mut verify_audit_file: Option<String> = None;
+    let mut verify_manifest_file: Option<String> = None;
+    let mut jwks_file: Option<String> = None;
+    let mut expected_origin: Option<String> = None;
 
     let mut it = args.into_iter().skip(1);
     while let Some(arg) = it.next() {
@@ -429,6 +434,24 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--verify-manifest" => {
+                verify_manifest_file = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --verify-manifest requires a path");
+                    std::process::exit(2);
+                }));
+            }
+            "--jwks" => {
+                jwks_file = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --jwks requires a path");
+                    std::process::exit(2);
+                }));
+            }
+            "--origin" => {
+                expected_origin = Some(it.next().unwrap_or_else(|| {
+                    eprintln!("error: --origin requires a URL");
+                    std::process::exit(2);
+                }));
+            }
             "-h" | "--help" => {
                 println!("{}", usage_text());
                 return;
@@ -474,6 +497,52 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("audit chain INVALID: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(m_path) = verify_manifest_file {
+        let j_path = jwks_file.unwrap_or_else(|| {
+            eprintln!("error: --jwks FILE is required with --verify-manifest");
+            std::process::exit(2);
+        });
+        let m_txt = std::fs::read_to_string(&m_path).unwrap_or_else(|e| {
+            eprintln!("error: failed to read manifest '{m_path}': {e}");
+            std::process::exit(1);
+        });
+        let j_txt = std::fs::read_to_string(&j_path).unwrap_or_else(|e| {
+            eprintln!("error: failed to read JWKS '{j_path}': {e}");
+            std::process::exit(1);
+        });
+        let signed: guardkit_core::manifest::SignedPublisherManifest =
+            serde_json::from_str(&m_txt).unwrap_or_else(|e| {
+                eprintln!("error: invalid manifest JSON '{m_path}': {e}");
+                std::process::exit(1);
+            });
+        let dir: guardkit_core::manifest::ManifestKeyDirectory = serde_json::from_str(&j_txt)
+            .unwrap_or_else(|e| {
+                eprintln!("error: invalid JWKS JSON '{j_path}': {e}");
+                std::process::exit(1);
+            });
+        match guardkit_core::manifest::verify_publisher_manifest(
+            &signed,
+            &dir.keys,
+            expected_origin.as_deref(),
+        ) {
+            Ok(()) => {
+                println!(
+                    "manifest VALID (origin={}, revision={}, profiles={}, digest={}, kid={})",
+                    signed.manifest.origin,
+                    signed.manifest.revision,
+                    signed.manifest.profiles.join(","),
+                    signed.manifest_digest,
+                    signed.kid
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("manifest INVALID: {e}");
                 std::process::exit(1);
             }
         }
@@ -551,6 +620,10 @@ fn main() {
     if let Some(ref cfg) = core_cfg {
         if let Err(e) = cfg.paywall.validate() {
             eprintln!("error: invalid paywall configuration: {e}");
+            std::process::exit(2);
+        }
+        if let Err(e) = cfg.manifest.validate(&cfg.paywall) {
+            eprintln!("error: invalid manifest configuration: {e}");
             std::process::exit(2);
         }
     }

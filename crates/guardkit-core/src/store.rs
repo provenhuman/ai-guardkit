@@ -94,6 +94,11 @@ pub struct StateSnapshot {
     #[serde(default)]
     pub mcp_catalogs: HashMap<String, crate::mcp::McpCatalogRecord>,
     pub mandate_usage: HashMap<String, (u64, bool)>,
+    /// Persisted signed publisher manifest revision history and key directory (`v0.5.0+`).
+    #[serde(default)]
+    pub manifest_history: Vec<crate::manifest::SignedPublisherManifest>,
+    #[serde(default)]
+    pub manifest_keys: Vec<crate::manifest::PublisherKey>,
 }
 
 #[derive(Default)]

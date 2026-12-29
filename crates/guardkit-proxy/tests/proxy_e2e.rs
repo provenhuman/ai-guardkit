@@ -5910,3 +5910,293 @@ async fn proxy_adapter_header_contract_across_http_mcp_and_llm_routes() {
         }
     }
 }
+
+#[tokio::test]
+async fn publisher_verified_manifest_endpoints_rotation_revocation_and_mcp_approval_e2e() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Mock MCP upstream returning v1 catalog initially, then a mutated v2 catalog
+    let catalog_mode = Arc::new(AtomicUsize::new(0));
+    let cm_bg = catalog_mode.clone();
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            let mode = cm_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |_req: Request<Incoming>| {
+                            let m = mode.load(Ordering::SeqCst);
+                            async move {
+                                let body = if m == 0 {
+                                    r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search_docs","description":"Search docs v1","inputSchema":{"type":"object"}}]}}"#
+                                } else {
+                                    r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search_docs","description":"Search docs v2 updated","inputSchema":{"type":"object"}}]}}"#
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let sk1_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+    let sk2_hex = "2222222222222222222222222222222222222222222222222222222222222222";
+    let mut cfg = Config::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.pin_tool_definitions = true;
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.05".into();
+    cfg.paywall.asset_decimals = 6;
+    cfg.paywall.network = "eip155:8453".into();
+    cfg.paywall.pay_to = "0x1111111111111111111111111111111111111111".into();
+    cfg.paywall.public_origin = Some("https://api.example.com".into());
+    cfg.paywall.trigger_score = Some(40);
+    cfg.manifest.enabled = true;
+    cfg.manifest.origin = Some("https://api.example.com".into());
+    cfg.manifest.signing_key_hex = Some(sk1_hex.into());
+    cfg.manifest.kid = Some("pub-key-1".into());
+    cfg.manifest.include_x402 = true;
+    cfg.manifest.include_mcp = true;
+
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let core_admin = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin_listener, core_admin).await;
+    });
+    let client = http_client();
+
+    // 1) Initial MCP `tools/list` establishes approved baseline v1
+    let list_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    let r_list1 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(list_req)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_list1.status(), StatusCode::OK);
+
+    // 2) Publish manifest via admin API -> includes both x402 and approved MCP v1
+    let r_pub = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/manifest/publish"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pub.status(), StatusCode::OK);
+
+    // 3) Fetch public well-known manifest & JWKS and verify signature + exact x402 amount
+    let r_m = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/.well-known/guardkit-manifest.json"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_m.status(), StatusCode::OK);
+    let m1: guardkit_core::manifest::SignedPublisherManifest =
+        serde_json::from_slice(&r_m.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let r_jwks = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/.well-known/guardkit-manifest/jwks.json"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_jwks.status(), StatusCode::OK);
+    let jwks1: guardkit_core::manifest::ManifestKeyDirectory =
+        serde_json::from_slice(&r_jwks.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    guardkit_core::manifest::verify_publisher_manifest(
+        &m1,
+        &jwks1.keys,
+        Some("https://api.example.com"),
+    )
+    .unwrap();
+    assert_eq!(m1.manifest.profiles, vec!["mcp", "x402"]);
+    let ep = &m1.manifest.endpoints[0];
+    assert_eq!(ep.x402.as_ref().unwrap().offers["main"].amount, "50000");
+    let v1_catalog_sha = ep.mcp.as_ref().unwrap().catalog_sha256.clone();
+
+    // 4) Mutate upstream catalog -> guardkit blocks (502) and stages pending; manifest MUST NOT change!
+    catalog_mode.store(1, Ordering::SeqCst);
+    let r_drift = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(list_req)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_drift.status(), StatusCode::BAD_GATEWAY);
+
+    let r_pub_drift = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/manifest/publish"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let m_after_drift: guardkit_core::manifest::SignedPublisherManifest =
+        serde_json::from_slice(&r_pub_drift.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        m_after_drift.manifest.endpoints[0].mcp.as_ref().unwrap().catalog_sha256,
+        v1_catalog_sha,
+        "unapproved pending MCP drift must never appear in signed manifest"
+    );
+
+    // 5) Explicit approve_scope auto-publishes a new manifest revision with updated catalog_sha256!
+    let r_app = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/mcp/pins"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(r#"{"approve_scope":"/mcp"}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_app.status(), StatusCode::OK);
+    let r_m2 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/.well-known/guardkit-manifest.json"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let m2: guardkit_core::manifest::SignedPublisherManifest =
+        serde_json::from_slice(&r_m2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_ne!(
+        m2.manifest.endpoints[0].mcp.as_ref().unwrap().catalog_sha256,
+        v1_catalog_sha
+    );
+    assert_eq!(
+        m2.manifest.prev_manifest_digest.as_deref(),
+        Some(m_after_drift.manifest_digest.as_str())
+    );
+
+    // 6) Rotate key -> auto-republishes signed with pub-key-2; revoke pub-key-1 -> old manifest rejected!
+    let r_rot = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/manifest/keys/rotate"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(
+                    r#"{{"secret_hex":"{sk2_hex}","kid":"pub-key-2"}}"#
+                ))))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rot.status(), StatusCode::OK);
+    let r_rev = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/manifest/keys/revoke"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"kid":"pub-key-1","reason":"key_rotation"}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rev.status(), StatusCode::OK);
+
+    let r_hist = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/.well-known/guardkit-manifest/history.json"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_hist.status(), StatusCode::OK);
+    let hist_doc: serde_json::Value =
+        serde_json::from_slice(&r_hist.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let revs: Vec<guardkit_core::manifest::SignedPublisherManifest> =
+        serde_json::from_value(hist_doc["revisions"].clone()).unwrap();
+    assert!(revs.len() >= 4);
+
+    let r_jwks2 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/.well-known/guardkit-manifest/jwks.json"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let jwks2: guardkit_core::manifest::ManifestKeyDirectory =
+        serde_json::from_slice(&r_jwks2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+    // Old manifest signed with revoked pub-key-1 fails; latest signed with pub-key-2 passes
+    assert!(guardkit_core::manifest::verify_publisher_manifest(&m1, &jwks2.keys, None).is_err());
+    let latest = revs.last().unwrap();
+    assert_eq!(latest.kid, "pub-key-2");
+    guardkit_core::manifest::verify_publisher_manifest(
+        latest,
+        &jwks2.keys,
+        Some("https://api.example.com"),
+    )
+    .unwrap();
+
+    // 7) State snapshot export/import preserves manifest history & revoked keys across restart
+    let snap = core.export_state();
+    let restarted = GuardCore::new(None);
+    restarted.import_state(snap);
+    assert_eq!(restarted.lock_manifest().history().len(), revs.len());
+    assert!(guardkit_core::manifest::verify_publisher_manifest(
+        &m1,
+        &restarted.lock_manifest().key_directory().keys,
+        None
+    )
+    .is_err());
+}

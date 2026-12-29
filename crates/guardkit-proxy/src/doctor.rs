@@ -229,6 +229,39 @@ pub fn run_checks(cfg: &Config, input: &DoctorInput<'_>) -> Vec<DoctorCheck> {
         }
     }
 
+    // 5.7) Publisher verified manifest posture
+    if cfg.manifest.enabled {
+        match cfg.manifest.validate(&cfg.paywall) {
+            Err(e) => {
+                out.push(DoctorCheck {
+                    level: CheckLevel::Fail,
+                    code: "manifest_invalid",
+                    message: format!("manifest configuration invalid: {e}"),
+                });
+            }
+            Ok(()) => {
+                let has_key = cfg
+                    .manifest
+                    .signing_key_hex
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_key {
+                    out.push(DoctorCheck {
+                        level: CheckLevel::Pass,
+                        code: "manifest_enabled",
+                        message: "publisher verified manifest enabled with persistent Ed25519 signing key".into(),
+                    });
+                } else {
+                    out.push(DoctorCheck {
+                        level: CheckLevel::Warn,
+                        code: "manifest_ephemeral_key",
+                        message: "manifest.enabled=true without persistent manifest.signing_key_hex; key will change on every restart (run `guardkit --keygen` to configure a persistent key)".into(),
+                    });
+                }
+            }
+        }
+    }
+
     // 6) Upstream direct-bypass hint
     if !input.upstream.contains("127.0.0.1")
         && !input.upstream.contains("localhost")

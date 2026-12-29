@@ -153,6 +153,51 @@ async fn handle_inner(
         return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
     }
 
+    // --- 1.08) Publisher Verified Manifest (`/.well-known/guardkit-manifest*`) ---
+    if method == hyper::Method::GET && cfg.manifest.enabled {
+        if norm_path == "/.well-known/guardkit-manifest.json" {
+            let resp = match h.core.lock_manifest().current().cloned() {
+                Some(cur) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "public, max-age=60")
+                    .header("x-robots-tag", "noindex, nofollow")
+                    .body(full_body(
+                        serde_json::to_string_pretty(&cur).unwrap_or_else(|_| "{}".into()),
+                    ))
+                    .unwrap(),
+                None => plain_response(StatusCode::NOT_FOUND, "No published manifest yet"),
+            };
+            return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
+        }
+        if norm_path == "/.well-known/guardkit-manifest/history.json" {
+            let doc = h.core.lock_manifest().history_document();
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "public, max-age=60")
+                .header("x-robots-tag", "noindex, nofollow")
+                .body(full_body(
+                    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into()),
+                ))
+                .unwrap();
+            return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
+        }
+        if norm_path == "/.well-known/guardkit-manifest/jwks.json" {
+            let jwks = h.core.lock_manifest().key_directory();
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "public, max-age=60")
+                .header("x-robots-tag", "noindex, nofollow")
+                .body(full_body(
+                    serde_json::to_string_pretty(&jwks).unwrap_or_else(|_| "{}".into()),
+                ))
+                .unwrap();
+            return attach_response_headers(resp, &trace_id, &traceparent, &cfg.consent);
+        }
+    }
+
     // --- 1.1) W3C TDMRep (`/.well-known/tdmrep.json`) & Content Signals (`/robots.txt`) ---
     if method == hyper::Method::GET && cfg.consent.is_enabled() {
         if norm_path == "/.well-known/tdmrep.json" && cfg.consent.tdm_reservation {

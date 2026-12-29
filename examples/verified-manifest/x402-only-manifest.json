@@ -1,0 +1,42 @@
+{
+  "manifest": {
+    "schema": "guardkit.publisher-manifest.v1",
+    "origin": "https://api.example.com",
+    "revision": 1,
+    "updated_at": "2025-12-29T10:40:00Z",
+    "updated_s": 1767004800,
+    "profiles": [
+      "x402"
+    ],
+    "endpoints": [
+      {
+        "scope": "POST https://api.example.com/mcp",
+        "method": "POST",
+        "route": "/mcp",
+        "profiles": [
+          "x402"
+        ],
+        "x402": {
+          "x402_version": 2,
+          "offers": {
+            "main": {
+              "scheme": "exact",
+              "network": "eip155:8453",
+              "asset": "USDC",
+              "amount": "50000",
+              "pay_to": "0x1111111111111111111111111111111111111111",
+              "max_timeout_seconds": 60,
+              "resource": "https://api.example.com/mcp"
+            }
+          },
+          "pay_to_sha256": "sha256:11fd4244fd8ad3d6b2d0d20292b8f47e576775eb56cb1d48ae219d249dfce304",
+          "challenge_sha256": "sha256:0d9bcac5d43b63f243cc132e8c134a1daeb61bc215b4b7dbbed26d37eacfb0e1"
+        }
+      }
+    ]
+  },
+  "manifest_digest": "sha256:915cb61f8af562f3c6607ac15e4206c677302d1aa90dd902c9a657030cbb63b1",
+  "kid": "pub-key-1",
+  "alg": "EdDSA",
+  "signature": "469b89b16dd432857523e939b5c5734c5abc139794eeb6f3aec1c4e1cc87ceda1755a0f6ae869b1ec679d628647f1ec1551f1f9da4940c54297e7b374bc43300"
+}

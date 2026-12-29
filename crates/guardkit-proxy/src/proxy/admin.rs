@@ -754,8 +754,10 @@ async fn handle_admin(
                     .unwrap();
             }
             if let Some(scope) = v.get("approve_scope").and_then(|x| x.as_str()) {
-                return match core.lock_mcp().approve_pending_catalog(scope) {
+                let res = core.lock_mcp().approve_pending_catalog(scope);
+                return match res {
                     Ok(ver) => {
+                        let _ = core.publish_manifest_if_enabled();
                         let _ = core.flush_state_if_configured();
                         Response::builder()
                             .status(StatusCode::OK)
@@ -771,8 +773,10 @@ async fn handle_admin(
             }
             if let Some(scope) = v.get("restore_scope").and_then(|x| x.as_str()) {
                 let target_ver = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0);
-                return match core.lock_mcp().restore_catalog_version(scope, target_ver) {
+                let res = core.lock_mcp().restore_catalog_version(scope, target_ver);
+                return match res {
                     Ok(snap) => {
+                        let _ = core.publish_manifest_if_enabled();
                         let _ = core.flush_state_if_configured();
                         Response::builder()
                             .status(StatusCode::OK)
@@ -791,8 +795,10 @@ async fn handle_admin(
                 };
             }
             if let Some(scope) = v.get("revoke_scope").and_then(|x| x.as_str()) {
-                return match core.lock_mcp().revoke_catalog_scope(scope) {
+                let res = core.lock_mcp().revoke_catalog_scope(scope);
+                return match res {
                     Ok(()) => {
+                        let _ = core.publish_manifest_if_enabled();
                         let _ = core.flush_state_if_configured();
                         Response::builder()
                             .status(StatusCode::OK)
@@ -816,6 +822,115 @@ async fn handle_admin(
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(full_body(
                     serde_json::json!({ "pinned": tool, "sha256": sha }).to_string(),
+                ))
+                .unwrap()
+        }
+        ("GET", "/manifest") => {
+            let ms = core.lock_manifest();
+            let payload = serde_json::json!({
+                "enabled": cfg.manifest.enabled,
+                "current": ms.current(),
+                "history_count": ms.history().len(),
+                "jwks": ms.key_directory(),
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()),
+                ))
+                .unwrap()
+        }
+        ("POST", "/manifest/publish") => match core.publish_manifest_if_enabled() {
+            Ok(Some(signed)) => {
+                let _ = core.flush_state_if_configured();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(full_body(
+                        serde_json::to_string_pretty(&signed).unwrap_or_else(|_| "{}".into()),
+                    ))
+                    .unwrap()
+            }
+            Ok(None) => plain_response(StatusCode::BAD_REQUEST, "manifest.enabled is false"),
+            Err(e) => plain_response(StatusCode::BAD_REQUEST, e),
+        },
+        ("POST", "/manifest/keys/rotate") => {
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let v: serde_json::Value = if bytes.is_empty() {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_slice(&bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return plain_response(
+                            StatusCode::BAD_REQUEST,
+                            format!("Invalid JSON: {e}"),
+                        )
+                    }
+                }
+            };
+            let secret_hex = v.get("secret_hex").and_then(|x| x.as_str());
+            let new_kid = v.get("kid").and_then(|x| x.as_str());
+            let (active_key, had_manifest) = {
+                let mut ms = core.lock_manifest();
+                let had = ms.current().is_some();
+                match ms.rotate_key(secret_hex, new_kid) {
+                    Ok(k) => (k, had),
+                    Err(e) => return plain_response(StatusCode::BAD_REQUEST, e),
+                }
+            };
+            let republished = if had_manifest && cfg.manifest.enabled {
+                core.publish_manifest_if_enabled().ok().flatten()
+            } else {
+                None
+            };
+            let _ = core.flush_state_if_configured();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(
+                    serde_json::json!({
+                        "rotated": true,
+                        "active_key": active_key,
+                        "manifest": republished,
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        }
+        ("POST", "/manifest/keys/revoke") => {
+            let bytes = match read_admin_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let v: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    return plain_response(StatusCode::BAD_REQUEST, format!("Invalid JSON: {e}"))
+                }
+            };
+            let kid = v.get("kid").and_then(|x| x.as_str()).unwrap_or("");
+            let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+            if kid.is_empty() {
+                return plain_response(StatusCode::BAD_REQUEST, "kid is required");
+            }
+            if let Err(e) = core.lock_manifest().revoke_key(kid, reason) {
+                return plain_response(StatusCode::BAD_REQUEST, e);
+            }
+            let _ = core.flush_state_if_configured();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(full_body(
+                    serde_json::json!({ "revoked": true, "kid": kid }).to_string(),
                 ))
                 .unwrap()
         }

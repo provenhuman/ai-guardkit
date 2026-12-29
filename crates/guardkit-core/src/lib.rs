@@ -14,6 +14,7 @@ pub mod ja4h;
 pub mod labyrinth;
 pub mod llm;
 pub mod mandate;
+pub mod manifest;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod obs;
@@ -297,6 +298,7 @@ pub struct GuardCore {
     pub paywall: Arc<Mutex<paywall::PaywallEngine>>,
     pub mcp: Arc<Mutex<mcp::McpInspector>>,
     pub llm: Arc<Mutex<llm::LlmInspector>>,
+    pub manifest: Arc<Mutex<manifest::ManifestStore>>,
     pub traces: Arc<Mutex<obs::TraceBuffer>>,
     pub rate_limiter: Arc<ratelimit::RateLimiter>,
     pub threat_feed: Arc<RwLock<threat_feed::ThreatFeedStore>>,
@@ -340,6 +342,7 @@ impl GuardCore {
         #[cfg(not(feature = "ml-classifier"))]
         let model_source = "not_compiled".to_string();
 
+        let manifest_store = manifest::ManifestStore::new(&c.manifest, &c.paywall);
         let bundle = Arc::new(RuntimeBundle {
             version: 1,
             cfg: Arc::new(c),
@@ -347,7 +350,7 @@ impl GuardCore {
             classifier_model: Arc::new(ml_model),
             model_source,
         });
-        Self {
+        let core = Self {
             runtime: Arc::new(RwLock::new(bundle)),
             store: Arc::new(Mutex::new(Store::default())),
             sessions: Arc::new(ShardedSessions::new()),
@@ -357,6 +360,7 @@ impl GuardCore {
             paywall: Arc::new(Mutex::new(paywall::PaywallEngine::new())),
             mcp: Arc::new(Mutex::new(mcp::McpInspector::new())),
             llm: Arc::new(Mutex::new(llm::LlmInspector::new())),
+            manifest: Arc::new(Mutex::new(manifest_store)),
             traces: Arc::new(Mutex::new(obs::TraceBuffer::new(max_traces))),
             rate_limiter: Arc::new(ratelimit::RateLimiter::new()),
             threat_feed: Arc::new(RwLock::new(tf_store)),
@@ -366,7 +370,13 @@ impl GuardCore {
             feature_export_lock: Arc::new(Mutex::new(())),
             billing_dirty_rev: Arc::new(AtomicU64::new(0)),
             instance_id: random_hex(16),
+        };
+        if core.config().manifest.enabled {
+            if let Err(e) = core.publish_manifest_if_enabled() {
+                eprintln!("warning: initial manifest publish failed: {e}");
+            }
         }
+        core
     }
 
     /// Unique ephemeral identifier for this `GuardCore` process instance.
@@ -538,6 +548,7 @@ impl GuardCore {
             return Err(format!("invalid policies: {}", errs.join("; ")));
         }
         new_cfg.paywall.validate()?;
+        new_cfg.manifest.validate(&new_cfg.paywall)?;
         #[cfg(feature = "ml-classifier")]
         let (loaded_model, model_source) = try_load_classifier_model(&new_cfg.classifier)?;
         #[cfg(not(feature = "ml-classifier"))]
@@ -595,6 +606,7 @@ impl GuardCore {
                 .load_signed(signed, &new_cfg.threat_feed)
                 .map_err(|reason| format!("failed to activate threat_feed: {reason}"))?;
         }
+        let manifest_sync_cfg = (new_cfg.manifest.clone(), new_cfg.paywall.clone());
         let mut guard = self.runtime.write().unwrap_or_else(|e| e.into_inner());
         let next_ver = guard.version.saturating_add(1);
         *guard = Arc::new(RuntimeBundle {
@@ -604,6 +616,9 @@ impl GuardCore {
             classifier_model: Arc::new(loaded_model),
             model_source: model_source.clone(),
         });
+        drop(guard);
+        self.lock_manifest()
+            .sync_config(&manifest_sync_cfg.0, &manifest_sync_cfg.1);
         Ok(ReloadOutcome {
             config_version: next_ver,
             model_source,
@@ -730,6 +745,24 @@ impl GuardCore {
 
     pub fn lock_llm(&self) -> std::sync::MutexGuard<'_, llm::LlmInspector> {
         self.llm.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn lock_manifest(&self) -> std::sync::MutexGuard<'_, manifest::ManifestStore> {
+        self.manifest.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Publish a new signed publisher manifest revision strictly from approved runtime state
+    /// when `manifest.enabled` is true.
+    pub fn publish_manifest_if_enabled(
+        &self,
+    ) -> Result<Option<manifest::SignedPublisherManifest>, String> {
+        let cfg = self.config();
+        if !cfg.manifest.enabled {
+            return Ok(None);
+        }
+        let catalogs = self.lock_mcp().list_catalogs();
+        let signed = self.lock_manifest().publish_from_state(&cfg, &catalogs)?;
+        Ok(Some(signed))
     }
 
 }

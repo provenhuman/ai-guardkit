@@ -1,0 +1,61 @@
+{
+  "observation": {
+    "schema": "guardkit.verifier-observation.v1",
+    "observer_id": "dir-a",
+    "kid": "dir-a-k1",
+    "scope": "POST https://api.example.com/mcp",
+    "checked_at": "2025-12-29T10:45:00Z",
+    "checked_s": 1767005100,
+    "manifest_digest": "sha256:e4a12aeb1e575444dae929ba17361eb33d4f35bb630bcc00905add01f03a0bf7",
+    "manifest_revision": 2,
+    "completeness": {
+      "mcp": "complete",
+      "x402": "complete"
+    },
+    "observed_x402": {
+      "x402_version": 2,
+      "offers": {
+        "main": {
+          "scheme": "exact",
+          "network": "eip155:8453",
+          "asset": "USDC",
+          "amount": "50000",
+          "pay_to": "0x1111111111111111111111111111111111111111",
+          "max_timeout_seconds": 60,
+          "resource": "https://api.example.com/mcp"
+        }
+      },
+      "pay_to_sha256": "sha256:11fd4244fd8ad3d6b2d0d20292b8f47e576775eb56cb1d48ae219d249dfce304",
+      "challenge_sha256": "sha256:0d9bcac5d43b63f243cc132e8c134a1daeb61bc215b4b7dbbed26d37eacfb0e1"
+    },
+    "observed_mcp": {
+      "scope_key": "/mcp",
+      "protocol_versions": [
+        "2025-06-18",
+        "2026-07-28"
+      ],
+      "catalog_version": 1,
+      "catalog_schema_version": 2,
+      "catalog_sha256": "sha256:bda73c1b7f5e3da11a4140b8a2379dfa4ecf8db1aef7cd8b8b9bd922d5ebaa0d",
+      "tool_count": 1,
+      "tools_v2": {
+        "search_docs": "sha256:f4803c3cd474914bfa4c1165580a0288b32ad4b3d174d8a8508e8f0c95898621"
+      }
+    },
+    "events": [
+      {
+        "code": "PAYEE_CHANGED",
+        "scope": "POST https://api.example.com/mcp",
+        "field_or_tool": "offers[main].payTo",
+        "compared_to": "observer_prev",
+        "before": "0x000000000000000000000000000000000000dead",
+        "after": "0x1111111111111111111111111111111111111111",
+        "first_seen_at": "2025-12-29T10:45:00Z"
+      }
+    ]
+  },
+  "observation_digest": "sha256:03cfd7b1d277041c79396d107f3b4e5b9c5352a8aa754d0e070d0b8f0e8d229f",
+  "kid": "dir-a-k1",
+  "alg": "EdDSA",
+  "signature": "edc3723731ff1af871b6995d3c897bdd0bc72cdd1ba9dc97e3e52f2388ec6fa7cdeccde318fc9fc441163f844fe930b9de714040eb9ce0cb59ae3a1a401f8908"
+}

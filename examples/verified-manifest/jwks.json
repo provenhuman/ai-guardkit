@@ -1,0 +1,15 @@
+{
+  "schema": "guardkit.publisher-manifest-jwks.v1",
+  "origin": "https://api.example.com",
+  "keys": [
+    {
+      "kid": "pub-key-1",
+      "kty": "OKP",
+      "crv": "Ed25519",
+      "x": "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc",
+      "public_hex": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+      "status": "active",
+      "not_before_s": 1767004800
+    }
+  ]
+}

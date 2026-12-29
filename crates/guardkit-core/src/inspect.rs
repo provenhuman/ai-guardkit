@@ -634,6 +634,7 @@ impl GuardCore {
             .iter()
             .map(|(k, v)| (k.clone(), (v.used, v.revoked)))
             .collect();
+        let (manifest_history, manifest_keys) = self.lock_manifest().export_state();
         StateSnapshot {
             origin_instance_id: Some(self.instance_id.clone()),
             sessions,
@@ -647,6 +648,8 @@ impl GuardCore {
             mcp_tool_pins,
             mcp_catalogs,
             mandate_usage,
+            manifest_history,
+            manifest_keys,
         }
     }
 
@@ -716,6 +719,10 @@ impl GuardCore {
                     entry.revoked |= revoked;
                 }
             }
+        }
+        if !snap.manifest_history.is_empty() || !snap.manifest_keys.is_empty() {
+            self.lock_manifest()
+                .import_state(snap.manifest_history, snap.manifest_keys);
         }
         merged_sessions
     }

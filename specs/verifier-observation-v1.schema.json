@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://provenhuman.fyi/schemas/verifier-observation-v1.schema.json",
+  "title": "Signed Verifier Observation (v1)",
+  "type": "object",
+  "required": ["observation", "observation_digest", "kid", "alg", "signature"],
+  "additionalProperties": false,
+  "properties": {
+    "observation": {
+      "type": "object",
+      "required": ["schema", "observer_id", "kid", "scope", "checked_at", "checked_s", "completeness", "events"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "guardkit.verifier-observation.v1" },
+        "observer_id": { "type": "string", "minLength": 1 },
+        "kid": { "type": "string", "minLength": 1 },
+        "scope": { "type": "string", "minLength": 1 },
+        "checked_at": { "type": "string", "format": "date-time" },
+        "checked_s": { "type": "integer", "minimum": 0 },
+        "manifest_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "manifest_revision": { "type": "integer", "minimum": 1 },
+        "prev_observation_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "completeness": {
+          "type": "object",
+          "additionalProperties": {
+            "enum": ["complete", "incomplete", "unavailable", "not_applicable"]
+          }
+        },
+        "observed_x402": { "type": "object" },
+        "observed_mcp": { "type": "object" },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["code", "scope", "field_or_tool", "compared_to"],
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "enum": [
+                  "PAYEE_CHANGED",
+                  "PRICE_CHANGED",
+                  "TOOL_DEFINITION_CHANGED",
+                  "TOOL_ADDED",
+                  "TOOL_REMOVED",
+                  "MANIFEST_MISMATCH",
+                  "OBSERVATION_STALE",
+                  "CATALOG_INCOMPLETE",
+                  "NO_HISTORY",
+                  "INCOMPARABLE"
+                ]
+              },
+              "scope": { "type": "string", "minLength": 1 },
+              "field_or_tool": { "type": "string", "minLength": 1 },
+              "compared_to": {
+                "enum": ["publisher_manifest", "observer_prev", "buyer_approved"]
+              },
+              "before": { "type": "string" },
+              "after": { "type": "string" },
+              "first_seen_at": { "type": "string", "format": "date-time" }
+            }
+          }
+        }
+      }
+    },
+    "observation_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "kid": { "type": "string", "minLength": 1 },
+    "alg": { "const": "EdDSA" },
+    "signature": { "type": "string", "pattern": "^[0-9a-f]{128}$" }
+  }
+}

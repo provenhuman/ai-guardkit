@@ -48,6 +48,7 @@ Although `guardkit` ships as a single static binary, **all optional gateway subs
 - `paywall.enabled = false`
 - `web_bot_auth.enabled = false`
 - `classifier.enabled = false` (and excluded at compile time unless built with `--features ml-classifier`)
+- `manifest.enabled = false` (signed approved-state manifests for MCP & x402; see [`docs/VERIFIED_MANIFEST_SPEC.md`](docs/VERIFIED_MANIFEST_SPEC.md))
 
 Operators should generate a focused config via `guardkit init --preset <anti-scraper|publisher|llm-gateway|mcp-gateway|agent-gateway>` so only the parsers needed for that deployment are active.
 

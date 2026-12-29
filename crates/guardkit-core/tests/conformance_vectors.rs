@@ -321,3 +321,181 @@ fn ja4h_and_aipref_tdm_rsl_conformance() {
     assert!(rsl.contains("https://rslstandard.org/rsl"));
     assert!(rsl.contains("ai-train"));
 }
+
+#[test]
+fn publisher_manifest_and_verifier_observation_conformance() {
+    use guardkit_core::manifest::{
+        build_mcp_profile, build_x402_profile_from_offers, format_rfc3339_utc,
+        parse_signing_key_hex, publisher_key_from_signing, sign_publisher_manifest,
+        sign_verifier_observation, verify_manifest_history_chain, verify_publisher_manifest,
+        verify_verifier_observation, CanonicalX402Offer, ComparisonBase, KeyStatus,
+        ManifestEndpointEntry, ManifestKeyDirectory, ObservationEvent, ObservationEventCode,
+        ProfileCompleteness, PublisherManifest, SignedPublisherManifest,
+        SignedVerifierObservation, VerifierObservation, PUBLISHER_MANIFEST_JWKS_SCHEMA,
+        PUBLISHER_MANIFEST_SCHEMA, VERIFIER_OBSERVATION_SCHEMA,
+    };
+    use guardkit_core::mcp::{hash_catalog_canonical, hash_tool_definition_v2, McpCatalogSnapshot};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    let examples_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples")
+        .join("verified-manifest");
+
+    // 1) Load & verify committed interop fixtures directly from disk
+    let jwks_raw = std::fs::read_to_string(examples_dir.join("jwks.json"))
+        .expect("examples/verified-manifest/jwks.json");
+    let jwks: ManifestKeyDirectory = serde_json::from_str(&jwks_raw).expect("valid JWKS JSON");
+    assert_eq!(jwks.schema, PUBLISHER_MANIFEST_JWKS_SCHEMA);
+    assert_eq!(jwks.origin, "https://api.example.com");
+
+    let x402_only: SignedPublisherManifest = serde_json::from_str(
+        &std::fs::read_to_string(examples_dir.join("x402-only-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let mcp_only: SignedPublisherManifest = serde_json::from_str(
+        &std::fs::read_to_string(examples_dir.join("mcp-only-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let combined: SignedPublisherManifest = serde_json::from_str(
+        &std::fs::read_to_string(examples_dir.join("combined-mcp-x402-manifest.json")).unwrap(),
+    )
+    .unwrap();
+
+    for (name, m, expected_profiles) in [
+        ("x402-only", &x402_only, vec!["x402"]),
+        ("mcp-only", &mcp_only, vec!["mcp"]),
+        ("combined", &combined, vec!["mcp", "x402"]),
+    ] {
+        assert_eq!(m.manifest.schema, PUBLISHER_MANIFEST_SCHEMA, "{name}");
+        assert_eq!(m.manifest.profiles, expected_profiles, "{name}");
+        verify_publisher_manifest(m, &jwks.keys, Some("https://api.example.com"))
+            .unwrap_or_else(|e| panic!("{name} failed verification: {e}"));
+        // Domain-binding mismatch must fail closed
+        assert!(
+            verify_publisher_manifest(m, &jwks.keys, Some("https://other.example.com")).is_err(),
+            "{name} must reject wrong origin"
+        );
+    }
+
+    // Verify independent history chain (rev 1 -> rev 2)
+    verify_manifest_history_chain(
+        &[x402_only.clone(), combined.clone()],
+        &jwks.keys,
+        Some("https://api.example.com"),
+    )
+    .unwrap();
+
+    // Verify revoked key rejects signed manifest
+    let mut revoked_keys = jwks.keys.clone();
+    revoked_keys[0].status = KeyStatus::Revoked;
+    assert!(verify_publisher_manifest(&combined, &revoked_keys, None).is_err());
+
+    // Verify canonical tool hash invariance (JSON key order does not affect catalog_sha256)
+    let tool_a = serde_json::json!({
+        "name": "search_docs",
+        "description": "Search indexed docs",
+        "inputSchema": {"type": "object", "required": ["q"], "properties": {"q": {"type": "string"}}},
+        "outputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": true}
+    });
+    let tool_b = serde_json::json!({
+        "annotations": {"readOnlyHint": true},
+        "outputSchema": {"type": "object"},
+        "inputSchema": {"properties": {"q": {"type": "string"}}, "required": ["q"], "type": "object"},
+        "description": "Search indexed docs",
+        "name": "search_docs"
+    });
+    assert_eq!(hash_tool_definition_v2(&tool_a), hash_tool_definition_v2(&tool_b));
+
+    // Verify signed verifier observation fixture
+    let obs_signed: SignedVerifierObservation = serde_json::from_str(
+        &std::fs::read_to_string(examples_dir.join("verifier-observation-payee-changed.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(obs_signed.observation.schema, VERIFIER_OBSERVATION_SCHEMA);
+    let obs_sk = parse_signing_key_hex(
+        "3333333333333333333333333333333333333333333333333333333333333333",
+    )
+    .unwrap();
+    let obs_pk = publisher_key_from_signing(&obs_sk, Some("dir-a-k1"), KeyStatus::Active, 1_767_004_800);
+    verify_verifier_observation(&obs_signed, &obs_pk.public_hex).unwrap();
+    assert_eq!(obs_signed.observation.events.len(), 1);
+    assert_eq!(
+        obs_signed.observation.events[0].code,
+        ObservationEventCode::PayeeChanged
+    );
+
+    // Silence unused imports when generator is not run
+    let _ = (
+        build_mcp_profile,
+        build_x402_profile_from_offers,
+        format_rfc3339_utc,
+        sign_publisher_manifest,
+        sign_verifier_observation,
+        CanonicalX402Offer {
+            scheme: "exact".into(),
+            network: "eip155:8453".into(),
+            asset: "USDC".into(),
+            amount: "50000".into(),
+            pay_to: "0x".into(),
+            max_timeout_seconds: 60,
+            resource: "https://api.example.com/mcp".into(),
+        },
+        ComparisonBase::ObserverPrev,
+        ManifestEndpointEntry {
+            scope: String::new(),
+            method: String::new(),
+            route: String::new(),
+            profiles: Vec::new(),
+            x402: None,
+            mcp: None,
+        },
+        ObservationEvent {
+            code: ObservationEventCode::NoHistory,
+            scope: String::new(),
+            field_or_tool: String::new(),
+            compared_to: ComparisonBase::ObserverPrev,
+            before: None,
+            after: None,
+            first_seen_at: None,
+        },
+        ProfileCompleteness::Complete,
+        PublisherManifest {
+            schema: String::new(),
+            origin: String::new(),
+            revision: 1,
+            updated_at: String::new(),
+            updated_s: 0,
+            profiles: Vec::new(),
+            prev_manifest_digest: None,
+            endpoints: Vec::new(),
+        },
+        VerifierObservation {
+            schema: String::new(),
+            observer_id: String::new(),
+            kid: String::new(),
+            scope: String::new(),
+            checked_at: String::new(),
+            checked_s: 0,
+            manifest_digest: None,
+            manifest_revision: None,
+            prev_observation_digest: None,
+            completeness: BTreeMap::new(),
+            observed_x402: None,
+            observed_mcp: None,
+            events: Vec::new(),
+        },
+        McpCatalogSnapshot {
+            schema_version: 2,
+            version: 1,
+            catalog_sha256: hash_catalog_canonical(&BTreeMap::new()),
+            tools_v1: BTreeMap::new(),
+            tools_v2: BTreeMap::new(),
+            observed_s: 0,
+        },
+    );
+}

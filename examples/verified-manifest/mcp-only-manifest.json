@@ -1,0 +1,40 @@
+{
+  "manifest": {
+    "schema": "guardkit.publisher-manifest.v1",
+    "origin": "https://api.example.com",
+    "revision": 1,
+    "updated_at": "2025-12-29T10:40:00Z",
+    "updated_s": 1767004800,
+    "profiles": [
+      "mcp"
+    ],
+    "endpoints": [
+      {
+        "scope": "POST https://api.example.com/mcp",
+        "method": "POST",
+        "route": "/mcp",
+        "profiles": [
+          "mcp"
+        ],
+        "mcp": {
+          "scope_key": "/mcp",
+          "protocol_versions": [
+            "2025-06-18",
+            "2026-07-28"
+          ],
+          "catalog_version": 1,
+          "catalog_schema_version": 2,
+          "catalog_sha256": "sha256:bda73c1b7f5e3da11a4140b8a2379dfa4ecf8db1aef7cd8b8b9bd922d5ebaa0d",
+          "tool_count": 1,
+          "tools_v2": {
+            "search_docs": "sha256:f4803c3cd474914bfa4c1165580a0288b32ad4b3d174d8a8508e8f0c95898621"
+          }
+        }
+      }
+    ]
+  },
+  "manifest_digest": "sha256:080e642bd570e4cdfaa342c68063cbe39d33b150adaabd95e54862b44b9f023e",
+  "kid": "pub-key-1",
+  "alg": "EdDSA",
+  "signature": "3d65c487ac6d6c88c9ed6f7e50358933a20cb04057fdbaa5f9318f11dd20a850cec43ef001a0b71811afc65c79e049630d0287a397eee9ed2e9f6ebc824ea906"
+}

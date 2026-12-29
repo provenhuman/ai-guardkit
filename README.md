@@ -63,6 +63,7 @@ Full multi-page documentation (EN & RU) is hosted live at **[provenhuman.fyi/doc
 | **Python (FastAPI / Django / Flask) & Rust (Axum)** | [Python & Rust Guide](https://provenhuman.fyi/docs/python-rust) | [`adapters/python/README.md`](adapters/python/README.md) · [`crates/guardkit-axum`](crates/guardkit-axum) |
 | **Observability, OTLP, Redis Sync, Threat Feed & DoS** | [Operations Guide](https://provenhuman.fyi/docs/operations) | [`deploy/grafana/guardkit-dashboard.json`](deploy/grafana/guardkit-dashboard.json) |
 | **Threat Model, Security Boundaries & Responsible Use** | — | [`THREAT_MODEL.md`](THREAT_MODEL.md) · [`SECURITY.md`](SECURITY.md) |
+| **Verified Manifest Spec (MCP & x402)** | — | [`docs/VERIFIED_MANIFEST_SPEC.md`](docs/VERIFIED_MANIFEST_SPEC.md) · [`examples/verified-manifest/`](examples/verified-manifest/) |
 
 ---
 

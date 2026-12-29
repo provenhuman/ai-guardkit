@@ -1,0 +1,104 @@
+# Verified Manifest & Verifier Observation Specification (v1)
+
+Open, vendor-neutral specification for publishing cryptographically signed approved-state manifests for **x402 v2** and **MCP** endpoints (`guardkit.publisher-manifest.v1`) and independent read-only directory/buyer observations (`guardkit.verifier-observation.v1`).
+
+> **Scope & Honest Security Boundary:** A valid publisher manifest proves **key continuity** and **which state the publisher explicitly approved** at `updated_at`. It does **not** prove seller benevolence, legal compliance, or runtime non-malice. Buyer agents and directories remain responsible for independent read-only checks and local spending policies (`allow` / `go_small` / `retry` / `stop`).
+
+---
+
+## 1. Independent Opt-In Profiles
+
+Both profiles are independent and opt-in:
+
+- **`x402` profile only:** endpoints exposing HTTP 402 / x402 v2 payment offers without MCP.
+- **`mcp` profile only:** MCP servers exposing `tools/list` catalogs without HTTP 402 monetization.
+- **Combined (`mcp` + `x402`):** monetized MCP servers publishing both approved tool definitions and payment terms under one signed endpoint entry.
+
+---
+
+## 2. Canonicalization & Hashing Rules
+
+All digests use lowercase SHA-256 with the `sha256:` prefix (`sha256:<64hex>`).
+
+- **Canonical JSON (`canonical_json_string`):** compact UTF-8 JSON with object keys sorted lexicographically at every nesting depth and zero extraneous whitespace.
+- **`pay_to_sha256`:** SHA-256 of canonical JSON map `{ "<offer_name>": { "asset": "...", "network": "<CAIP-2>", "pay_to": "..." } }`.
+- **`challenge_sha256`:** SHA-256 of canonical JSON map `{ "<offer_name>": <CanonicalX402Offer> }`.
+  - Note: when `pay_to` or `amount` changes, `challenge_sha256` naturally changes too. Downstream diffing MUST treat a `challenge_sha256` change caused by `PAYEE_CHANGED` or `PRICE_CHANGED` as a consequence rather than a second independent event.
+- **`tools_v2`:** sorted map of `tool_name -> sha256:<64hex>` where each tool hash covers `{schemaVersion: 2, name, description, inputSchema, outputSchema, annotations}` canonically.
+- **`catalog_sha256`:** SHA-256 over the sorted `(tool_name, tool_hash_v2)` pairs (invariant to JSON key order, whitespace, and `tools/list` pagination splits).
+- **`manifest_digest`:** SHA-256 of canonical JSON representation of the unsigned `manifest` object.
+
+---
+
+## 3. Publisher Manifest Envelope & Domain Binding
+
+Published read-only well-known endpoints (enabled via `manifest.enabled = true`):
+
+| Endpoint | Content |
+|---|---|
+| `GET /.well-known/guardkit-manifest.json` | Latest `SignedPublisherManifest` (strictly approved & non-revoked state; never includes `pending` drafts). |
+| `GET /.well-known/guardkit-manifest/history.json` | Ordered list of signed revisions (`guardkit.publisher-manifest-history.v1`). |
+| `GET /.well-known/guardkit-manifest/jwks.json` | Domain-bound Ed25519 key directory (`guardkit.publisher-manifest-jwks.v1`). |
+
+### Signing Domain Separation
+Signatures use Ed25519 (`alg: "EdDSA"`) encoded as 128 lowercase hex characters over:
+
+```text
+"guardkit/publisher-manifest/v1\n" + canonical_json_string(manifest)
+```
+
+### Origin Domain Binding
+`manifest.origin` MUST be normalized to lowercase `scheme://host[:port]` with no path, query, fragment, or userinfo. Verifiers MUST reject manifests whose `manifest.origin` does not match the origin fetched.
+
+### Monotonic Revision History
+- `manifest.revision` starts at `1` and strictly increases on every published update.
+- Every revision `> 1` MUST set `manifest.prev_manifest_digest` to the exact `manifest_digest` of the preceding revision.
+
+### Key Rotation & Revocation
+Every key in `jwks.json` carries a `status`:
+- **`active`:** currently signs newly published revisions.
+- **`rotated`:** retired from active signing, still accepted when verifying historical revisions published prior to revocation.
+- **`revoked`:** MUST be rejected by verifiers (carries `revoked_at`, `revoked_at_s`, and optional `revocation_reason`).
+
+Default `kid` is the RFC 7638 JWK Thumbprint (`base64url(sha256({"crv":"Ed25519","kty":"OKP","x":"..."}))`).
+
+---
+
+## 4. Verifier Observation Schema (`guardkit.verifier-observation.v1`)
+
+Independent directories and local buyer verifiers sign **their own** read-only observations using a separate domain prefix:
+
+```text
+"guardkit/verifier-observation/v1\n" + canonical_json_string(observation)
+```
+
+Key design invariants:
+- **`publisher.updated_at` vs. `observation.checked_at`:** distinct timestamps — never conflated.
+- **`first_seen_at`:** when *that specific observer* first saw a change (not a claim about when the server operator changed it).
+- **Per-profile completeness:** `complete` | `incomplete` | `unavailable` | `not_applicable`. Human-readable summaries may state "unchanged" **only** for profiles marked `complete`.
+- **No brand coupling or auto-trust:** observations from multiple independent observers are verified independently; discrepancies are surfaced alongside sources and timestamps rather than averaged into a single badge.
+- **Canonical event vocabulary:**
+  - `PAYEE_CHANGED`
+  - `PRICE_CHANGED`
+  - `TOOL_DEFINITION_CHANGED`
+  - `TOOL_ADDED`
+  - `TOOL_REMOVED`
+  - `MANIFEST_MISMATCH`
+  - `OBSERVATION_STALE` *(computed at verification time by the buyer)*
+  - `CATALOG_INCOMPLETE`
+  - `NO_HISTORY`
+  - `INCOMPARABLE`
+
+---
+
+## 5. Offline Verification & Interoperability
+
+Verify any manifest JSON offline with the `guardkit` CLI:
+
+```bash
+guardkit --verify-manifest examples/verified-manifest/combined-mcp-x402-manifest.json \
+  --jwks examples/verified-manifest/jwks.json \
+  --origin https://api.example.com
+```
+
+See JSON Schemas in [`specs/`](../specs/) and reproducible signed fixtures in [`examples/verified-manifest/`](../examples/verified-manifest/).

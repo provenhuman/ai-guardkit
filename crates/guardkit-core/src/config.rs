@@ -3,8 +3,8 @@
 use serde::Deserialize;
 
 use crate::{
-    allowlist, classifier, consent, ja4, labyrinth, llm, mandate, mcp, obs, paywall, policy_dsl,
-    random_hex, ratelimit, threat_feed, web_bot_auth,
+    allowlist, classifier, consent, ja4, labyrinth, llm, mandate, manifest, mcp, obs, paywall,
+    policy_dsl, random_hex, ratelimit, threat_feed, web_bot_auth,
 };
 
 pub const DEFAULT_WATERMARK_SECRET: &str = "guardkit-default-wm-key";
@@ -60,6 +60,9 @@ pub struct Config {
     /// Optional rolling-window false-positive spike guard (circuit-breaker with optional auto-shadow).
     #[serde(default)]
     pub fp_guard: FpGuardCfg,
+    /// Optional Ed25519-signed publisher verified manifest for MCP & x402 (`/.well-known/guardkit-manifest.json`).
+    #[serde(default)]
+    pub manifest: manifest::ManifestCfg,
 }
 
 /// Rolling-window false-positive spike guard (circuit-breaker).
@@ -419,6 +422,7 @@ impl Default for Config {
             policies: Vec::new(),
             classifier: classifier::ClassifierCfg::default(),
             fp_guard: FpGuardCfg::default(),
+            manifest: manifest::ManifestCfg::default(),
         }
     }
 }
@@ -572,6 +576,17 @@ impl Config {
             && self.paywall.receipt_secret == paywall::DEFAULT_PAYWALL_SECRET
         {
             out.push("paywall.receipt_secret");
+        }
+        if self.manifest.enabled
+            && self
+                .manifest
+                .signing_key_hex
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            out.push("manifest.signing_key_hex (ephemeral)");
         }
         out
     }

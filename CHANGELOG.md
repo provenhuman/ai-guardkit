@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
+### Added
+- **Publisher Verified Manifest (`guardkit.publisher-manifest.v1`):** opt-in `manifest` config module (`guardkit_core::manifest`, `#![forbid(unsafe_code)]`, zero new dependencies) publishing Ed25519-signed approved-state manifests with independent `x402` and `mcp` profiles:
+  - Canonical SHA-256 digests (`pay_to_sha256`, `challenge_sha256`, `catalog_sha256`, `tools_v2`, `manifest_digest`) invariant to JSON key order, whitespace, and `tools/list` pagination splits.
+  - Public read-only well-known endpoints when `manifest.enabled = true`: `/.well-known/guardkit-manifest.json`, `/.well-known/guardkit-manifest/history.json`, and `/.well-known/guardkit-manifest/jwks.json`.
+  - Strict origin domain binding, domain-separated Ed25519 signing (`guardkit/publisher-manifest/v1\n`), monotonic revision history (`prev_manifest_digest` chain), key rotation (`active` -> `rotated`), and revocation (`revoked` rejected during verification).
+  - Strictly excludes unapproved `pending` or `revoked` MCP catalog drafts; explicit `POST /mcp/pins` (`approve_scope`, `restore_scope`, `revoke_scope`) auto-publishes a fresh signed manifest revision.
+  - Admin endpoints: `GET /manifest`, `POST /manifest/publish`, `POST /manifest/keys/rotate`, `POST /manifest/keys/revoke`.
+  - Offline CLI verification: `guardkit --verify-manifest FILE --jwks FILE [--origin URL]`.
+  - Persistence via `StateSnapshot` (`manifest_history`, `manifest_keys`), startup validation, `default_secret_warnings` fail-closed check for missing persistent `signing_key_hex`, and `guardkit doctor` checks (`manifest_enabled` / `manifest_ephemeral_key` / `manifest_invalid`).
+- **Verifier Observation Schema (`guardkit.verifier-observation.v1`):** domain-separated Ed25519-signed observation schema separating `publisher.updated_at` from `observation.checked_at`, tracking per-profile completeness (`complete`/`incomplete`/`unavailable`/`not_applicable`), observer `first_seen_at`, and the canonical event vocabulary (`PAYEE_CHANGED`, `PRICE_CHANGED`, `TOOL_DEFINITION_CHANGED`, `TOOL_ADDED`, `TOOL_REMOVED`, `MANIFEST_MISMATCH`, `OBSERVATION_STALE`, `CATALOG_INCOMPLETE`, `NO_HISTORY`, `INCOMPARABLE`).
+- **Open Spec, JSON Schemas & Signed Interop Examples:** added `docs/VERIFIED_MANIFEST_SPEC.md`, Draft 2020-12 JSON Schemas (`specs/publisher-manifest-v1.schema.json`, `specs/verifier-observation-v1.schema.json`), and reproducible signed fixtures under `examples/verified-manifest/` verified in `crates/guardkit-core/tests/conformance_vectors.rs`.
+
 ## [0.4.2] - 2026-12-29
 
 ### Added

@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://provenhuman.fyi/schemas/publisher-manifest-v1.schema.json",
+  "title": "Signed Publisher Verified Manifest (v1)",
+  "type": "object",
+  "required": ["manifest", "manifest_digest", "kid", "alg", "signature"],
+  "additionalProperties": false,
+  "properties": {
+    "manifest": {
+      "type": "object",
+      "required": ["schema", "origin", "revision", "updated_at", "updated_s", "profiles", "endpoints"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "const": "guardkit.publisher-manifest.v1" },
+        "origin": { "type": "string", "pattern": "^https?://[^/@?#\\s]+$" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "updated_s": { "type": "integer", "minimum": 0 },
+        "profiles": {
+          "type": "array",
+          "items": { "enum": ["mcp", "x402"] },
+          "uniqueItems": true
+        },
+        "prev_manifest_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "endpoints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["scope", "method", "route", "profiles"],
+            "additionalProperties": false,
+            "properties": {
+              "scope": { "type": "string", "minLength": 1 },
+              "method": { "type": "string", "minLength": 1 },
+              "route": { "type": "string", "pattern": "^/" },
+              "profiles": {
+                "type": "array",
+                "items": { "enum": ["mcp", "x402"] },
+                "uniqueItems": true
+              },
+              "x402": {
+                "type": "object",
+                "required": ["x402_version", "offers", "pay_to_sha256", "challenge_sha256"],
+                "additionalProperties": false,
+                "properties": {
+                  "x402_version": { "const": 2 },
+                  "offers": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "object",
+                      "required": ["scheme", "network", "asset", "amount", "pay_to", "max_timeout_seconds", "resource"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "scheme": { "type": "string", "minLength": 1 },
+                        "network": { "type": "string", "pattern": "^[^:]+:[^:]+$" },
+                        "asset": { "type": "string", "minLength": 1 },
+                        "amount": { "type": "string", "pattern": "^[0-9]+$" },
+                        "pay_to": { "type": "string", "minLength": 1 },
+                        "max_timeout_seconds": { "type": "integer", "minimum": 1 },
+                        "resource": { "type": "string", "minLength": 1 }
+                      }
+                    }
+                  },
+                  "pay_to_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "challenge_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+                }
+              },
+              "mcp": {
+                "type": "object",
+                "required": ["scope_key", "protocol_versions", "catalog_version", "catalog_schema_version", "catalog_sha256", "tool_count", "tools_v2"],
+                "additionalProperties": false,
+                "properties": {
+                  "scope_key": { "type": "string", "minLength": 1 },
+                  "protocol_versions": { "type": "array", "items": { "type": "string" } },
+                  "catalog_version": { "type": "integer", "minimum": 1 },
+                  "catalog_schema_version": { "const": 2 },
+                  "catalog_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                  "tool_count": { "type": "integer", "minimum": 0 },
+                  "tools_v2": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "manifest_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "kid": { "type": "string", "minLength": 1 },
+    "alg": { "const": "EdDSA" },
+    "signature": { "type": "string", "pattern": "^[0-9a-f]{128}$" }
+  }
+}
