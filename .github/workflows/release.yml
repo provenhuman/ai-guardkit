@@ -4,12 +4,20 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      macos_only:
+        description: "Test only the macOS arm64 build without publishing a release or Docker image"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   build-binaries:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.macos_only }}
     permissions:
       contents: read
     strategy:
@@ -54,7 +62,6 @@ jobs:
           path: dist/${{ matrix.archive }}
 
   build-macos:
-    if: ${{ github.event_name == 'workflow_dispatch' }}
     permissions:
       contents: read
     runs-on: macos-latest
@@ -81,7 +88,8 @@ jobs:
           path: dist/guardkit-macos-arm64.tar.gz
 
   publish-release:
-    needs: build-binaries
+    needs: [build-binaries, build-macos]
+    if: ${{ always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build-binaries.result == 'success' }}
     permissions:
       contents: write
       id-token: write
@@ -120,6 +128,7 @@ jobs:
 
   publish-docker:
     needs: build-binaries
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     permissions:
       contents: read
       packages: write
