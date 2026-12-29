@@ -171,7 +171,7 @@ When your backend application needs to enforce `X-Guard-Origin-Token` and read G
 
 | Stack | Integration | Location |
 |---|---|---|
-| **Java / Spring Boot 3** | Zero-dep `guardkit-java-core` + `guardkit-spring-boot-starter` (`X-Guard-Origin-Token` constant-time check, `GuardContext`, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`) | [`adapters/java/`](../adapters/java/) |
+| **Java / Spring Boot 3 & 4** | Zero-dep `guardkit-java-core` + `guardkit-spring-boot-starter` (SB 3.5.x) & `guardkit-spring-boot4-starter` (SB 4.x) (`X-Guard-Origin-Token` constant-time check, `GuardContext`, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`) | [`adapters/java/`](../adapters/java/) |
 | **Rust / Axum / Tower** | Embedded Tower middleware (`guardkit-axum`) | [`crates/guardkit-axum/`](../crates/guardkit-axum/) |
 | **Python (WSGI / Django / ASGI)** | Lightweight companion middleware | [`adapters/python/`](../adapters/python/) |
 | **Node.js (Express / Fastify)** | Lightweight companion middleware | [`adapters/node/`](../adapters/node/) |

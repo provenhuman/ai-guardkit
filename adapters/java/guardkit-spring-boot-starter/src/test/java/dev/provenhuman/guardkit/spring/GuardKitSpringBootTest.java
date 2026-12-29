@@ -43,6 +43,12 @@ class GuardKitSpringBootTest {
     private MockMvc mockMvc;
 
     @Test
+    void usesSpringBoot3Runtime() {
+        String version = org.springframework.boot.SpringBootVersion.getVersion();
+        assertTrue(version != null && version.startsWith("3."), "Expected Spring Boot 3.x, got: " + version);
+    }
+
+    @Test
     void rejectsDirectBypassWithoutOriginToken() throws Exception {
         mockMvc.perform(get("/api/whoami")
                         .header(GuardHeaders.ACTION, "allow")

@@ -2,13 +2,21 @@
 """Zero-dependency offline calibration & training script for GuardKit's optional
 `--features ml-classifier` local behavioral model (`classifier.model_path`).
 
-Reads labeled `--log-json` NDJSON rows (each row having `"label": "benign" | "bot"`
-or `"label": 0 | 1`), constructs the exact 16-element `(value, observed_mask)` vector
-used by `crates/guardkit-core/src/classifier.rs`, fits an L2-regularized logistic model
-with observed-mask weights strictly pinned to 0.0 (so unobserved channels NEVER shift
-the risk score), calibrates the threshold using the exact exported `f32` weights with
-`p >= threshold` semantics, validates on an independent holdout window, and refuses to
-export if no threshold satisfies `FPR <= max_fpr` (`no_feasible_threshold`).
+Reads labeled NDJSON rows from either:
+  1. `obs.shadow_feature_export_path` (`"schema": "guardkit.features.v1"` with an
+     `"observed_features"` dict containing exact `[0.0, 1.0]` values or `null`), OR
+  2. `--log-json` NDJSON rows (legacy heuristic extraction when no `"schema"`,
+     `"observed_features"`, or `"ml_features"` field is present), OR
+  3. explicit `"ml_features"` 8-element list matching `FEATURE_NAMES` order.
+
+Every row must carry an independent outcome `"label"` (`"benign" | "bot"` or `0 | 1`);
+the gateway's own `"action"` is NOT an outcome label. Constructs the exact 16-element
+`(value, observed_mask)` vector used by `crates/guardkit-core/src/classifier.rs`, fits an
+L2-regularized logistic model with observed-mask weights strictly pinned to 0.0 (so
+unobserved channels NEVER shift the risk score), calibrates the threshold using the
+exact exported `f32` weights with `p >= threshold` semantics, validates on an independent
+holdout window, and refuses to export if no threshold satisfies `FPR <= max_fpr`
+(`no_feasible_threshold`).
 
 Usage:
   python3 tools/train_classifier.py --logs labeled_train.ndjson --eval-logs labeled_holdout.ndjson --out model.json --max-fpr 0.01
@@ -33,6 +41,8 @@ FEATURE_NAMES = [
     "js_automated",
     "js_clock_skew",
 ]
+SHADOW_FEATURE_SCHEMA = "guardkit.features.v1"
+EXPECTED_FEATURE_KEYS = frozenset(FEATURE_NAMES)
 INPUT_DIM = len(FEATURE_NAMES) * 2
 ENFORCED_ACTIONS = {"tarpit", "paywall", "challenge", "trap", "block"}
 STATIC_EXTS = (
@@ -78,14 +88,61 @@ def _is_navigation_candidate(method: str, path: str) -> bool:
     return not any(base.endswith(ext) for ext in STATIC_EXTS)
 
 
+def _validate_feature_value(name: str, val) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"feature '{name}' must be a finite number in [0.0, 1.0] or null, got {type(val).__name__}")
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0 or f > 1.0:
+        raise ValueError(f"feature '{name}' must be a finite number in [0.0, 1.0], got {val!r}")
+    return f
+
+
 def extract_features(row: dict) -> tuple[list[float], int]:
-    """Encode a `--log-json` or core snapshot row into the exact 16-element `(val, observed)`
-    vector expected by `guardkit_core::classifier::BehavioralFeatures::to_input_vec()`."""
-    # Prefer exact versioned snapshot emitted by GuardCore when present
-    raw_snap = row.get("ml_features")
-    if isinstance(raw_snap, list) and len(raw_snap) == len(FEATURE_NAMES):
+    """Encode a `guardkit.features.v1` snapshot, explicit `ml_features` list, or `--log-json`
+    row into the exact 16-element `(val, observed)` vector expected by
+    `guardkit_core::classifier::BehavioralFeatures::to_input_vec()`."""
+    has_schema = "schema" in row and row["schema"] is not None
+    has_observed = "observed_features" in row
+    has_ml = "ml_features" in row and row["ml_features"] is not None
+
+    if (has_observed and has_ml) or (has_schema and has_ml):
+        raise ValueError(
+            "conflicting feature representations: provide either ('schema' + 'observed_features') "
+            "or 'ml_features', not both"
+        )
+
+    if has_schema or has_observed:
+        schema = row.get("schema")
+        if schema != SHADOW_FEATURE_SCHEMA:
+            raise ValueError(
+                f"unsupported feature export schema {schema!r}; expected {SHADOW_FEATURE_SCHEMA!r}"
+            )
+        obs_map = row.get("observed_features")
+        if not isinstance(obs_map, dict):
+            raise ValueError(
+                f"{SHADOW_FEATURE_SCHEMA} row must contain an 'observed_features' object"
+            )
+        actual_keys = set(obs_map.keys())
+        if actual_keys != EXPECTED_FEATURE_KEYS:
+            missing = sorted(EXPECTED_FEATURE_KEYS - actual_keys)
+            extra = sorted(actual_keys - EXPECTED_FEATURE_KEYS)
+            raise ValueError(
+                f"{SHADOW_FEATURE_SCHEMA} 'observed_features' key mismatch "
+                f"(missing={missing}, extra={extra})"
+            )
         slots: list[float | None] = [
-            None if v is None else max(0.0, min(1.0, float(v))) for v in raw_snap
+            _validate_feature_value(name, obs_map[name]) for name in FEATURE_NAMES
+        ]
+    elif has_ml:
+        raw_snap = row.get("ml_features")
+        if not isinstance(raw_snap, list) or len(raw_snap) != len(FEATURE_NAMES):
+            raise ValueError(
+                f"'ml_features' must be a list of length {len(FEATURE_NAMES)}"
+            )
+        slots = [
+            _validate_feature_value(name, val) for name, val in zip(FEATURE_NAMES, raw_snap)
         ]
     else:
         sigs = set(row.get("signals") or [])
@@ -135,7 +192,7 @@ def extract_features(row: dict) -> tuple[list[float], int]:
     obs = 0
     for i, val in enumerate(slots):
         if val is not None:
-            vec[i * 2] = max(0.0, min(1.0, float(val)))
+            vec[i * 2] = val
             vec[i * 2 + 1] = 1.0
             obs += 1
     return vec, obs
@@ -316,7 +373,7 @@ def load_labeled_ndjson_with_actions(
     ys: list[int] = []
     actions: list[str | None] = []
     skipped_sparse = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         s = line.strip()
         if not s or not s.startswith("{"):
             continue
@@ -324,7 +381,10 @@ def load_labeled_ndjson_with_actions(
         lbl = parse_label(row.get("label"))
         if lbl is None:
             continue
-        vec, obs = extract_features(row)
+        try:
+            vec, obs = extract_features(row)
+        except ValueError as exc:
+            raise ValueError(f"{path}:{line_no}: {exc}") from exc
         if obs < min_observed:
             skipped_sparse += 1
             continue
@@ -369,8 +429,16 @@ def _temporal_split(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Train & calibrate GuardKit local behavioral model JSON")
-    ap.add_argument("--logs", required=True, help="Path to labeled --log-json NDJSON file (train)")
-    ap.add_argument("--eval-logs", default=None, help="Optional independent holdout NDJSON file")
+    ap.add_argument(
+        "--logs",
+        required=True,
+        help="Path to labeled guardkit.features.v1 (obs.shadow_feature_export_path) or --log-json NDJSON file (train)",
+    )
+    ap.add_argument(
+        "--eval-logs",
+        default=None,
+        help="Optional independent labeled holdout NDJSON file (same supported formats)",
+    )
     ap.add_argument("--out", required=True, help="Output path for BehavioralModel JSON")
     ap.add_argument("--max-fpr", type=float, default=0.01, help="Maximum allowed benign FPR (default: 0.01)")
     ap.add_argument("--min-observed", type=int, default=3, help="Minimum observed features per training row")
@@ -379,18 +447,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--l2", type=float, default=0.05)
     args = ap.parse_args(argv)
 
-    xs, ys, actions, skipped = load_labeled_ndjson_with_actions(
-        Path(args.logs), min_observed=args.min_observed
-    )
+    try:
+        xs, ys, actions, skipped = load_labeled_ndjson_with_actions(
+            Path(args.logs), min_observed=args.min_observed
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if not xs or len(set(ys)) < 2:
         print("error: need both benign (0) and bot (1) labeled rows with >= min_observed features", file=sys.stderr)
         return 2
 
     if args.eval_logs:
         tr_x, tr_y = xs, ys
-        ev_x, ev_y, ev_a, ev_skipped = load_labeled_ndjson_with_actions(
-            Path(args.eval_logs), min_observed=args.min_observed
-        )
+        try:
+            ev_x, ev_y, ev_a, ev_skipped = load_labeled_ndjson_with_actions(
+                Path(args.eval_logs), min_observed=args.min_observed
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         ev_benign = sum(1 for y in ev_y if y == 0)
         if not ev_x or ev_benign == 0:
             print(

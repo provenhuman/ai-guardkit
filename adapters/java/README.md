@@ -1,6 +1,6 @@
-# AI GuardKit Java / Spring Boot 3 Companion
+# AI GuardKit Java / Spring Boot 3 & 4 Companion
 
-A thin, fail-closed Java 17+ companion library (`guardkit-java-core` + `guardkit-spring-boot-starter`) for protecting **Spring Boot 3, Quarkus, Micronaut, Tomcat, Netty, and Java MCP servers** behind the `guardkit` Rust reverse proxy.
+A thin, fail-closed Java 17+ companion library (`guardkit-java-core` + `guardkit-spring-boot-starter` for Spring Boot 3 + `guardkit-spring-boot4-starter` for Spring Boot 4) for protecting **Spring Boot 3, Spring Boot 4, Quarkus, Micronaut, Tomcat, Netty, and Java MCP servers** behind the `guardkit` Rust reverse proxy.
 
 ## Why Sidecar / Reverse Proxy + Thin JAR (Instead of an In-JVM Engine)?
 
@@ -18,11 +18,12 @@ For JVM workloads, running `guardkit` as an out-of-process Rust perimeter proxy 
 | Module | Dependencies | Purpose |
 |---|---|---|
 | `guardkit-java-core` | **Zero** (pure Java 17) | Constant-time `X-Guard-Origin-Token` verification, sanitized `X-Guard-*` header parser, strict path normalizer, policy engine, `GuardContextHolder`, annotations. |
-| `guardkit-spring-boot-starter` | Spring Boot 3 / Jakarta Servlet 6 / SLF4J | Auto-configured `OncePerRequestFilter`, `HandlerInterceptor` for `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, `GuardContext` MVC argument resolver, automatic SLF4J MDC population & cleanup. |
+| `guardkit-spring-boot-starter` | Spring Boot 3.5.x / Jakarta Servlet 6 / SLF4J | Auto-configured `OncePerRequestFilter`, `HandlerInterceptor` for `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, `GuardContext` MVC argument resolver, automatic SLF4J MDC population & cleanup. |
+| `guardkit-spring-boot4-starter` | Spring Boot 4.2.x (Spring Framework 7.x) / Jakarta Servlet 6 / SLF4J | Same auto-configuration, package, YAML properties, and security contract as the Spring Boot 3 starter, built and tested against Spring Boot 4 BOM and modularized starters. |
 
 ---
 
-## Quick Start (Spring Boot 3)
+## Quick Start (Spring Boot 3 & 4)
 
 ### 1. Build & Install Locally
 
@@ -30,15 +31,25 @@ For JVM workloads, running `guardkit` as an out-of-process Rust perimeter proxy 
 mvn -f adapters/java/pom.xml test install
 ```
 
-Add the starter dependency to your Spring Boot application:
+Add the starter matching your Spring Boot major version:
 
 ```xml
+<!-- Spring Boot 3.5.x -->
 <dependency>
     <groupId>dev.provenhuman.guardkit</groupId>
     <artifactId>guardkit-spring-boot-starter</artifactId>
-    <version>0.2.1</version>
+    <version>0.3.0</version>
+</dependency>
+
+<!-- Spring Boot 4.x (Spring Framework 7.x) -->
+<dependency>
+    <groupId>dev.provenhuman.guardkit</groupId>
+    <artifactId>guardkit-spring-boot4-starter</artifactId>
+    <version>0.3.0</version>
 </dependency>
 ```
+
+Migrating from Spring Boot 3 to Spring Boot 4 only requires changing `<artifactId>` from `guardkit-spring-boot-starter` to `guardkit-spring-boot4-starter`; package names, annotations, and `guardkit.*` properties are identical.
 
 ### 2. Configure Shared Origin Secret (Fail-Closed)
 
@@ -125,6 +136,8 @@ Missing observations never automatically raise the risk score. By default `requi
 | `X-Guard-Action` | `allow`, `allow_with_notice`, `warn`, `tarpit`, `block` | `action()` |
 | `X-Guard-Score` | `0`..`100` | `score()` |
 | `X-Guard-JA4` | `t13d1516h2_8daaf6152771_b186095e22b6` | `ja4()` |
+| `X-Guard-JA4H` | `ge11cn20enus_60ca1bd65281_000000000000_000000000000` | `ja4h()` |
+| `X-Guard-H2FP` | `h2_fbd1beaae90a` | `h2fp()` |
 | `X-Guard-TLS-Browser` | `true` / `false` | `tlsBrowser()` |
 | `X-Guard-Proto` | `h2`, `http/1.1` | `proto()` |
 | `X-Guard-Agent` | `verified:<id>` or `web-bot-auth:<operator>` | `agent()`, `isVerifiedAgent()`, `verifiedAgentIdentity()` |

@@ -6,11 +6,11 @@
 
     <groupId>dev.provenhuman.guardkit</groupId>
     <artifactId>guardkit-java-parent</artifactId>
-    <version>0.2.1</version>
+    <version>0.3.0</version>
     <packaging>pom</packaging>
 
     <name>AI GuardKit Java Companion</name>
-    <description>Thin fail-closed Java / Spring Boot 3 companion adapter for the AI GuardKit Rust reverse proxy and MCP Security Gateway.</description>
+    <description>Thin fail-closed Java / Spring Boot 3 &amp; Spring Boot 4 companion adapters for the AI GuardKit Rust reverse proxy and MCP Security Gateway.</description>
     <url>https://github.com/provenhuman/ai-guardkit</url>
 
     <licenses>
@@ -27,23 +27,19 @@
     <modules>
         <module>guardkit-java-core</module>
         <module>guardkit-spring-boot-starter</module>
+        <module>guardkit-spring-boot4-starter</module>
     </modules>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>17</maven.compiler.release>
         <spring-boot.version>3.5.16</spring-boot.version>
+        <spring-boot4.version>4.2.1</spring-boot4.version>
+        <junit.version>5.12.2</junit.version>
     </properties>
 
     <dependencyManagement>
         <dependencies>
-            <dependency>
-                <groupId>org.springframework.boot</groupId>
-                <artifactId>spring-boot-dependencies</artifactId>
-                <version>${spring-boot.version}</version>
-                <type>pom</type>
-                <scope>import</scope>
-            </dependency>
             <dependency>
                 <groupId>dev.provenhuman.guardkit</groupId>
                 <artifactId>guardkit-java-core</artifactId>

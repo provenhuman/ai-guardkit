@@ -7,12 +7,24 @@
     <parent>
         <groupId>dev.provenhuman.guardkit</groupId>
         <artifactId>guardkit-java-parent</artifactId>
-        <version>0.2.1</version>
+        <version>0.3.0</version>
     </parent>
 
     <artifactId>guardkit-spring-boot-starter</artifactId>
     <name>AI GuardKit Spring Boot 3 Starter</name>
     <description>Spring Boot 3 / Jakarta Servlet auto-configured companion for AI GuardKit: origin token verification, GuardContext injection, SLF4J MDC, and @RequireHuman/@RequireVerifiedAgent/@RequirePaidX402 enforcement.</description>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring-boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>

@@ -182,6 +182,131 @@ class TrainClassifierTests(unittest.TestCase):
                 self.assertEqual(rc, expected_rc, f"failed exact boundary for 3/{total_b}")
                 self.assertEqual(out_p.exists(), expected_rc == 0)
 
+    def test_direct_shadow_feature_export_v1_exact_and_order_independent(self):
+        # Mirror GuardCore's `guardkit.features.v1` JSONL shape including fractional nav_velocity_ratio,
+        # missing_accept_lang/missing_sec_fetch=1, null unobserved slots, and permuted dict key order.
+        base_obs = {
+            "tls_non_browser": 0.0,
+            "ua_automated": 0.0,
+            "missing_accept_lang": 1.0,
+            "missing_sec_fetch": 1.0,
+            "timing_regularity": None,
+            "nav_velocity_ratio": 0.125,
+            "js_automated": None,
+            "js_clock_skew": None,
+        }
+        reversed_obs = dict(reversed(list(base_obs.items())))
+        row_a = {
+            "schema": "guardkit.features.v1",
+            "label": 0,
+            "method": "GET",
+            "path": "/docs/start",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+            "observed_features": base_obs,
+        }
+        row_b = {**row_a, "observed_features": reversed_obs}
+        sparse_post = {
+            "schema": "guardkit.features.v1",
+            "label": 0,
+            "method": "POST",
+            "path": "/docs/start",
+            "signals": [],
+            "unknowns": ["tls_unterminated", "js_unobserved", "timing_insufficient"],
+            "observed_features": {
+                "tls_non_browser": None,
+                "ua_automated": 0.0,
+                "missing_accept_lang": 0.0,
+                "missing_sec_fetch": None,
+                "timing_regularity": None,
+                "nav_velocity_ratio": None,
+                "js_automated": None,
+                "js_clock_skew": None,
+            },
+        }
+        vec_a, obs_a = tc.extract_features(row_a)
+        vec_b, obs_b = tc.extract_features(row_b)
+        self.assertEqual(vec_a, vec_b)
+        self.assertEqual(obs_a, 5)
+        self.assertEqual(obs_b, 5)
+        # Ensure exact values (no heuristic fallback zeroing missing_accept_lang/missing_sec_fetch/nav_velocity_ratio)
+        self.assertEqual(vec_a[4:6], [1.0, 1.0])     # missing_accept_lang
+        self.assertEqual(vec_a[6:8], [1.0, 1.0])     # missing_sec_fetch
+        self.assertEqual(vec_a[8:10], [0.0, 0.0])    # timing_regularity = null
+        self.assertEqual(vec_a[10:12], [0.125, 1.0]) # nav_velocity_ratio
+        self.assertEqual(vec_a[12:14], [0.0, 0.0])   # js_automated = null
+        self.assertEqual(vec_a[14:16], [0.0, 0.0])   # js_clock_skew = null
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "v1.jsonl"
+            p.write_text("\n".join(json.dumps(r) for r in [row_a, row_b, sparse_post]) + "\n", encoding="utf-8")
+            xs0, ys0, _, skip0 = tc.load_labeled_ndjson_with_actions(p, min_observed=0)
+            self.assertEqual((len(xs0), ys0, skip0), (3, [0, 0, 0], 0))
+            xs3, _, _, skip3 = tc.load_labeled_ndjson_with_actions(p, min_observed=3)
+            self.assertEqual((len(xs3), skip3), (2, 1))
+
+    def test_shadow_feature_export_validation_rejects_bad_rows_without_fallback(self):
+        valid_obs = {name: 0.0 for name in tc.FEATURE_NAMES}
+        valid_obs["js_automated"] = None
+
+        bad_rows = [
+            # Unknown schema version
+            {"schema": "guardkit.features.v2", "label": 0, "observed_features": valid_obs},
+            # Missing schema with observed_features
+            {"label": 0, "observed_features": valid_obs},
+            # Missing key
+            {
+                "schema": "guardkit.features.v1",
+                "label": 0,
+                "observed_features": {k: v for k, v in valid_obs.items() if k != "js_clock_skew"},
+            },
+            # Extra key
+            {
+                "schema": "guardkit.features.v1",
+                "label": 0,
+                "observed_features": {**valid_obs, "extra_field": 0.0},
+            },
+            # Non-dict observed_features
+            {"schema": "guardkit.features.v1", "label": 0, "observed_features": [0.0] * 8},
+            # Conflict between observed_features and ml_features
+            {
+                "schema": "guardkit.features.v1",
+                "label": 0,
+                "observed_features": valid_obs,
+                "ml_features": [0.0] * 8,
+            },
+            # Bool value rejected
+            {"schema": "guardkit.features.v1", "label": 0, "observed_features": {**valid_obs, "ua_automated": True}},
+            # String value rejected
+            {"schema": "guardkit.features.v1", "label": 0, "observed_features": {**valid_obs, "ua_automated": "0.5"}},
+            # Non-finite values rejected
+            {"schema": "guardkit.features.v1", "label": 0, "observed_features": {**valid_obs, "ua_automated": float("nan")}},
+            {"schema": "guardkit.features.v1", "label": 0, "observed_features": {**valid_obs, "ua_automated": float("inf")}},
+            # Out-of-range values rejected
+            {"schema": "guardkit.features.v1", "label": 0, "observed_features": {**valid_obs, "ua_automated": -0.01}},
+            {"schema": "guardkit.features.v1", "label": 0, "observed_features": {**valid_obs, "ua_automated": 1.01}},
+            # Malformed ml_features (no silent heuristic fallback)
+            {"label": 0, "ml_features": [0.0] * 7, "signals": ["ua_suspicious"]},
+            {"label": 0, "ml_features": "bad", "signals": ["ua_suspicious"]},
+        ]
+
+        for idx, bad in enumerate(bad_rows):
+            with self.subTest(case=idx):
+                with self.assertRaises(ValueError):
+                    tc.extract_features(bad)
+
+        # CLI must fail closed with exit code 2 and write no model file
+        with tempfile.TemporaryDirectory() as td:
+            bad_p = Path(td) / "bad.jsonl"
+            out_p = Path(td) / "model.json"
+            bad_p.write_text(
+                json.dumps({"schema": "guardkit.features.v9", "label": 0, "observed_features": valid_obs}) + "\n",
+                encoding="utf-8",
+            )
+            rc = tc.main(["--logs", str(bad_p), "--out", str(out_p)])
+            self.assertEqual(rc, 2)
+            self.assertFalse(out_p.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -140,7 +140,7 @@ No perimeter proxy can stop every possible threat without trade-offs. GuardKit i
 | [`guardkit-core`](crates/guardkit-core) | Pure-Rust, I/O-free detection engine: FoxIO JA4 parser & classifier, allowlists (IP/CIDR/path/UA), scoring matrix, PoW, `HtmlStreamInjector`, signed zero-width watermark codec, deterministic AI labyrinth, cross-surface state & Prometheus/JSON metrics. |
 | [`guardkit-proxy`](crates/guardkit-proxy) | Standalone `guardkit` reverse proxy (`hyper 1.x`, `tokio`, `rustls` + `tokio-rustls`) with streaming HTML injection, admin/observability server, atomic `--state-file` persistence, and `--decode-watermark` CLI. |
 | [`guardkit-axum`](crates/guardkit-axum) | Tower/Axum middleware adapter for embedding `guardkit-core` directly inside Rust web services. |
-| [`adapters/java`](adapters/java/README.md) | Zero-dependency `guardkit-java-core` + `guardkit-spring-boot-starter` (`X-Guard-Origin-Token`, `GuardContext`, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, sidecar manifests). |
+| [`adapters/java`](adapters/java/README.md) | Zero-dependency `guardkit-java-core` + `guardkit-spring-boot-starter` (Spring Boot 3.5.x) & `guardkit-spring-boot4-starter` (Spring Boot 4.x / Spring Framework 7.x) (`X-Guard-Origin-Token`, `GuardContext`, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, sidecar manifests). |
 | [`adapters/node`](adapters/node/README.md) | Zero-dependency Node.js adapters for Express (`expressMiddleware`) and Fastify (`fastifyHook`). |
 | [`adapters/python`](adapters/python/README.md) | Zero-dependency Python adapters for WSGI/Flask (`GuardKitWSGI`), Django (`GuardKitDjangoMiddleware`), and ASGI/FastAPI (`GuardKitASGI`). |
 
@@ -224,7 +224,7 @@ curl -X POST http://127.0.0.1:9090/decode --data-binary @leaked.txt
 
 ### 6. Language Companion Adapters (`adapters/`)
 
-- **Java / Spring Boot 3:** [`adapters/java/README.md`](adapters/java/README.md) — zero-dependency `guardkit-java-core` + auto-configured `guardkit-spring-boot-starter` (`X-Guard-Origin-Token` constant-time verification, sanitized `GuardContext` injection, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, plus Docker Compose & Kubernetes sidecar templates under [`adapters/java/examples/spring-boot-sidecar/`](adapters/java/examples/spring-boot-sidecar/))
+- **Java / Spring Boot 3 & 4:** [`adapters/java/README.md`](adapters/java/README.md) — zero-dependency `guardkit-java-core` + auto-configured `guardkit-spring-boot-starter` (Spring Boot 3.5.x) & `guardkit-spring-boot4-starter` (Spring Boot 4.x / Spring Framework 7.x) (`X-Guard-Origin-Token` constant-time verification, sanitized `GuardContext` injection, SLF4J MDC, `@RequireHuman` / `@RequireVerifiedAgent` / `@RequirePaidX402`, plus Docker Compose & Kubernetes sidecar templates under [`adapters/java/examples/spring-boot-sidecar/`](adapters/java/examples/spring-boot-sidecar/))
 - **Node.js (Express / Fastify):** [`adapters/node/README.md`](adapters/node/README.md) (`expressMiddleware`, `fastifyHook`, `parseGuardHeaders`, `X-Guard-Origin-Token` isolation)
 - **Python (FastAPI / Django / Flask):** [`adapters/python/README.md`](adapters/python/README.md) (`GuardKitASGI`, `GuardKitDjangoMiddleware`, `GuardKitWSGI`)
 
@@ -448,7 +448,7 @@ Full milestone history and architecture decisions are tracked in [ROADMAP.md](RO
 - [x] **AI Gateway Mandates & Audit:** Ed25519 owner-signed agent mandates with quotas/revocation, tamper-evident hash-chained `/audit`, and side-effect-free `/replay`
 - [x] **Two-Channel Clock/rAF Telemetry:** Client↔server elapsed & `requestAnimationFrame` reconciliation (`clock_skew_js`) + honest `Verdict.unknowns`
 - [x] **HTTP/2 ALPN:** Full HTTP/2 (`h2`) & HTTP/1.1 negotiation via `rustls` + `hyper` with `X-Guard-Proto` telemetry
-- [x] **G4:** Thin in-app companion adapters for Java / Spring Boot 3 (`guardkit-java-core` + `guardkit-spring-boot-starter`), Python (WSGI/Flask, Django, ASGI/FastAPI), and Node.js (Express, Fastify)
+- [x] **G4:** Thin in-app companion adapters for Java / Spring Boot 3 & 4 (`guardkit-java-core` + `guardkit-spring-boot-starter` + `guardkit-spring-boot4-starter`), Python (WSGI/Flask, Django, ASGI/FastAPI), and Node.js (Express, Fastify)
 - [x] **IETF RFC 9421 Web Bot Auth:** Standard `Signature-Agent` / `Signature-Input` / `Signature` Ed25519 verification + RFC 7517/8037 JWKS directories & RFC 7638 thumbprints
 - [x] **HTTP 402 / x402 Paywall:** Pay-Per-Crawl `Crawler-Price` + x402 v2 `PAYMENT-REQUIRED` / `PAYMENT-SIGNATURE` / `PAYMENT-RESPONSE` + prepaid operator credits
 - [x] **MCP Security Gateway (OWASP MCP Top 10):** Streamable HTTP JSON-RPC 2.0 `tools/call` allowlists/quotas + `tools/list` SHA-256 rug-pull pinning & Tool Poisoning / BiDi / Unicode-Tag heuristics
