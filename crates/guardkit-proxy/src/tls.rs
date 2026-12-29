@@ -23,6 +23,7 @@ const MAX_CLIENT_HELLO_BYTES: usize = 16 * 1024;
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const H2_PEEK_TIMEOUT: Duration = Duration::from_secs(2);
+const H2_PREFACE_FOLLOWUP_TIMEOUT: Duration = Duration::from_millis(25);
 const H2_PEEK_MAX_BYTES: usize = 1024;
 
 /// Replays already-read ClientHello bytes to `rustls` before reading from the underlying stream.
@@ -161,9 +162,24 @@ pub async fn accept_with_ja4(
         if let Ok(Ok(n)) = tokio::time::timeout(H2_PEEK_TIMEOUT, tls_stream.read(&mut peek_buf)).await
         {
             if n > 0 {
-                h2fp_hash = guardkit_core::h2fp::parse_h2_initial_frames(&peek_buf[..n])
+                let mut filled = n;
+                // If the client delivered only the 24-byte HTTP/2 preface in its first TLS
+                // record without SETTINGS yet, attempt at most ONE short bounded follow-up read.
+                if filled <= guardkit_core::h2fp::H2_CLIENT_PREFACE.len()
+                    && filled < H2_PEEK_MAX_BYTES
+                {
+                    if let Ok(Ok(n2)) = tokio::time::timeout(
+                        H2_PREFACE_FOLLOWUP_TIMEOUT,
+                        tls_stream.read(&mut peek_buf[filled..]),
+                    )
+                    .await
+                    {
+                        filled += n2;
+                    }
+                }
+                h2fp_hash = guardkit_core::h2fp::parse_h2_initial_frames(&peek_buf[..filled])
                     .map(|fp| fp.hash);
-                h2_prefix.extend_from_slice(&peek_buf[..n]);
+                h2_prefix.extend_from_slice(&peek_buf[..filled]);
             }
         }
     }

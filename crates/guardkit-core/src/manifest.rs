@@ -921,13 +921,15 @@ impl ManifestStore {
                 routes
             };
 
-            for (idx, r) in routes.iter().enumerate() {
+            for r in &routes {
                 let norm_r = if r.starts_with('/') {
                     r.clone()
                 } else {
                     format!("/{r}")
                 };
-                let x402_prof = build_x402_profile(&cfg.paywall, &norm_r, idx == 0)?;
+                // Endpoint x402 offer contains ONLY the endpoint's own `main` offer so its
+                // `challenge_sha256` and `pay_to_sha256` match the live HTTP 402 response byte-for-byte.
+                let x402_prof = build_x402_profile(&cfg.paywall, &norm_r, false)?;
                 let post_key = format!("POST {norm_r}");
                 if let Some(slot) = by_route.get_mut(&post_key) {
                     slot.0 = Some(x402_prof);

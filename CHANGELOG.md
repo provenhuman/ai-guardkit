@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
+### Added
+- **Buyer & Directory Pre-Pay Verification Library (`guardkit_core::verifier`):** pure, panic-free, zero-dependency verification engine (`#![forbid(unsafe_code)]`) providing:
+  - Read-only parsers for HTTP `402 Payment Required` / x402 v2 challenges (`PAYMENT-REQUIRED` header or JSON body) and paginated MCP `tools/list` responses with explicit `complete` / `incomplete` / `unavailable` status.
+  - Canonical, deduplicated diffing (`PAYEE_CHANGED` / `PRICE_CHANGED` never double-count the resulting aggregate `challenge_sha256` change; incomplete scans never emit `TOOL_REMOVED`).
+  - Independent verification across any number of distinct directory/observer keys (zero brand coupling, no auto-trust, never averages conflicting sources — discrepancies surface both observer IDs and timestamps and trigger `stop`).
+  - Deterministic local buyer policy engine (`allow` / `go_small` / `retry` / `stop`), dynamic `OBSERVATION_STALE` freshness evaluation, and separate localized (`en` / `ru`) human-readable summary rendering strictly from verified facts.
+- **Read-Only `guardkit verify` CLI (`guardkit_proxy::verify_cli`):** supports offline, live read-only (`--url`, `--probe-mcp`), and hybrid verification modes, optional signed observation output (`--sign-observation-key`, `--write-observation`), multi-observer verification (`--observation`, `--trusted-observer ID=PUBHEX`), `--json` output, and deterministic exit codes (`0=allow`, `10=go_small`, `11=retry`, `12=stop`). Hard safety invariants: never sends `tools/call`, never calls `/__ghp/topup`, never sends `PAYMENT-SIGNATURE`, and never forwards `Authorization` tokens.
+
+### Fixed & Improved
+- Added `#[derive(Default)]` to `guardkit_core::obs::TraceRecord` for easier fixture construction across external consumers.
+- Added at most one short (`25ms`) bounded follow-up read in `tls.rs` when an HTTP/2 client splits the 24-byte connection preface from its initial `SETTINGS` frame across separate TLS records, eliminating intermittent empty `h2fp` reads without risking handshake deadlock.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

@@ -16,6 +16,7 @@ fn usage_text() -> &'static str {
      \x20                      [--tls-cert PEM --tls-key PEM] [--trust-proxy]\n\
      \x20      guardkit replay-logs --logs FILE --config CANDIDATE.json [--json]\n\
      \x20      guardkit explain --logs FILE [--trace-id ID] [--only-flagged] [--limit N]\n\
+     \x20      guardkit verify [--url URL] [--manifest FILE --jwks FILE] [--observation FILE ...]\n\
      \x20      guardkit --decode-watermark TEXT [--config PATH]\n\
      \x20      guardkit --decode-watermark-file PATH [--config PATH]\n\
      \x20      guardkit --keygen\n\
@@ -113,6 +114,12 @@ fn main() {
         }
         eprintln!("tip: export GUARDKIT_ADMIN_TOKEN={suggested_admin_token}");
         return;
+    }
+
+    // Subcommand: `guardkit verify ...` (read-only buyer & directory pre-pay verification)
+    if args.get(1).map(String::as_str) == Some("verify") {
+        let code = guardkit_proxy::verify_cli::run_verify_cli(&args[2..]);
+        std::process::exit(code);
     }
 
     // Subcommand: `guardkit replay-logs --logs FILE --config CANDIDATE.json [--json]`

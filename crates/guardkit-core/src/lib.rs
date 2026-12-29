@@ -26,6 +26,7 @@ pub mod store;
 pub mod stream_inject;
 pub mod threat_feed;
 pub mod traplib;
+pub mod verifier;
 pub mod watermark;
 pub mod web_bot_auth;
 

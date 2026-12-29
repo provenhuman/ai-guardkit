@@ -73,7 +73,7 @@ pub struct PreDecisionFeatureSnapshot {
 }
 
 /// One structured request trace stored in memory and optionally emitted as JSON log line.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TraceRecord {
     pub trace_id: String,
     pub span_id: String,

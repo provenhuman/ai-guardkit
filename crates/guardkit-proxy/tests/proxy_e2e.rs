@@ -6200,3 +6200,469 @@ async fn publisher_verified_manifest_endpoints_rotation_revocation_and_mcp_appro
     )
     .is_err());
 }
+
+#[tokio::test]
+async fn buyer_prepay_verifier_all_five_scenarios_and_multi_directory_e2e() {
+    use guardkit_core::manifest::{
+        format_rfc3339_utc, parse_signing_key_hex, publisher_key_from_signing,
+        sign_verifier_observation, KeyStatus, ProfileCompleteness,
+    };
+    use guardkit_core::verifier::{
+        build_observation, evaluate_buyer_policy, render_human_summary, BuyerApprovedState,
+        BuyerDecision, BuyerPolicyCfg,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    type SeenReq = (String, String, String, bool, bool);
+    let seen_requests: Arc<Mutex<Vec<SeenReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let catalog_mode = Arc::new(std::sync::atomic::AtomicUsize::new(0)); // 0=v1 complete, 1=paginated, 2=v2 complete
+    let cm_bg = catalog_mode.clone();
+    let sr_bg = seen_requests.clone();
+
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_listener.accept().await else {
+                break;
+            };
+            let mode = cm_bg.clone();
+            let log = sr_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let m = mode.load(std::sync::atomic::Ordering::SeqCst);
+                            let lg = log.clone();
+                            async move {
+                                let method = req.method().to_string();
+                                let path = req.uri().path().to_string();
+                                let has_pay_sig = req.headers().contains_key("payment-signature");
+                                let has_auth = req.headers().contains_key(header::AUTHORIZATION);
+                                let body_bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|b| b.to_bytes())
+                                    .unwrap_or_default();
+                                let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+                                lg.lock().unwrap().push((
+                                    method,
+                                    path,
+                                    body_str.clone(),
+                                    has_pay_sig,
+                                    has_auth,
+                                ));
+                                let resp_body = match m {
+                                    0 => r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search_docs","description":"Search v1","inputSchema":{"type":"object"}}]}}"#,
+                                    1 => {
+                                        if body_str.contains("cursor-2") {
+                                            r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search_p2","description":"Page 2","inputSchema":{"type":"object"}}],"nextCursor":"cursor-3"}}"#
+                                        } else {
+                                            r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search_p1","description":"Page 1","inputSchema":{"type":"object"}}],"nextCursor":"cursor-2"}}"#
+                                        }
+                                    }
+                                    _ => r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search_docs","description":"Search v2","inputSchema":{"type":"object"}}]}}"#,
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(resp_body)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let pub_sk_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+    let dir_a_sk = parse_signing_key_hex(
+        "2222222222222222222222222222222222222222222222222222222222222222",
+    )
+    .unwrap();
+    let dir_b_sk = parse_signing_key_hex(
+        "3333333333333333333333333333333333333333333333333333333333333333",
+    )
+    .unwrap();
+    let dir_a_pk = publisher_key_from_signing(&dir_a_sk, Some("da-1"), KeyStatus::Active, 1);
+    let dir_b_pk = publisher_key_from_signing(&dir_b_sk, Some("db-1"), KeyStatus::Active, 1);
+
+    // Pre-reserve proxy listener port so public_origin matches exact loopback origin
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let origin = format!("http://{proxy_addr}");
+
+    let mut cfg = Config::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.pin_tool_definitions = true;
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.05".into();
+    cfg.paywall.asset_decimals = 6;
+    cfg.paywall.network = "eip155:8453".into();
+    cfg.paywall.pay_to = "0x1111111111111111111111111111111111111111".into();
+    cfg.paywall.public_origin = Some(origin.clone());
+    cfg.paywall.trigger_score = Some(30);
+    cfg.manifest.enabled = true;
+    cfg.manifest.origin = Some(origin.clone());
+    cfg.manifest.signing_key_hex = Some(pub_sk_hex.into());
+    cfg.manifest.kid = Some("pub-1".into());
+    cfg.manifest.include_x402 = true;
+    cfg.manifest.include_mcp = true;
+
+    let core = GuardCore::new(Some(cfg));
+    let core_srv = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_listener(proxy_listener, format!("http://{upstream}"), core_srv, false).await;
+    });
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let core_admin = core.clone();
+    tokio::spawn(async move {
+        proxy::serve_admin_listener(admin_listener, core_admin).await;
+    });
+
+    // Seed initial approved MCP v1 catalog & publish manifest rev 1
+    let client = http_client();
+    let _ = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{origin}/mcp"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/manifest/publish"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    seen_requests.lock().unwrap().clear();
+
+    // Live read-only probe against proxy (MUST never send tools/call, topup, PAYMENT-SIGNATURE, or Authorization!)
+    let target_url = format!("{origin}/mcp");
+    let live = guardkit_proxy::verify_cli::probe_endpoint_readonly(
+        &target_url,
+        Some(&origin),
+        true,
+        4,
+        None,
+    )
+    .await
+    .unwrap();
+    for (_m, path, body, has_pay, has_auth) in seen_requests.lock().unwrap().iter() {
+        assert!(!path.contains("topup"), "probe must never call /topup");
+        assert!(!body.contains("tools/call"), "probe must never send tools/call");
+        assert!(!*has_pay, "probe must never send PAYMENT-SIGNATURE");
+        assert!(!*has_auth, "probe must never send Authorization");
+    }
+
+    let now = guardkit_core::now_s();
+    let mut policy = BuyerPolicyCfg::default();
+    policy
+        .trusted_observers
+        .insert("dir-a".into(), dir_a_pk.public_hex.clone());
+    policy
+        .trusted_observers
+        .insert("dir-b".into(), dir_b_pk.public_hex.clone());
+
+    let jwks = live.jwks.as_ref().unwrap();
+    let manifest_v1 = live.manifest.as_ref().unwrap();
+
+    // Sign matching observations from two independent directories (`dir-a` and `dir-b`)
+    let obs_a_v1 = sign_verifier_observation(
+        build_observation(
+            "dir-a",
+            "da-1",
+            &live.scope,
+            now,
+            live.observed_x402.clone(),
+            live.observed_mcp.clone(),
+            live.completeness.clone(),
+            Some(manifest_v1),
+            None,
+        ),
+        &dir_a_sk,
+        "da-1",
+    );
+    let obs_b_v1 = sign_verifier_observation(
+        build_observation(
+            "dir-b",
+            "db-1",
+            &live.scope,
+            now,
+            live.observed_x402.clone(),
+            live.observed_mcp.clone(),
+            live.completeness.clone(),
+            Some(manifest_v1),
+            None,
+        ),
+        &dir_b_sk,
+        "db-1",
+    );
+
+    // Scenario 4: First contact (unanimous dir-a + dir-b, NO local buyer approval) -> STOP!
+    let r_first = evaluate_buyer_policy(
+        &live.scope,
+        now,
+        &policy,
+        Some(manifest_v1),
+        Some(&jwks.keys),
+        Some(&origin),
+        &[obs_a_v1.clone(), obs_b_v1.clone()],
+        None,
+        None,
+    );
+    assert_eq!(r_first.decision, BuyerDecision::Stop);
+
+    // Buyer approves v1 locally -> ALLOW!
+    let approved_v1 = BuyerApprovedState {
+        scope: live.scope.clone(),
+        approved_at: format_rfc3339_utc(now),
+        approved_s: now,
+        manifest_revision: Some(manifest_v1.manifest.revision),
+        manifest_digest: Some(manifest_v1.manifest_digest.clone()),
+        x402: live.observed_x402.clone(),
+        mcp: live.observed_mcp.clone(),
+    };
+    let r_ok = evaluate_buyer_policy(
+        &live.scope,
+        now,
+        &policy,
+        Some(manifest_v1),
+        Some(&jwks.keys),
+        Some(&origin),
+        &[obs_a_v1.clone(), obs_b_v1.clone()],
+        None,
+        Some(&approved_v1),
+    );
+    assert_eq!(r_ok.decision, BuyerDecision::Allow);
+
+    // Scenario 1: Payee-only change -> single PayeeChanged event, STOP
+    let mut bad_x402 = live.observed_x402.clone().unwrap();
+    bad_x402.offers.get_mut("main").unwrap().pay_to =
+        "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into();
+    bad_x402 = guardkit_core::manifest::build_x402_profile_from_offers(bad_x402.offers);
+    let obs_payee = sign_verifier_observation(
+        build_observation(
+            "dir-a",
+            "da-1",
+            &live.scope,
+            now,
+            Some(bad_x402),
+            live.observed_mcp.clone(),
+            live.completeness.clone(),
+            None,
+            Some(&obs_a_v1),
+        ),
+        &dir_a_sk,
+        "da-1",
+    );
+    let r_payee = evaluate_buyer_policy(
+        &live.scope,
+        now,
+        &policy,
+        None,
+        None,
+        None,
+        std::slice::from_ref(&obs_payee),
+        None,
+        Some(&approved_v1),
+    );
+    assert_eq!(r_payee.decision, BuyerDecision::Stop);
+    assert!(render_human_summary(&r_payee, "en").contains("PayeeChanged"));
+
+    // Scenario 2: Incomplete paginated tools/list (truncated at max_pages=1 directly against paginated upstream) -> GO_SMALL, warns
+    catalog_mode.store(1, std::sync::atomic::Ordering::SeqCst);
+    let paginated_url = format!("http://{upstream}/mcp");
+    let live_inc = guardkit_proxy::verify_cli::probe_endpoint_readonly(
+        &paginated_url,
+        Some(&origin),
+        true,
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        live_inc.completeness.get("mcp"),
+        Some(&ProfileCompleteness::Incomplete)
+    );
+    let obs_inc = build_observation(
+        "local",
+        "local",
+        &live_inc.scope,
+        now,
+        live_inc.observed_x402.clone(),
+        live_inc.observed_mcp.clone(),
+        live_inc.completeness.clone(),
+        None,
+        None,
+    );
+    let r_inc = evaluate_buyer_policy(
+        &live_inc.scope,
+        now,
+        &policy,
+        None,
+        None,
+        None,
+        &[],
+        Some(&obs_inc),
+        Some(&approved_v1),
+    );
+    assert_eq!(r_inc.decision, BuyerDecision::GoSmall);
+    assert!(!render_human_summary(&r_inc, "en").contains("full tool catalog unchanged"));
+
+    // Scenario 3: Stale observation -> RETRY; conflicting dir-a vs dir-b -> STOP with discrepancy
+    let obs_stale = sign_verifier_observation(
+        build_observation(
+            "dir-a",
+            "da-1",
+            &live.scope,
+            now.saturating_sub(7200),
+            live.observed_x402.clone(),
+            live.observed_mcp.clone(),
+            live.completeness.clone(),
+            Some(manifest_v1),
+            None,
+        ),
+        &dir_a_sk,
+        "da-1",
+    );
+    let r_stale = evaluate_buyer_policy(
+        &live.scope,
+        now,
+        &policy,
+        Some(manifest_v1),
+        Some(&jwks.keys),
+        Some(&origin),
+        &[obs_stale],
+        None,
+        Some(&approved_v1),
+    );
+    assert_eq!(r_stale.decision, BuyerDecision::Retry);
+
+    let r_conflict = evaluate_buyer_policy(
+        &live.scope,
+        now,
+        &policy,
+        None,
+        None,
+        None,
+        &[obs_payee, obs_b_v1],
+        None,
+        Some(&approved_v1),
+    );
+    assert_eq!(r_conflict.decision, BuyerDecision::Stop);
+    assert!(!r_conflict.discrepancies.is_empty());
+
+    // Scenario 5: Legitimate new signed manifest revision after approve_scope -> GoSmall then Allow
+    catalog_mode.store(2, std::sync::atomic::Ordering::SeqCst);
+    let _ = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("{origin}/mcp"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/126.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/mcp/pins"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(r#"{"approve_scope":"/mcp"}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let live_v2 = guardkit_proxy::verify_cli::probe_endpoint_readonly(
+        &target_url,
+        Some(&origin),
+        true,
+        4,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut comp_v2 = BTreeMap::new();
+    comp_v2.insert("x402".into(), ProfileCompleteness::Complete);
+    comp_v2.insert("mcp".into(), ProfileCompleteness::Complete);
+    let m_v2 = live_v2.manifest.as_ref().unwrap();
+    let obs_v2 = sign_verifier_observation(
+        build_observation(
+            "dir-a",
+            "da-1",
+            &live_v2.scope,
+            now,
+            live_v2.observed_x402.clone(),
+            live_v2.observed_mcp.clone(),
+            comp_v2,
+            Some(m_v2),
+            Some(&obs_a_v1),
+        ),
+        &dir_a_sk,
+        "da-1",
+    );
+    let r_v2_pre = evaluate_buyer_policy(
+        &live_v2.scope,
+        now,
+        &policy,
+        Some(m_v2),
+        Some(&live_v2.jwks.as_ref().unwrap().keys),
+        Some(&origin),
+        std::slice::from_ref(&obs_v2),
+        None,
+        Some(&approved_v1),
+    );
+    assert_eq!(r_v2_pre.decision, BuyerDecision::GoSmall);
+
+    let approved_v2 = BuyerApprovedState {
+        scope: live_v2.scope.clone(),
+        approved_at: format_rfc3339_utc(now),
+        approved_s: now,
+        manifest_revision: Some(m_v2.manifest.revision),
+        manifest_digest: Some(m_v2.manifest_digest.clone()),
+        x402: live_v2.observed_x402.clone(),
+        mcp: live_v2.observed_mcp.clone(),
+    };
+    let r_v2_ok = evaluate_buyer_policy(
+        &live_v2.scope,
+        now,
+        &policy,
+        Some(m_v2),
+        Some(&live_v2.jwks.as_ref().unwrap().keys),
+        Some(&origin),
+        &[obs_v2],
+        None,
+        Some(&approved_v2),
+    );
+    assert_eq!(r_v2_ok.decision, BuyerDecision::Allow);
+}

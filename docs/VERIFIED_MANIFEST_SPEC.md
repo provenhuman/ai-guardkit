@@ -101,4 +101,24 @@ guardkit --verify-manifest examples/verified-manifest/combined-mcp-x402-manifest
   --origin https://api.example.com
 ```
 
+### Buyer & Directory Pre-Pay Verification (`guardkit verify`, `v0.5.1+`)
+
+`guardkit verify` performs strictly read-only pre-pay checks (never sends `tools/call`, `/__ghp/topup`, `PAYMENT-SIGNATURE`, or `Authorization`), evaluates independent directory observations without averaging trust, and exits with a deterministic decision code (`0=allow`, `10=go_small`, `11=retry`, `12=stop`):
+
+```bash
+guardkit verify \
+  --manifest examples/verified-manifest/combined-mcp-x402-manifest.json \
+  --jwks examples/verified-manifest/jwks.json \
+  --origin https://api.example.com \
+  --observation examples/verified-manifest/verifier-observation-payee-changed.json \
+  --trusted-observer dir-a=<observer_ed25519_pubkey_hex> \
+  --lang en
+```
+
+Live read-only probing:
+
+```bash
+guardkit verify --url https://api.example.com/mcp --probe-mcp --approved buyer-approved.json --json
+```
+
 See JSON Schemas in [`specs/`](../specs/) and reproducible signed fixtures in [`examples/verified-manifest/`](../examples/verified-manifest/).
