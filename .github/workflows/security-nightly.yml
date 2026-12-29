@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -46,7 +46,7 @@ jobs:
       - name: Verify guardkit doctor passes on all deployment presets
         run: |
           cargo build -p guardkit-proxy --bin guardkit --locked
-          for preset in anti-scraper publisher mcp-gateway agent-gateway; do
+          for preset in anti-scraper publisher mcp-gateway agent-gateway llm-gateway; do
             ./target/debug/guardkit init --preset "$preset" --output "/tmp/guard-${preset}.json"
             GUARDKIT_ADMIN_TOKEN=nightly-ci-test-token ./target/debug/guardkit doctor \
               --config "/tmp/guard-${preset}.json" \
@@ -58,4 +58,5 @@ jobs:
         run: |
           mvn -B -f adapters/java/pom.xml test
           python3 -m unittest discover -s adapters/python -p "test_*.py" -v
+          python3 tools/verify_manifest_interop.py
           node --test adapters/node/test.js
