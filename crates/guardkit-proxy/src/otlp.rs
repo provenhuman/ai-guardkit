@@ -496,6 +496,7 @@ mod tests {
             payment: None,
             mcp_tool: None,
             unknowns: vec!["js_unobserved".into()],
+            ..Default::default()
         });
 
         let connector = UpstreamConnector::new(Duration::from_secs(5), None).unwrap();
@@ -542,6 +543,7 @@ mod tests {
             payment: None,
             mcp_tool: None,
             unknowns: Vec::new(),
+            ..Default::default()
         }
     }
 

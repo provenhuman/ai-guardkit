@@ -784,9 +784,18 @@ impl GuardCore {
 
         let audit_rows = self.lock_mandates().rows.len();
         StatsSnapshot {
+            process_epoch: self.instance_id.clone(),
+            process_started_at_s: self.started_at_s,
+            config_changed_at_s: self
+                .config_changed_at_s
+                .load(std::sync::atomic::Ordering::Relaxed),
+            counters_scope: "process_cumulative".to_string(),
             requests_total: g.stats.requests_total,
             allowlisted_total: g.stats.allowlisted_total,
+            inspected_allow_total: g.stats.inspected_allow_total,
             allow_unverified_session_total: g.stats.allow_unverified_session_total,
+            html_responses_injectable_total: g.stats.html_responses_injectable_total,
+            js_trap_pages_injected_total: g.stats.js_trap_pages_injected_total,
             js_beacons_received: g.stats.js_beacons_received,
             js_measurements_received: g.stats.js_measurements_received,
             js_measurements_bound: g.stats.js_measurements_bound,
@@ -828,6 +837,15 @@ impl GuardCore {
             otlp_metrics_export_errors_total: g.stats.otlp_metrics_export_errors_total,
             audit_dropped_total,
             config_version: rt.version,
+            stage_core_decisions: g.stats.stage_core_decisions.clone(),
+            stage_policy_actions: g.stats.stage_policy_actions.clone(),
+            stage_enforced_actions: g.stats.stage_enforced_actions.clone(),
+            stage_enforcement_sources: g.stats.stage_enforcement_sources.clone(),
+            stage_upstream_status_classes: g.stats.stage_upstream_status_classes.clone(),
+            stage_shadow_requests_total: g.stats.stage_shadow_requests_total,
+            stage_shadow_rate_limited_enforced_total: g
+                .stats
+                .stage_shadow_rate_limited_enforced_total,
             model_source: rt.model_source.clone(),
             active_sessions,
             active_challenges: g.challenges.len(),

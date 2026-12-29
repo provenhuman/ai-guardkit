@@ -38,6 +38,17 @@ fn action_severity(action: &str) -> u8 {
     }
 }
 
+fn status_class(code: u16) -> &'static str {
+    match code {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    }
+}
+
 pub(crate) async fn handle(
     req: Request<Incoming>,
     peer: SocketAddr,
@@ -103,6 +114,12 @@ async fn handle_inner(
             h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
             score: 100,
             action: "block".to_string(),
+            core_decision: "block".to_string(),
+            policy_action: "block".to_string(),
+            shadow_mode,
+            enforced_action: "bad_request".to_string(),
+            enforcement_source: "ingress_framing".to_string(),
+            upstream_status_class: "not_reached".to_string(),
             signals: vec![reason.to_string()],
             agent: None,
             payment: None,
@@ -300,6 +317,12 @@ async fn handle_inner(
                 h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                 score: 100,
                 action: "rate_limited".to_string(),
+                core_decision: "rate_limited".to_string(),
+                policy_action: "rate_limited".to_string(),
+                shadow_mode,
+                enforced_action: "rate_limited".to_string(),
+                enforcement_source: "rate_limit".to_string(),
+                upstream_status_class: "not_reached".to_string(),
                 signals: vec!["rate_limited".to_string()],
                 agent: None,
                 payment: None,
@@ -361,6 +384,12 @@ async fn handle_inner(
                     h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                     score: 100,
                     action: "block".to_string(),
+                    core_decision: "block".to_string(),
+                    policy_action: "block".to_string(),
+                    shadow_mode: false,
+                    enforced_action: "block".to_string(),
+                    enforcement_source: "mandate".to_string(),
+                    upstream_status_class: "not_reached".to_string(),
                     signals: vec![reason.to_string()],
                     agent: None,
                     payment: None,
@@ -448,6 +477,12 @@ async fn handle_inner(
                         h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                         score: 100,
                         action: "block".to_string(),
+                        core_decision: "block".to_string(),
+                        policy_action: "block".to_string(),
+                        shadow_mode: false,
+                        enforced_action: "block".to_string(),
+                        enforcement_source: "web_bot_auth".to_string(),
+                        upstream_status_class: "not_reached".to_string(),
                         signals: vec![reason.to_string()],
                         agent: None,
                         payment: None,
@@ -520,6 +555,7 @@ async fn handle_inner(
             });
         }
     }
+    let core_decision: &'static str = verdict.action;
     let sid = verdict.session_id.clone();
 
     let mut payment_response_header: Option<String> = None;
@@ -587,6 +623,8 @@ async fn handle_inner(
     let is_mcp_post = method == hyper::Method::POST
         && guardkit_core::mcp::McpInspector::matches_path(&cfg.mcp, &norm_path);
     let mcp_paywall_required = !shadow_mode && is_mcp_post && effective_action == "paywall";
+    let mut early_enforced_source: &'static str = "core_policy";
+    let mut early_enforced_action: &'static str = effective_action;
 
     let mut resp = if shadow_mode {
         None
@@ -663,6 +701,8 @@ async fn handle_inner(
             }
             "challenge" => {
                 if needs_consent_ui && cfg.consent.should_show_interstitial("challenge") {
+                    early_enforced_source = "consent";
+                    early_enforced_action = "consent_interstitial";
                     Some(consent_interstitial_response(
                         &h.core,
                         &cfg.consent,
@@ -685,6 +725,8 @@ async fn handle_inner(
             }
             "tarpit" => {
                 if needs_consent_ui && cfg.consent.should_show_interstitial("tarpit") {
+                    early_enforced_source = "consent";
+                    early_enforced_action = "consent_interstitial";
                     Some(consent_interstitial_response(
                         &h.core,
                         &cfg.consent,
@@ -705,6 +747,8 @@ async fn handle_inner(
             }
             other => {
                 if needs_consent_ui && cfg.consent.should_show_interstitial(other) {
+                    early_enforced_source = "consent";
+                    early_enforced_action = "consent_interstitial";
                     Some(consent_interstitial_response(
                         &h.core,
                         &cfg.consent,
@@ -742,6 +786,12 @@ async fn handle_inner(
             h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
             score: verdict.score,
             action: effective_action.to_string(),
+            core_decision: core_decision.to_string(),
+            policy_action: effective_action.to_string(),
+            shadow_mode: false,
+            enforced_action: early_enforced_action.to_string(),
+            enforcement_source: early_enforced_source.to_string(),
+            upstream_status_class: "not_reached".to_string(),
             signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
             agent: verified_agent_header,
             payment: paid_payer_header.map(|p| format!("paid:{p}")),
@@ -769,6 +819,36 @@ async fn handle_inner(
                 www_authenticate,
             } => {
                 if !shadow_mode {
+                    h.core.record_trace(guardkit_core::obs::TraceRecord {
+                        trace_id: trace_id.clone(),
+                        span_id,
+                        ts_ms: started_ms,
+                        duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                        upstream_ttfb_ms: None,
+                        config_version,
+                        method: method.to_string(),
+                        path: norm_path,
+                        status: 401,
+                        client_ip: ip,
+                        sid,
+                        proto: proto_label.to_string(),
+                        ja4: verdict.ja4.clone(),
+                        ja4h: verdict.ja4h.clone(),
+                        h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
+                        score: verdict.score,
+                        action: "block".to_string(),
+                        core_decision: core_decision.to_string(),
+                        policy_action: effective_action.to_string(),
+                        shadow_mode: false,
+                        enforced_action: "block".to_string(),
+                        enforcement_source: "mcp_gateway".to_string(),
+                        upstream_status_class: "not_reached".to_string(),
+                        signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
+                        agent: verified_agent_header,
+                        payment: paid_payer_header.map(|p| format!("paid:{p}")),
+                        mcp_tool: None,
+                        unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+                    });
                     let body = serde_json::json!({
                         "error": error,
                         "error_description": description,
@@ -790,6 +870,36 @@ async fn handle_inner(
                 www_authenticate,
             } => {
                 if !shadow_mode {
+                    h.core.record_trace(guardkit_core::obs::TraceRecord {
+                        trace_id: trace_id.clone(),
+                        span_id,
+                        ts_ms: started_ms,
+                        duration_ms: guardkit_core::now_ms().saturating_sub(started_ms),
+                        upstream_ttfb_ms: None,
+                        config_version,
+                        method: method.to_string(),
+                        path: norm_path,
+                        status: 403,
+                        client_ip: ip,
+                        sid,
+                        proto: proto_label.to_string(),
+                        ja4: verdict.ja4.clone(),
+                        ja4h: verdict.ja4h.clone(),
+                        h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
+                        score: verdict.score,
+                        action: "block".to_string(),
+                        core_decision: core_decision.to_string(),
+                        policy_action: effective_action.to_string(),
+                        shadow_mode: false,
+                        enforced_action: "block".to_string(),
+                        enforcement_source: "mcp_gateway".to_string(),
+                        upstream_status_class: "not_reached".to_string(),
+                        signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
+                        agent: verified_agent_header,
+                        payment: paid_payer_header.map(|p| format!("paid:{p}")),
+                        mcp_tool: None,
+                        unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+                    });
                     let body = serde_json::json!({
                         "error": "insufficient_scope",
                         "scope": required,
@@ -851,6 +961,28 @@ async fn handle_inner(
             } else {
                 effective_action.to_string()
             },
+            core_decision: core_decision.to_string(),
+            policy_action: effective_action.to_string(),
+            shadow_mode,
+            enforced_action: if mcp_blocked {
+                if status == 402 {
+                    "paywall".to_string()
+                } else {
+                    "block".to_string()
+                }
+            } else {
+                "none".to_string()
+            },
+            enforcement_source: if mcp_blocked {
+                "mcp_gateway".to_string()
+            } else {
+                "none".to_string()
+            },
+            upstream_status_class: if mcp_blocked {
+                "not_reached".to_string()
+            } else {
+                status_class(status).to_string()
+            },
             signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
             agent: verified_agent_header,
             payment: final_payer.map(|p| format!("settled:{p}")),
@@ -898,6 +1030,24 @@ async fn handle_inner(
                 "block".to_string()
             } else {
                 effective_action.to_string()
+            },
+            core_decision: core_decision.to_string(),
+            policy_action: effective_action.to_string(),
+            shadow_mode,
+            enforced_action: if llm_blocked {
+                "block".to_string()
+            } else {
+                "none".to_string()
+            },
+            enforcement_source: if llm_blocked {
+                "llm_gateway".to_string()
+            } else {
+                "none".to_string()
+            },
+            upstream_status_class: if llm_blocked {
+                "not_reached".to_string()
+            } else {
+                status_class(status).to_string()
             },
             signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
             agent: verified_agent_header,
@@ -1036,6 +1186,20 @@ async fn handle_inner(
                     h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                     score: verdict.score,
                     action: effective_action.to_string(),
+                    core_decision: core_decision.to_string(),
+                    policy_action: effective_action.to_string(),
+                    shadow_mode,
+                    enforced_action: if !shadow_mode && effective_action == "tarpit" {
+                        "tarpit".to_string()
+                    } else {
+                        "none".to_string()
+                    },
+                    enforcement_source: if !shadow_mode && effective_action == "tarpit" {
+                        "core_policy".to_string()
+                    } else {
+                        "none".to_string()
+                    },
+                    upstream_status_class: "upstream_error".to_string(),
                     signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
                     agent: verified_agent_header,
                     payment: paid_payer_header.map(|p| format!("paid:{p}")),
@@ -1067,6 +1231,20 @@ async fn handle_inner(
                     h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
                     score: verdict.score,
                     action: effective_action.to_string(),
+                    core_decision: core_decision.to_string(),
+                    policy_action: effective_action.to_string(),
+                    shadow_mode,
+                    enforced_action: if !shadow_mode && effective_action == "tarpit" {
+                        "tarpit".to_string()
+                    } else {
+                        "none".to_string()
+                    },
+                    enforcement_source: if !shadow_mode && effective_action == "tarpit" {
+                        "core_policy".to_string()
+                    } else {
+                        "none".to_string()
+                    },
+                    upstream_status_class: "upstream_error".to_string(),
                     signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
                     agent: verified_agent_header,
                     payment: paid_payer_header.map(|p| format!("paid:{p}")),
@@ -1123,6 +1301,21 @@ async fn handle_inner(
         }
     }
     let final_status = parts.status.as_u16();
+    let injectable_html = is_injectable_html(&parts.headers);
+    let will_inject_trap = !shadow_mode && effective_action == "trap" && injectable_html;
+    h.core.record_html_response(injectable_html, will_inject_trap);
+    let final_enforced_action: &'static str = if will_inject_trap {
+        "trap"
+    } else if !shadow_mode && effective_action == "tarpit" {
+        "tarpit"
+    } else {
+        "none"
+    };
+    let final_enforcement_source: &'static str = if final_enforced_action != "none" {
+        "core_policy"
+    } else {
+        "none"
+    };
     h.core.record_trace(guardkit_core::obs::TraceRecord {
         trace_id: trace_id.clone(),
         span_id,
@@ -1141,6 +1334,12 @@ async fn handle_inner(
         h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
         score: verdict.score,
         action: effective_action.to_string(),
+        core_decision: core_decision.to_string(),
+        policy_action: effective_action.to_string(),
+        shadow_mode,
+        enforced_action: final_enforced_action.to_string(),
+        enforcement_source: final_enforcement_source.to_string(),
+        upstream_status_class: status_class(final_status).to_string(),
         signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
         agent: verified_agent_header,
         payment: paid_payer_header.map(|p| format!("paid:{p}")),
@@ -1152,7 +1351,7 @@ async fn handle_inner(
     // Note: `needs_consent_ui` is already false in `shadow_mode`, so shadow never mutates HTML.
     let consent_banner_html = if needs_consent_ui
         && cfg.consent.mode.eq_ignore_ascii_case("notice")
-        && is_injectable_html(&parts.headers)
+        && injectable_html
     {
         Some(guardkit_core::consent::render_notice_banner(
             &cfg.consent,
@@ -1164,7 +1363,7 @@ async fn handle_inner(
         None
     };
 
-    if !shadow_mode && effective_action == "trap" && is_injectable_html(&parts.headers) {
+    if will_inject_trap {
         let (trap_sid, set_trap_cookie) = ensure_sid_cookie(&h.core, &sid);
         if let Some(ck) = set_trap_cookie {
             if let Ok(hv) = HeaderValue::from_str(&ck) {

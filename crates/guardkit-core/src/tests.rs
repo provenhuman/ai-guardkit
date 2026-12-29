@@ -1415,3 +1415,122 @@ fn shadow_feature_export_writes_pre_decision_jsonl_with_explicit_missingness() {
         "snapshot must be emitted strictly BEFORE declarative policy overrides"
     );
 }
+
+#[test]
+fn stats_snapshot_exposes_process_epoch_and_exact_inspected_allow_denominator() {
+    let (owner_pk_hex, owner_sk_hex) = mandate::generate_keypair();
+    let (agent_pk_hex, agent_sk_hex) = mandate::generate_keypair();
+
+    let mut cfg = Config::default();
+    cfg.allowlist.paths = vec!["/healthz".to_string()];
+    cfg.mandates.trusted_owners = vec![owner_pk_hex.clone()];
+
+    let core = GuardCore::new(Some(cfg.clone()));
+    let s0 = core.stats_snapshot();
+    assert!(!s0.process_epoch.is_empty());
+    assert!(s0.process_started_at_s > 0);
+    assert_eq!(s0.config_changed_at_s, s0.process_started_at_s);
+    assert_eq!(s0.counters_scope, "process_cumulative");
+    assert_eq!(s0.inspected_allow_total, 0);
+
+    // 1) Allowlisted request -> allow, NOT counted in inspected_allow_total
+    let empty_h = HashMap::new();
+    let v_al = core.inspect(Ctx {
+        headers: &empty_h,
+        method: "GET",
+        ua: "Mozilla/5.0",
+        ip: "198.51.100.1",
+        session: None,
+        ja3_browser: Some(true),
+        ja4: Some("t13d_browser"),
+        ja4h: None,
+        path: Some("/healthz"),
+    });
+    assert_eq!(v_al.action, "allow");
+
+    // 2) Ordinary unverified browser allow -> counted in BOTH inspected_allow_total & allow_unverified_session_total
+    let mut b_hdrs = HashMap::new();
+    b_hdrs.insert("accept-language".to_string(), "en-US".to_string());
+    b_hdrs.insert("sec-fetch-mode".to_string(), "navigate".to_string());
+    let v_unv = core.inspect(Ctx {
+        headers: &b_hdrs,
+        method: "GET",
+        ua: "Mozilla/5.0",
+        ip: "198.51.100.2",
+        session: None,
+        ja3_browser: Some(true),
+        ja4: Some("t13d_browser"),
+        ja4h: None,
+        path: Some("/docs"),
+    });
+    assert_eq!(v_unv.action, "allow");
+
+    // 3) Ordinary verified-session browser allow -> counted in inspected_allow_total ONLY
+    let (_, cookie) = core.mint_session_cookie();
+    let mut v_hdrs = b_hdrs.clone();
+    v_hdrs.insert("cookie".to_string(), format!("guard_sid={cookie}"));
+    let v_ver = core.inspect(Ctx {
+        headers: &v_hdrs,
+        method: "GET",
+        ua: "Mozilla/5.0",
+        ip: "198.51.100.2",
+        session: None,
+        ja3_browser: Some(true),
+        ja4: Some("t13d_browser"),
+        ja4h: None,
+        path: Some("/docs"),
+    });
+    assert_eq!(v_ver.action, "allow");
+
+    // 4) Allowed mandate -> NOT counted in inspected_allow_total
+    let now = now_s();
+    let body = mandate::Mandate {
+        version: 1,
+        id: "m-denom-1".into(),
+        owner_pk: owner_pk_hex,
+        agent_pk: agent_pk_hex,
+        allowed_methods: vec!["GET".into()],
+        allowed_paths: vec!["/docs".into()],
+        max_requests: 10,
+        not_before_s: now.saturating_sub(10),
+        expires_s: now + 300,
+    };
+    let signed = mandate::sign_mandate(body, &owner_sk_hex).unwrap();
+    core.register_mandate(signed).unwrap();
+    let claim = mandate::AgentRequestClaim {
+        mandate_id: "m-denom-1".into(),
+        method: "GET".into(),
+        path: "/docs".into(),
+        ts_s: now,
+        nonce: "n-denom-1".into(),
+    };
+    let sig = mandate::sign_agent_request(&claim, &agent_sk_hex).unwrap();
+    let mut mh = HashMap::new();
+    mh.insert("x-guard-mandate-id".into(), "m-denom-1".into());
+    mh.insert("x-guard-agent-ts".into(), now.to_string());
+    mh.insert("x-guard-agent-nonce".into(), "n-denom-1".into());
+    mh.insert("x-guard-agent-sig".into(), sig);
+    assert!(matches!(
+        core.check_mandate(&mh, "GET", "/docs", "ip:m"),
+        mandate::MandateOutcome::Allowed { .. }
+    ));
+
+    // Reload bumps config_version and keeps process_epoch stable
+    let out = core.try_reload_config(cfg).unwrap();
+    assert_eq!(out.config_version, 2);
+
+    let s1 = core.stats_snapshot();
+    assert_eq!(s1.process_epoch, s0.process_epoch);
+    assert_eq!(s1.config_version, 2);
+    assert!(s1.config_changed_at_s >= s0.process_started_at_s);
+    assert_eq!(s1.allowlisted_total, 1);
+    assert_eq!(s1.mandate_allowed, 1);
+    assert_eq!(s1.inspected_allow_total, 2);
+    assert_eq!(s1.allow_unverified_session_total, 1);
+    assert!(s1.allow_unverified_session_total <= s1.inspected_allow_total);
+
+    let prom = s1.to_prometheus();
+    assert!(prom.contains("guardkit_inspected_allow_total 2"));
+    assert!(prom.contains("guardkit_process_started_timestamp_seconds"));
+    assert!(prom.contains("guardkit_config_changed_timestamp_seconds"));
+}

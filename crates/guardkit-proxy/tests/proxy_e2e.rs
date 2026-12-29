@@ -6981,3 +6981,244 @@ async fn proxy_reload_rejects_invalid_mode_and_verify_cli_supports_mcp_profile_h
     );
     assert_eq!(seen_ver.lock().unwrap().as_deref(), Some("2025-06-18"));
 }
+
+#[tokio::test]
+async fn trace_stages_separate_core_policy_shadow_enforcement_and_upstream_status() {
+    // Upstream serves 200 HTML on /page, 200 JSON on /data, 404 on /missing, /blocked, and /v1/chat/completions
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = up_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    match req.uri().path() {
+                        "/page" => Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                                .body(Full::new(Bytes::from("<html><body><h1>hi</h1></body></html>")))
+                                .unwrap(),
+                        ),
+                        "/data" => Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(r#"{"ok":true}"#)))
+                                .unwrap(),
+                        ),
+                        _ => Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(r#"{"error":"not_found"}"#)))
+                                .unwrap(),
+                        ),
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.mode = "enforce".into();
+    cfg.thresholds = guardkit_core::Thresholds {
+        warn: 10,
+        tarpit: 20,
+        challenge: 100,
+        trap: 40,
+        block: 80,
+    };
+    cfg.llm.enabled = true;
+    cfg.llm.paths = vec!["/v1/chat/completions".into()];
+    cfg.llm.require_api_key = false;
+    cfg.policies = vec![guardkit_core::policy_dsl::PolicyRule {
+        id: "block_bad_bot".into(),
+        enabled: true,
+        priority: 1,
+        when: guardkit_core::policy_dsl::PolicyExpr::Match(
+            guardkit_core::policy_dsl::FieldMatch {
+                field: "path".into(),
+                op: "prefix".into(),
+                value: serde_json::json!("/blocked"),
+            },
+        ),
+        then: guardkit_core::policy_dsl::PolicyEffect {
+            action: Some("block".into()),
+            score_delta: 0,
+            reason: Some("policy_block".into()),
+            stop: true,
+        },
+    }];
+    let (proxy_addr, core) = spawn_proxy(up_addr, Some(cfg.clone())).await;
+    let client = http_client();
+
+    // 1) Ordinary allow + upstream 200 HTML -> injectable counter incremented, enforced_action="none"
+    let r_ok = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/page"))
+                .header(header::USER_AGENT, "Mozilla/5.0")
+                .header(header::ACCEPT_LANGUAGE, "en")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+
+    // 2) Upstream 404 without gateway block on regular HTTP
+    let r_404 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/missing"))
+                .header(header::USER_AGENT, "Mozilla/5.0")
+                .header(header::ACCEPT_LANGUAGE, "en")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_404.status(), StatusCode::NOT_FOUND);
+
+    // 3) Gateway block without reaching upstream
+    let r_blk = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/blocked"))
+                .header(header::USER_AGENT, "Mozilla/5.0")
+                .header(header::ACCEPT_LANGUAGE, "en")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_blk.status(), StatusCode::FORBIDDEN);
+
+    // 4) Trap action on HTML vs non-HTML JSON
+    let r_trap_html = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/page"))
+                .header(header::USER_AGENT, "curl/8.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_trap_html.status(), StatusCode::OK);
+    let r_trap_json = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/data"))
+                .header(header::USER_AGENT, "curl/8.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_trap_json.status(), StatusCode::OK);
+
+    // 5) LLM upstream 404 (not gateway-blocked): legacy action is "block" for compat, stage shows upstream 4xx + enforced_action="none"
+    let llm_body = r#"{"model":"llama3","messages":[{"role":"user","content":"hi"}]}"#;
+    let r_llm = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/v1/chat/completions"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(llm_body.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_llm.status(), StatusCode::NOT_FOUND);
+
+    // 6) Switch to shadow mode + enforce_in_shadow rate limit (burst=1 exhausted on 2nd req)
+    let mut sh_cfg = cfg;
+    sh_cfg.mode = "shadow".into();
+    sh_cfg.rate_limit.enabled = true;
+    sh_cfg.rate_limit.enforce_in_shadow = true;
+    sh_cfg.rate_limit.requests_per_second = 0.01;
+    sh_cfg.rate_limit.burst = 1;
+    core.try_reload_config(sh_cfg).unwrap();
+
+    let r_sh = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/blocked"))
+                .header(header::USER_AGENT, "Mozilla/5.0")
+                .header(header::ACCEPT_LANGUAGE, "en")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sh.status(), StatusCode::NOT_FOUND); // /blocked reaches upstream in shadow mode -> 404 from upstream
+    let r_rl = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/page"))
+                .header(header::USER_AGENT, "Mozilla/5.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_rl.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let traces = core.traces.lock().unwrap().query(50, None, None, None);
+    let find_trace = |path: &str, status: u16| {
+        traces
+            .iter()
+            .find(|t| t.path == path && t.status == status)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing trace for {path} status {status}"))
+    };
+
+    let t_ok = find_trace("/page", 200);
+    assert_eq!(t_ok.upstream_status_class, "2xx");
+
+    let t_404 = find_trace("/missing", 404);
+    assert_eq!(t_404.upstream_status_class, "4xx");
+    assert_eq!(t_404.enforced_action, "none");
+    assert_eq!(t_404.enforcement_source, "none");
+
+    let t_blk = find_trace("/blocked", 403);
+    assert_eq!(t_blk.upstream_status_class, "not_reached");
+    assert_eq!(t_blk.enforced_action, "block");
+    assert_eq!(t_blk.enforcement_source, "core_policy");
+
+    let t_llm = find_trace("/v1/chat/completions", 404);
+    assert_eq!(t_llm.action, "block"); // legacy compat preserved
+    assert_eq!(t_llm.enforced_action, "none");
+    assert_eq!(t_llm.enforcement_source, "none");
+    assert_eq!(t_llm.upstream_status_class, "4xx");
+
+    let t_sh = find_trace("/blocked", 404);
+    assert!(t_sh.shadow_mode);
+    assert_eq!(t_sh.enforced_action, "none");
+    assert_eq!(t_sh.enforcement_source, "none");
+    assert_eq!(t_sh.upstream_status_class, "4xx");
+
+    let t_rl = find_trace("/page", 429);
+    assert!(t_rl.shadow_mode);
+    assert_eq!(t_rl.enforced_action, "rate_limited");
+    assert_eq!(t_rl.enforcement_source, "rate_limit");
+    assert_eq!(t_rl.upstream_status_class, "not_reached");
+
+    let snap = core.stats_snapshot();
+    assert_eq!(snap.html_responses_injectable_total, 2); // /page (allow) + /page (trap)
+    assert_eq!(snap.js_trap_pages_injected_total, 1); // ONLY HTML /page trap, NOT JSON /data
+    assert!(snap.stage_shadow_requests_total >= 2);
+    assert!(snap.stage_shadow_rate_limited_enforced_total >= 1);
+}

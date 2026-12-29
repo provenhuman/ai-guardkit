@@ -1551,8 +1551,11 @@ impl GuardCore {
             let mut g = self.lock();
             g.stats.requests_total += 1;
             *g.stats.actions.entry(action.to_string()).or_insert(0) += 1;
-            if !verified_session && (action == "allow" || action == "allow_with_notice") {
-                g.stats.allow_unverified_session_total += 1;
+            if action == "allow" || action == "allow_with_notice" {
+                g.stats.inspected_allow_total += 1;
+                if !verified_session {
+                    g.stats.allow_unverified_session_total += 1;
+                }
             }
             for s in &sig {
                 *g.stats.signals.entry(s.name.to_string()).or_insert(0) += 1;

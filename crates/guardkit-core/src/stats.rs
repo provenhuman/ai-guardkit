@@ -8,7 +8,12 @@ use serde::Serialize;
 pub struct Stats {
     pub requests_total: u64,
     pub allowlisted_total: u64,
+    /// Ordinary `inspect()` decisions ending in `allow` or `allow_with_notice` (exact
+    /// denominator for `allow_unverified_session_total`, excluding allowlist/mandate/WBA).
+    pub inspected_allow_total: u64,
     pub allow_unverified_session_total: u64,
+    pub html_responses_injectable_total: u64,
+    pub js_trap_pages_injected_total: u64,
     pub js_beacons_received: u64,
     pub js_measurements_received: u64,
     pub js_measurements_bound: u64,
@@ -45,15 +50,29 @@ pub struct Stats {
     pub state_save_errors_total: u64,
     pub state_last_saved_s: u64,
     pub otlp_metrics_export_errors_total: u64,
+    pub stage_core_decisions: HashMap<String, u64>,
+    pub stage_policy_actions: HashMap<String, u64>,
+    pub stage_enforced_actions: HashMap<String, u64>,
+    pub stage_enforcement_sources: HashMap<String, u64>,
+    pub stage_upstream_status_classes: HashMap<String, u64>,
+    pub stage_shadow_requests_total: u64,
+    pub stage_shadow_rate_limited_enforced_total: u64,
     pub ja4_counts: HashMap<String, u64>,
 }
 
 /// Serializable point-in-time snapshot of GuardCore observability metrics.
 #[derive(Clone, Debug, Serialize)]
 pub struct StatsSnapshot {
+    pub process_epoch: String,
+    pub process_started_at_s: u64,
+    pub config_changed_at_s: u64,
+    pub counters_scope: String,
     pub requests_total: u64,
     pub allowlisted_total: u64,
+    pub inspected_allow_total: u64,
     pub allow_unverified_session_total: u64,
+    pub html_responses_injectable_total: u64,
+    pub js_trap_pages_injected_total: u64,
     pub js_beacons_received: u64,
     pub js_measurements_received: u64,
     pub js_measurements_bound: u64,
@@ -95,6 +114,13 @@ pub struct StatsSnapshot {
     pub otlp_metrics_export_errors_total: u64,
     pub audit_dropped_total: u64,
     pub config_version: u64,
+    pub stage_core_decisions: HashMap<String, u64>,
+    pub stage_policy_actions: HashMap<String, u64>,
+    pub stage_enforced_actions: HashMap<String, u64>,
+    pub stage_enforcement_sources: HashMap<String, u64>,
+    pub stage_upstream_status_classes: HashMap<String, u64>,
+    pub stage_shadow_requests_total: u64,
+    pub stage_shadow_rate_limited_enforced_total: u64,
     pub model_source: String,
     pub active_sessions: usize,
     pub active_challenges: usize,
@@ -359,6 +385,92 @@ impl StatsSnapshot {
         );
         let _ = writeln!(out, "# TYPE guardkit_config_version gauge");
         let _ = writeln!(out, "guardkit_config_version {}", self.config_version);
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_inspected_allow_total Ordinary inspect() decisions resulting in allow or allow_with_notice (exact denominator for guardkit_allow_unverified_session_total)."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_inspected_allow_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_inspected_allow_total {}",
+            self.inspected_allow_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_html_responses_injectable_total Upstream responses eligible for HTML injection."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_html_responses_injectable_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_html_responses_injectable_total {}",
+            self.html_responses_injectable_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_js_trap_pages_injected_total Responses where trap/JS beacon HTML was actually injected."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_js_trap_pages_injected_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_js_trap_pages_injected_total {}",
+            self.js_trap_pages_injected_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_process_started_timestamp_seconds Unix timestamp when this GuardCore process instance started."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE guardkit_process_started_timestamp_seconds gauge"
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_process_started_timestamp_seconds {}",
+            self.process_started_at_s
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_config_changed_timestamp_seconds Unix timestamp when the active configuration version was activated."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE guardkit_config_changed_timestamp_seconds gauge"
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_config_changed_timestamp_seconds {}",
+            self.config_changed_at_s
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_stage_shadow_requests_total Requests evaluated while shadow mode was active."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_stage_shadow_requests_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_stage_shadow_requests_total {}",
+            self.stage_shadow_requests_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_stage_shadow_rate_limited_enforced_total Capacity rate-limit rejections enforced while shadow mode was active."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE guardkit_stage_shadow_rate_limited_enforced_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "guardkit_stage_shadow_rate_limited_enforced_total {}",
+            self.stage_shadow_rate_limited_enforced_total
+        );
 
         out
     }

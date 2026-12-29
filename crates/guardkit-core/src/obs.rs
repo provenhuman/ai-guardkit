@@ -97,7 +97,21 @@ pub struct TraceRecord {
     #[serde(default)]
     pub h2fp: Option<String>,
     pub score: u32,
+    /// Legacy trace label preserved for compatibility; see `core_decision`, `policy_action`,
+    /// `enforced_action`, `enforcement_source`, and `upstream_status_class` for stage breakdown.
     pub action: String,
+    #[serde(default)]
+    pub core_decision: String,
+    #[serde(default)]
+    pub policy_action: String,
+    #[serde(default)]
+    pub shadow_mode: bool,
+    #[serde(default)]
+    pub enforced_action: String,
+    #[serde(default)]
+    pub enforcement_source: String,
+    #[serde(default)]
+    pub upstream_status_class: String,
     pub signals: Vec<String>,
     pub agent: Option<String>,
     pub payment: Option<String>,
@@ -323,6 +337,7 @@ pub fn format_json_log(rec: &TraceRecord) -> String {
         "trace_id": rec.trace_id,
         "span_id": rec.span_id,
         "duration_ms": rec.duration_ms,
+        "config_version": rec.config_version,
         "method": rec.method,
         "path": rec.path,
         "status": rec.status,
@@ -334,6 +349,12 @@ pub fn format_json_log(rec: &TraceRecord) -> String {
         "h2fp": rec.h2fp,
         "score": rec.score,
         "action": rec.action,
+        "core_decision": rec.core_decision,
+        "policy_action": rec.policy_action,
+        "shadow_mode": rec.shadow_mode,
+        "enforced_action": rec.enforced_action,
+        "enforcement_source": rec.enforcement_source,
+        "upstream_status_class": rec.upstream_status_class,
         "signals": rec.signals,
         "agent": rec.agent,
         "payment": rec.payment,

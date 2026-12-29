@@ -309,6 +309,8 @@ pub struct GuardCore {
     feature_export_lock: Arc<Mutex<()>>,
     billing_dirty_rev: Arc<AtomicU64>,
     instance_id: String,
+    started_at_s: u64,
+    config_changed_at_s: Arc<AtomicU64>,
 }
 
 impl GuardCore {
@@ -351,6 +353,7 @@ impl GuardCore {
             classifier_model: Arc::new(ml_model),
             model_source,
         });
+        let started_at_s = now_s();
         let core = Self {
             runtime: Arc::new(RwLock::new(bundle)),
             store: Arc::new(Mutex::new(Store::default())),
@@ -371,6 +374,8 @@ impl GuardCore {
             feature_export_lock: Arc::new(Mutex::new(())),
             billing_dirty_rev: Arc::new(AtomicU64::new(0)),
             instance_id: random_hex(16),
+            started_at_s,
+            config_changed_at_s: Arc::new(AtomicU64::new(started_at_s)),
         };
         if core.config().manifest.enabled {
             match core.publish_manifest_if_enabled() {
@@ -615,6 +620,7 @@ impl GuardCore {
             model_source: model_source.clone(),
         });
         drop(guard);
+        self.config_changed_at_s.store(now_s(), Ordering::Relaxed);
         self.lock_manifest()
             .sync_config(&manifest_sync_cfg.0, &manifest_sync_cfg.1);
         if manifest_sync_cfg.0.enabled {
@@ -661,8 +667,59 @@ impl GuardCore {
             .active_summary()
     }
 
+    /// Record HTML injection eligibility and actual trap/beacon injection for coverage metrics.
+    pub fn record_html_response(&self, injectable: bool, trap_injected: bool) {
+        if !injectable && !trap_injected {
+            return;
+        }
+        let mut g = self.lock();
+        if injectable {
+            g.stats.html_responses_injectable_total += 1;
+        }
+        if trap_injected {
+            g.stats.js_trap_pages_injected_total += 1;
+        }
+    }
+
     /// Record a request trace in the in-memory ring buffer and optionally emit JSON log to stdout.
     pub fn record_trace(&self, rec: obs::TraceRecord) {
+        if !rec.core_decision.is_empty() {
+            let mut g = self.lock();
+            *g.stats
+                .stage_core_decisions
+                .entry(rec.core_decision.clone())
+                .or_insert(0) += 1;
+            if !rec.policy_action.is_empty() {
+                *g.stats
+                    .stage_policy_actions
+                    .entry(rec.policy_action.clone())
+                    .or_insert(0) += 1;
+            }
+            if !rec.enforced_action.is_empty() {
+                *g.stats
+                    .stage_enforced_actions
+                    .entry(rec.enforced_action.clone())
+                    .or_insert(0) += 1;
+            }
+            if !rec.enforcement_source.is_empty() {
+                *g.stats
+                    .stage_enforcement_sources
+                    .entry(rec.enforcement_source.clone())
+                    .or_insert(0) += 1;
+            }
+            if !rec.upstream_status_class.is_empty() {
+                *g.stats
+                    .stage_upstream_status_classes
+                    .entry(rec.upstream_status_class.clone())
+                    .or_insert(0) += 1;
+            }
+            if rec.shadow_mode {
+                g.stats.stage_shadow_requests_total += 1;
+                if rec.enforcement_source == "rate_limit" {
+                    g.stats.stage_shadow_rate_limited_enforced_total += 1;
+                }
+            }
+        }
         let cfg = self.config();
         if cfg.obs.json_logs {
             println!("{}", obs::format_json_log(&rec));
