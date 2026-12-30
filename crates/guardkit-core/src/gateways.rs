@@ -832,6 +832,13 @@ impl GuardCore {
             upstream_errors_total: g.stats.upstream_errors_total,
             state_save_errors_total: g.stats.state_save_errors_total,
             state_last_saved_s: g.stats.state_last_saved_s,
+            state_degraded: self.is_state_degraded(),
+            delay_assigned_total: g.stats.delay_assigned_total,
+            delay_applied_total: g.stats.delay_applied_total,
+            delay_skipped_capacity_total: g.stats.delay_skipped_capacity_total,
+            active_delay_slots: self
+                .active_delay_slots
+                .load(std::sync::atomic::Ordering::Relaxed),
             sessions_evicted_total,
             traces_dropped_otlp_total,
             otlp_metrics_export_errors_total: g.stats.otlp_metrics_export_errors_total,

@@ -738,9 +738,13 @@ async fn handle_inner(
                         tls_meta.map(|m| m.ja4.as_str()),
                     ))
                 } else {
-                    if let Ok(_permit) = h.tarpit_sem.try_acquire() {
+                    h.core.record_delay_assigned();
+                    if let Some(_guard) = super::DelaySlotGuard::try_acquire(&h.tarpit_sem, &h.core) {
+                        h.core.record_delay_applied();
                         let delay = h.core.tarpit_delay_ms();
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    } else {
+                        h.core.record_delay_skipped_capacity();
                     }
                     None
                 }

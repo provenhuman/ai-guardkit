@@ -37,12 +37,12 @@ mod tests;
 
 pub use config::*;
 pub use stats::*;
-pub use inspect::{is_recon_probe_path, BeaconTelemetry};
+pub use inspect::{is_recon_probe_path, BeaconTelemetry, StateLoadOutcome};
 pub use store::*;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -278,6 +278,8 @@ pub struct ReloadOutcome {
     pub model_source: String,
 }
 
+type StateDegradedInfo = (String, Option<String>);
+
 #[derive(Default)]
 struct FpGuardState {
     window: VecDeque<bool>,
@@ -306,6 +308,9 @@ pub struct GuardCore {
     fp_guard_state: Arc<Mutex<FpGuardState>>,
     state_file: Arc<RwLock<Option<PathBuf>>>,
     state_save_lock: Arc<Mutex<()>>,
+    state_degraded: Arc<AtomicBool>,
+    state_degraded_info: Arc<Mutex<Option<StateDegradedInfo>>>,
+    active_delay_slots: Arc<AtomicUsize>,
     feature_export_lock: Arc<Mutex<()>>,
     billing_dirty_rev: Arc<AtomicU64>,
     instance_id: String,
@@ -371,6 +376,9 @@ impl GuardCore {
             fp_guard_state: Arc::new(Mutex::new(FpGuardState::default())),
             state_file: Arc::new(RwLock::new(None)),
             state_save_lock: Arc::new(Mutex::new(())),
+            state_degraded: Arc::new(AtomicBool::new(false)),
+            state_degraded_info: Arc::new(Mutex::new(None)),
+            active_delay_slots: Arc::new(AtomicUsize::new(0)),
             feature_export_lock: Arc::new(Mutex::new(())),
             billing_dirty_rev: Arc::new(AtomicU64::new(0)),
             instance_id: random_hex(16),
@@ -514,6 +522,65 @@ impl GuardCore {
 
     pub fn record_upstream_error(&self) {
         self.lock().stats.upstream_errors_total += 1;
+    }
+
+    pub fn is_state_degraded(&self) -> bool {
+        self.state_degraded.load(Ordering::Acquire)
+    }
+
+    pub fn state_degraded_info(&self) -> Option<(String, Option<String>)> {
+        self.state_degraded_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn mark_state_degraded(&self, error: String, backup_path: Option<String>) {
+        *self
+            .state_degraded_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((error, backup_path));
+        self.state_degraded.store(true, Ordering::Release);
+    }
+
+    pub fn clear_state_degraded(&self) {
+        *self
+            .state_degraded_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.state_degraded.store(false, Ordering::Release);
+    }
+
+    pub fn record_delay_assigned(&self) {
+        self.lock().stats.delay_assigned_total += 1;
+    }
+
+    pub fn record_delay_applied(&self) {
+        self.lock().stats.delay_applied_total += 1;
+    }
+
+    pub fn record_delay_skipped_capacity(&self) {
+        self.lock().stats.delay_skipped_capacity_total += 1;
+    }
+
+    pub fn inc_active_delay_slots(&self) {
+        self.active_delay_slots.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dec_active_delay_slots(&self) {
+        let mut cur = self.active_delay_slots.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(1);
+            match self.active_delay_slots.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Configure the `--state-file` path so billing credit grants can synchronously fsync

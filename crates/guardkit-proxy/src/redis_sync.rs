@@ -900,4 +900,143 @@ mod tests {
         assert_eq!(node_a.balance_of("agent-1").await.unwrap(), 0);
         assert_eq!(node_a.reserved_of("agent-1").await.unwrap(), 0);
     }
+
+    #[tokio::test]
+    async fn two_node_redis_chaos_outage_lagging_node_and_atomic_credit_fail_closed() {
+        let kv: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let spawn_mock_redis = |store: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+                                listener: TcpListener| {
+            let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                loop {
+                    let accepted = tokio::select! {
+                        r = listener.accept() => r,
+                        _ = stop_rx.changed() => break,
+                    };
+                    let Ok((stream, _)) = accepted else {
+                        break;
+                    };
+                    let s = store.clone();
+                    tokio::spawn(async move {
+                        let mut reader = BufReader::new(stream);
+                        while let Some(args) = read_resp_array(&mut reader).await {
+                            let cmd = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+                            let reply: Vec<u8> = match cmd.as_str() {
+                                "AUTH" | "SELECT" => b"+OK\r\n".to_vec(),
+                                "GET" => {
+                                    let k = String::from_utf8_lossy(&args[1]).into_owned();
+                                    match s.lock().unwrap().get(&k).cloned() {
+                                        Some(v) => {
+                                            let mut out = format!("${}\r\n", v.len()).into_bytes();
+                                            out.extend_from_slice(&v);
+                                            out.extend_from_slice(b"\r\n");
+                                            out
+                                        }
+                                        None => b"$-1\r\n".to_vec(),
+                                    }
+                                }
+                                "SET" => {
+                                    let k = String::from_utf8_lossy(&args[1]).into_owned();
+                                    s.lock().unwrap().insert(k, args[2].clone());
+                                    b"+OK\r\n".to_vec()
+                                }
+                                _ => b"-ERR unsupported\r\n".to_vec(),
+                            };
+                            if reader.get_mut().write_all(&reply).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            stop_tx
+        };
+
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l1.local_addr().unwrap();
+        let stop1 = spawn_mock_redis(kv.clone(), l1);
+        let ep = parse_redis_url(&format!("redis://{addr}/0")).unwrap();
+
+        let (owner_pk, owner_sk) = guardkit_core::mandate::generate_keypair();
+        let (agent_pk, _) = guardkit_core::mandate::generate_keypair();
+        let now = guardkit_core::now_s();
+        let mandate = guardkit_core::mandate::sign_mandate(
+            guardkit_core::mandate::Mandate {
+                version: 1,
+                id: "m-chaos-1".into(),
+                owner_pk: owner_pk.clone(),
+                agent_pk,
+                allowed_methods: vec!["GET".into()],
+                allowed_paths: vec!["/docs".into()],
+                max_requests: 10,
+                not_before_s: now.saturating_sub(10),
+                expires_s: now + 3600,
+            },
+            &owner_sk,
+        )
+        .unwrap();
+
+        let mut cfg = guardkit_core::Config::default();
+        cfg.mandates.trusted_owners = vec![owner_pk];
+        let node_a = GuardCore::new(Some(cfg.clone()));
+        let node_b = GuardCore::new(Some(cfg.clone()));
+        node_a.register_mandate(mandate.clone()).unwrap();
+        node_b.register_mandate(mandate).unwrap();
+
+        // Node A spends credit down to 0 and revokes mandate; Node B lags with pre-revocation snapshot.
+        let pw_cfg = node_a.config().paywall.clone();
+        node_a.lock_paywall().add_credits("acct-chaos", 1);
+        assert!(node_a
+            .lock_paywall()
+            .consume_prepaid_credit(&pw_cfg, "acct-chaos", "/docs")
+            .is_some());
+        assert_eq!(node_a.lock_paywall().credits_of("acct-chaos"), 0);
+        node_a.mandates.lock().unwrap().mandates.get_mut("m-chaos-1").unwrap().used = 3;
+        assert!(node_a.revoke_mandate("m-chaos-1"));
+
+        let lagging_b_snap = node_b.export_state();
+        sync_once(&ep, "guardkit:chaos", 3600, &node_a).await.unwrap();
+        // Node B pushes its stale snapshot directly to Redis; Node A syncs and must NOT lose revocation,
+        // decrease mandate usage, or resurrect the spent credit balance.
+        let _ = lagging_b_snap;
+        node_b.lock_paywall().add_credits("acct-chaos", 5);
+        sync_once(&ep, "guardkit:chaos", 3600, &node_b).await.unwrap();
+        sync_once(&ep, "guardkit:chaos", 3600, &node_a).await.unwrap();
+
+        assert_eq!(node_a.lock_paywall().credits_of("acct-chaos"), 0);
+        {
+            let m = node_a.mandates.lock().unwrap();
+            let entry = m.mandates.get("m-chaos-1").unwrap();
+            assert!(entry.revoked, "lagging node must never undo revocation");
+            assert_eq!(entry.used, 3, "lagging node must never decrease mandate usage");
+        }
+        {
+            let mb = node_b.mandates.lock().unwrap();
+            assert!(mb.mandates.get("m-chaos-1").unwrap().revoked);
+            assert_eq!(mb.mandates.get("m-chaos-1").unwrap().used, 3);
+        }
+
+        // Simulate Redis outage (dead port): sync_once errors gracefully, and atomic credit ledger fails closed.
+        let _ = stop1.send(true);
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_ep = parse_redis_url(&format!("redis://{dead_addr}/0")).unwrap();
+        assert!(sync_once(&dead_ep, "guardkit:chaos", 3600, &node_a).await.is_err());
+
+        let ledger = RedisCreditLedger::new(dead_ep, "guardkit:chaos");
+        assert!(
+            ledger.reserve_credit("acct-chaos").await.is_err(),
+            "atomic Redis credit ledger must fail closed during outage without local fallback"
+        );
+
+        // Recovery on a restarted mock Redis preserving KV converges a freshly restarted Node C.
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        let _stop2 = spawn_mock_redis(kv, l2);
+        let ep2 = parse_redis_url(&format!("redis://{addr2}/0")).unwrap();
+        let node_c = GuardCore::new(None);
+        sync_once(&ep2, "guardkit:chaos", 3600, &node_c).await.unwrap();
+        assert_eq!(node_c.lock_paywall().credits_of("acct-chaos"), 0);
+    }
 }

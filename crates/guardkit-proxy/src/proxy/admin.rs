@@ -163,19 +163,39 @@ async fn handle_admin(
             .unwrap(),
         ("GET", "/readyz") => {
             let snap = core.stats_snapshot();
-            let body = serde_json::json!({
-                "status": "ready",
-                "active_sessions": snap.active_sessions,
-                "audit_rows": snap.audit_rows,
-                "requests_total": snap.requests_total,
-            })
-            .to_string();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CACHE_CONTROL, "no-store")
-                .body(full_body(body))
-                .unwrap()
+            if let Some((err, backup)) = core.state_degraded_info() {
+                let body = serde_json::json!({
+                    "status": "degraded",
+                    "state_degraded": true,
+                    "state_load_error": err,
+                    "state_corrupt_backup": backup,
+                    "active_sessions": snap.active_sessions,
+                    "audit_rows": snap.audit_rows,
+                    "requests_total": snap.requests_total,
+                })
+                .to_string();
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(full_body(body))
+                    .unwrap()
+            } else {
+                let body = serde_json::json!({
+                    "status": "ready",
+                    "state_degraded": false,
+                    "active_sessions": snap.active_sessions,
+                    "audit_rows": snap.audit_rows,
+                    "requests_total": snap.requests_total,
+                })
+                .to_string();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(full_body(body))
+                    .unwrap()
+            }
         }
         ("GET", "/traces") => {
             let query = req.uri().query().unwrap_or("");
@@ -397,7 +417,8 @@ async fn handle_admin(
             match serde_json::from_slice::<guardkit_core::StateSnapshot>(&bytes) {
                 Ok(snap) => {
                     let merged = core.import_state(snap);
-                    let payload = serde_json::json!({ "merged_sessions": merged });
+                    core.clear_state_degraded();
+                    let payload = serde_json::json!({ "merged_sessions": merged, "state_degraded": false });
                     Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CONTENT_TYPE, "application/json")

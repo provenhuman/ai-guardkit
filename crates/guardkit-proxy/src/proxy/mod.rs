@@ -201,7 +201,9 @@ impl Handler {
             Client::builder(TokioExecutor::new()).build(connector.clone());
         let buffered_client: Client<UpstreamConnector, Full<Bytes>> =
             Client::builder(TokioExecutor::new()).build(connector);
-        let max_conc = cfg.tarpit.max_concurrent.max(1);
+        let max_conns = cfg.proxy.max_connections.max(1);
+        let headroom_cap = if max_conns >= 2 { max_conns / 2 } else { 0 };
+        let effective_delay_slots = cfg.tarpit.max_concurrent.min(headroom_cap);
         let redis_credits = crate::redis_sync::RedisCreditLedger::from_config(&cfg.store)?;
         Ok(Self {
             upstream: upstream.trim_end_matches('/').to_string(),
@@ -209,10 +211,32 @@ impl Handler {
             client,
             buffered_client,
             wba_cache: crate::wba_fetch::WbaDirectoryCache::new(),
-            tarpit_sem: Arc::new(Semaphore::new(max_conc)),
+            tarpit_sem: Arc::new(Semaphore::new(effective_delay_slots)),
             trust_proxy_headers: opts.trust_proxy_headers,
             redis_credits,
         })
+    }
+}
+
+pub(crate) struct DelaySlotGuard<'a> {
+    _permit: tokio::sync::SemaphorePermit<'a>,
+    core: &'a GuardCore,
+}
+
+impl<'a> DelaySlotGuard<'a> {
+    pub(crate) fn try_acquire(sem: &'a Semaphore, core: &'a GuardCore) -> Option<Self> {
+        let permit = sem.try_acquire().ok()?;
+        core.inc_active_delay_slots();
+        Some(Self {
+            _permit: permit,
+            core,
+        })
+    }
+}
+
+impl Drop for DelaySlotGuard<'_> {
+    fn drop(&mut self) {
+        self.core.dec_active_delay_slots();
     }
 }
 

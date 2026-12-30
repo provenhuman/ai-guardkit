@@ -7569,3 +7569,433 @@ fn cli_doctor_normalizes_empty_and_whitespace_admin_token() {
         "valid_cli: must not emit public_unauth_admin, got:\n{valid_out}"
     );
 }
+
+#[tokio::test]
+async fn cli_strict_refuses_corrupt_state_file_and_readyz_reports_degraded_until_sync() {
+    let bin = env!("CARGO_BIN_EXE_guardkit");
+    let state_path = std::env::temp_dir().join(format!(
+        "guardkit-corrupt-cli-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let corrupt_bytes = b"{\"sessions\":{\"truncated\":";
+    std::fs::write(&state_path, corrupt_bytes).unwrap();
+
+    let out = std::process::Command::new(bin)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:1",
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--strict",
+        ])
+        .env_remove("GUARDKIT_ADMIN_TOKEN")
+        .env_remove("GUARDKIT_ALLOW_INSECURE_DEFAULTS")
+        .output()
+        .expect("spawn guardkit with corrupt state file");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("corrupt state file") || stderr.contains("unreadable/corrupt"),
+        "unexpected stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&state_path).unwrap(),
+        corrupt_bytes,
+        "strict startup must leave corrupt state file untouched"
+    );
+    let _ = std::fs::remove_file(&state_path);
+
+    // Admin /healthz stays 200 while /readyz returns 503 degraded until valid POST /sync recovers it.
+    let core = GuardCore::new(None);
+    core.mark_state_degraded("invalid json".into(), Some("/tmp/state.json.corrupt.1".into()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = listener.local_addr().unwrap();
+    let admin_core = core.clone();
+    tokio::spawn(async move {
+        guardkit_proxy::proxy::serve_admin_listener(listener, admin_core).await;
+    });
+    let client = http_client();
+
+    let r_health = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/healthz"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_health.status(), StatusCode::OK);
+
+    let r_deg = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/readyz"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_deg.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let deg_json: serde_json::Value =
+        serde_json::from_slice(&r_deg.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(deg_json["status"], "degraded");
+    assert_eq!(deg_json["state_degraded"], true);
+
+    let snap_bytes = serde_json::to_vec(&core.export_state()).unwrap();
+    let r_sync = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/sync"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(snap_bytes)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sync.status(), StatusCode::OK);
+
+    let r_ready = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/readyz"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ready.status(), StatusCode::OK);
+    let ready_json: serde_json::Value =
+        serde_json::from_slice(&r_ready.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ready_json["status"], "ready");
+    assert_eq!(ready_json["state_degraded"], false);
+}
+
+#[tokio::test]
+async fn tarpit_saturation_preserves_normal_html_api_mcp_availability_and_releases_permits() {
+    let upstream = spawn_mock_upstream().await;
+    let mut cfg = Config {
+        mode: "enforce".into(),
+        ..Default::default()
+    };
+    cfg.proxy.max_connections = 16;
+    cfg.proxy.max_connections_per_ip = 64;
+    cfg.tarpit.max_concurrent = 2;
+    cfg.tarpit.min_ms = 2000;
+    cfg.tarpit.max_ms = 2000;
+    cfg.labyrinth.enabled = true;
+    cfg.labyrinth.delay_ms = 2000;
+    cfg.mcp.enabled = true;
+    cfg.mcp.paths = vec!["/mcp".into()];
+    let (proxy_addr, core) = spawn_proxy(upstream, Some(cfg)).await;
+    let client = http_client();
+
+    // Saturate both delay slots deterministically with concurrent labyrinth requests.
+    let c1 = client.clone();
+    let t1 = tokio::spawn(async move {
+        let _ = c1
+            .request(
+                Request::builder()
+                    .uri(format!("http://{proxy_addr}/__ghp/labyrinth/slot-1"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await;
+    });
+    let c2 = client.clone();
+    let t2 = tokio::spawn(async move {
+        let _ = c2
+            .request(
+                Request::builder()
+                    .uri(format!("http://{proxy_addr}/__ghp/labyrinth/slot-2"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await;
+    });
+    for _ in 0..100 {
+        if core.stats_snapshot().active_delay_slots == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(core.stats_snapshot().active_delay_slots, 2);
+
+    // 3rd delayed request hits saturated slots and skips delay without blocking.
+    let r_overflow = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/__ghp/labyrinth/slot-overflow"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_overflow.status(), StatusCode::OK);
+
+    // Normal HTML, API, and MCP traffic remain 200 OK while delay slots are saturated.
+    let r_html = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/html"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "navigate")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_html.status(), StatusCode::OK);
+
+    let r_api = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{proxy_addr}/echo?ok=1"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header("sec-fetch-mode", "cors")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_api.status(), StatusCode::OK);
+
+    let mcp_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    let r_mcp = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                .header(header::ACCEPT_LANGUAGE, "en-US")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(mcp_req.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mcp.status(), StatusCode::OK);
+
+    let _ = tokio::join!(t1, t2);
+    // Allow aborted server task to release its RAII DelaySlotGuard.
+    for _ in 0..20 {
+        if core.stats_snapshot().active_delay_slots == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+
+    let snap = core.stats_snapshot();
+    assert_eq!(snap.active_delay_slots, 0, "all delay permits must be released");
+    assert!(snap.delay_assigned_total >= 3);
+    assert!(snap.delay_applied_total >= 2);
+    assert!(snap.delay_skipped_capacity_total >= 1);
+}
+
+#[tokio::test]
+async fn paywall_disabled_isolates_normal_traffic_from_dead_facilitator_and_reconcile_is_idempotent() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Part A: paywall disabled completely ignores a dead facilitator URL for HTML, API, and MCP.
+    let dead_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_l.local_addr().unwrap();
+    drop(dead_l);
+
+    let upstream = spawn_mock_upstream().await;
+    let mut off_cfg = Config {
+        mode: "enforce".into(),
+        ..Default::default()
+    };
+    off_cfg.paywall.enabled = false;
+    off_cfg.paywall.facilitator_url = Some(format!("http://{dead_addr}"));
+    off_cfg.mcp.enabled = true;
+    off_cfg.mcp.paths = vec!["/mcp".into()];
+    let (off_proxy, _) = spawn_proxy(upstream, Some(off_cfg)).await;
+    let client = http_client();
+
+    for (method, uri, body) in [
+        ("GET", "/html", ""),
+        ("GET", "/echo?x=1", ""),
+        ("POST", "/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#),
+    ] {
+        let r = client
+            .request(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("http://{off_proxy}{uri}"))
+                    .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0")
+                    .header(header::ACCEPT_LANGUAGE, "en-US")
+                    .header("sec-fetch-mode", "navigate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "route {uri} must succeed when paywall is disabled");
+    }
+
+    // Part B: pending settlement reconciles strictly once; replay after settled never re-executes or re-settles.
+    let upstream_execs = Arc::new(AtomicUsize::new(0));
+    let up_exec_bg = upstream_execs.clone();
+    let up_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = up_l.accept().await else {
+                break;
+            };
+            let execs = up_exec_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |_req: Request<Incoming>| {
+                            let execs = execs.clone();
+                            async move {
+                                execs.fetch_add(1, Ordering::SeqCst);
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(
+                                            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}"#,
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let settle_calls = Arc::new(AtomicUsize::new(0));
+    let settled = Arc::new(AtomicBool::new(false));
+    let sc_bg = settle_calls.clone();
+    let st_bg = settled.clone();
+    let fac_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fac_addr = fac_l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = fac_l.accept().await else {
+                break;
+            };
+            let sc = sc_bg.clone();
+            let st = st_bg.clone();
+            tokio::spawn(async move {
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(sock),
+                        service_fn(move |req: Request<Incoming>| {
+                            let path = req.uri().path().to_string();
+                            let sc = sc.clone();
+                            let st = st.clone();
+                            async move {
+                                let body = if path.ends_with("/verify") {
+                                    r#"{"isValid":true,"payer":"0xidem-buyer"}"#
+                                } else if path.ends_with("/settle") {
+                                    sc.fetch_add(1, Ordering::SeqCst);
+                                    r#"{"success":false,"errorReason":"settlement_pending","network":"eip155:8453","transaction":"0xidem-tx-1","payer":"0xidem-buyer"}"#
+                                } else if path.starts_with("/status/") {
+                                    if st.load(Ordering::SeqCst) {
+                                        r#"{"settled":true,"status":"settled","payer":"0xidem-buyer","network":"eip155:8453","transaction":"0xidem-tx-1"}"#
+                                    } else {
+                                        r#"{"settled":false,"status":"pending","errorReason":"settlement_pending","transaction":"0xidem-tx-1"}"#
+                                    }
+                                } else {
+                                    r#"{"error":"not_found"}"#
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let mut cfg = Config {
+        mode: "enforce".into(),
+        ..Default::default()
+    };
+    cfg.mcp.enabled = true;
+    cfg.mcp.paths = vec!["/mcp".into()];
+    cfg.paywall.enabled = true;
+    cfg.paywall.price_usd = "0.05".into();
+    cfg.paywall.trigger_score = Some(40);
+    cfg.paywall.facilitator_url = Some(format!("http://{fac_addr}"));
+    let (proxy_addr, _) = spawn_proxy(up_addr, Some(cfg)).await;
+    let sig = r#"{"x402Version":2,"payload":{"sig":"idem-sig-1"}}"#;
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_docs","arguments":{}}}"#;
+
+    let r1 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("payment-signature", sig)
+                .body(Full::new(Bytes::from_static(call.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::ACCEPTED);
+    assert_eq!(upstream_execs.load(Ordering::SeqCst), 1);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+
+    settled.store(true, Ordering::SeqCst);
+    let r2 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("payment-signature", sig)
+                .body(Full::new(Bytes::from_static(call.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(upstream_execs.load(Ordering::SeqCst), 1);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+
+    // Repeating after settled must NOT execute upstream again or call /settle again.
+    let r3 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("payment-signature", sig)
+                .body(Full::new(Bytes::from_static(call.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(r3.status(), StatusCode::OK);
+    assert_eq!(upstream_execs.load(Ordering::SeqCst), 1);
+    assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
+}

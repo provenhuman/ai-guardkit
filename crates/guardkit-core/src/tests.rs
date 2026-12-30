@@ -1534,3 +1534,81 @@ fn stats_snapshot_exposes_process_epoch_and_exact_inspected_allow_denominator() 
     assert!(prom.contains("guardkit_process_started_timestamp_seconds"));
     assert!(prom.contains("guardkit_config_changed_timestamp_seconds"));
 }
+
+#[test]
+fn state_file_fault_injection_preserves_committed_snapshot_quarantines_corrupt_and_handles_strict_vs_degraded() {
+    let dir = std::env::temp_dir().join(format!("guardkit-state-fault-{}", random_hex(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let tmp_path = state_path.with_extension("tmp");
+
+    // 1) Missing file on first install -> Fresh, not degraded
+    let c0 = GuardCore::new(None);
+    assert_eq!(
+        c0.load_or_quarantine_state_file(&state_path, true).unwrap(),
+        StateLoadOutcome::Fresh
+    );
+    assert!(!c0.is_state_degraded());
+
+    // 2) Valid save + load round-trip -> Loaded(1)
+    c0.note_labyrinth_hit("ck:fi1", "seed-a");
+    c0.save_state_file(&state_path).unwrap();
+    let c1 = GuardCore::new(None);
+    assert_eq!(
+        c1.load_or_quarantine_state_file(&state_path, true).unwrap(),
+        StateLoadOutcome::Loaded(1)
+    );
+    assert!(!c1.is_state_degraded());
+
+    // 3) Simulated .tmp write failure (directory blocking .tmp) -> committed snapshot stays intact
+    std::fs::create_dir(&tmp_path).unwrap();
+    c1.note_labyrinth_hit("ck:fi2", "seed-b");
+    assert!(c1.save_state_file(&state_path).is_err());
+    assert_eq!(c1.stats_snapshot().state_save_errors_total, 1);
+    std::fs::remove_dir(&tmp_path).unwrap();
+
+    let c2 = GuardCore::new(None);
+    assert_eq!(
+        c2.load_or_quarantine_state_file(&state_path, true).unwrap(),
+        StateLoadOutcome::Loaded(1)
+    );
+    assert!(c2.peek_session("ck:fi1").is_some());
+
+    // 4) Truncated/corrupt state file: strict mode refuses and preserves raw bytes untouched
+    let corrupt_bytes = b"{\"sessions\":{\"ck:broken\":";
+    std::fs::write(&state_path, corrupt_bytes).unwrap();
+    let c_strict = GuardCore::new(None);
+    let err = c_strict
+        .load_or_quarantine_state_file(&state_path, true)
+        .unwrap_err();
+    assert!(err.contains("refusing to start in --strict mode"));
+    assert_eq!(std::fs::read(&state_path).unwrap(), corrupt_bytes);
+
+    // 5) Non-strict mode quarantines corrupt file and enters degraded readiness
+    let c_deg = GuardCore::new(None);
+    let outcome = c_deg
+        .load_or_quarantine_state_file(&state_path, false)
+        .unwrap();
+    match outcome {
+        StateLoadOutcome::Degraded { backup_path, .. } => {
+            let bp = backup_path.expect("expected corrupt backup path");
+            assert_eq!(std::fs::read(&bp).unwrap(), corrupt_bytes);
+        }
+        other => panic!("expected Degraded outcome, got {other:?}"),
+    }
+    assert!(c_deg.is_state_degraded());
+    assert!(c_deg.stats_snapshot().state_degraded);
+    assert!(c_deg
+        .stats_snapshot()
+        .to_prometheus()
+        .contains("guardkit_state_degraded 1"));
+
+    c_deg.clear_state_degraded();
+    assert!(!c_deg.is_state_degraded());
+    assert!(c_deg
+        .stats_snapshot()
+        .to_prometheus()
+        .contains("guardkit_state_degraded 0"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

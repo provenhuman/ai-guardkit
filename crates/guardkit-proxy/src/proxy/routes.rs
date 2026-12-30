@@ -95,8 +95,12 @@ pub(crate) async fn try_guard_route(
         let seed = subpath.strip_prefix("/labyrinth/").unwrap_or("root");
         core.note_labyrinth_hit(&sid, seed);
         if cfg.labyrinth.delay_ms > 0 {
-            if let Ok(_permit) = h.tarpit_sem.try_acquire() {
+            core.record_delay_assigned();
+            if let Some(_guard) = super::DelaySlotGuard::try_acquire(&h.tarpit_sem, core) {
+                core.record_delay_applied();
                 tokio::time::sleep(std::time::Duration::from_millis(cfg.labyrinth.delay_ms)).await;
+            } else {
+                core.record_delay_skipped_capacity();
             }
         }
         let wm_pair = if cfg.traps.watermark {

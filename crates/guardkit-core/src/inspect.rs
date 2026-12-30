@@ -17,6 +17,20 @@ use crate::{
 #[cfg(feature = "ml-classifier")]
 use crate::classifier;
 
+/// Outcome of startup state-file loading via [`GuardCore::load_or_quarantine_state_file`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateLoadOutcome {
+    /// State file does not exist yet (normal first installation).
+    Fresh,
+    /// Existing state file loaded cleanly (`usize` sessions merged).
+    Loaded(usize),
+    /// Existing state file was unreadable/corrupt; preserved at `backup_path` and node marked degraded.
+    Degraded {
+        error: String,
+        backup_path: Option<String>,
+    },
+}
+
 const UA_PATTERNS: &[&str] = &[
     "headless",
     "phantomjs",
@@ -781,6 +795,65 @@ impl GuardCore {
         let snap: StateSnapshot = serde_json::from_slice(&data)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         Ok(self.import_state(snap))
+    }
+
+    /// Quarantine a corrupt/unreadable state file to `<path>.corrupt.<ts>[.<rand>]` so its
+    /// raw contents are preserved for forensic inspection and never silently overwritten.
+    pub fn quarantine_corrupt_state_file(
+        path: &std::path::Path,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.json");
+        let mut backup = path.with_file_name(format!("{file_name}.corrupt.{}", now_s()));
+        if backup.exists() {
+            backup = path.with_file_name(format!(
+                "{file_name}.corrupt.{}.{}",
+                now_s(),
+                random_hex(3)
+            ));
+        }
+        if std::fs::rename(path, &backup).is_err() {
+            std::fs::copy(path, &backup)?;
+        }
+        Ok(backup)
+    }
+
+    /// Startup loader distinguishing clean first installation (`Fresh`), healthy restore (`Loaded`),
+    /// and unreadable/corrupt existing files (refuses startup in `strict_mode`, otherwise
+    /// quarantines the corrupt file and marks the node degraded so `/readyz` returns 503 and
+    /// background flushes suppress empty overwrites).
+    pub fn load_or_quarantine_state_file(
+        &self,
+        path: &std::path::Path,
+        strict_mode: bool,
+    ) -> Result<StateLoadOutcome, String> {
+        if !path.exists() {
+            return Ok(StateLoadOutcome::Fresh);
+        }
+        match self.load_state_file(path) {
+            Ok(n) => {
+                self.clear_state_degraded();
+                Ok(StateLoadOutcome::Loaded(n))
+            }
+            Err(e) => {
+                if strict_mode {
+                    return Err(format!(
+                        "refusing to start in --strict mode with unreadable/corrupt state file '{}': {e} (original file preserved for inspection)",
+                        path.display()
+                    ));
+                }
+                let backup_path = Self::quarantine_corrupt_state_file(path)
+                    .ok()
+                    .map(|p| p.display().to_string());
+                self.mark_state_degraded(e.to_string(), backup_path.clone());
+                Ok(StateLoadOutcome::Degraded {
+                    error: e.to_string(),
+                    backup_path,
+                })
+            }
+        }
     }
 
     /// Store a canary attribution record and return its visible canary ID + zero-width watermark.

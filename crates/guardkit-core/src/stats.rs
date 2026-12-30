@@ -50,6 +50,9 @@ pub struct Stats {
     pub state_save_errors_total: u64,
     pub state_last_saved_s: u64,
     pub otlp_metrics_export_errors_total: u64,
+    pub delay_assigned_total: u64,
+    pub delay_applied_total: u64,
+    pub delay_skipped_capacity_total: u64,
     pub stage_core_decisions: HashMap<String, u64>,
     pub stage_policy_actions: HashMap<String, u64>,
     pub stage_enforced_actions: HashMap<String, u64>,
@@ -109,6 +112,11 @@ pub struct StatsSnapshot {
     pub upstream_errors_total: u64,
     pub state_save_errors_total: u64,
     pub state_last_saved_s: u64,
+    pub state_degraded: bool,
+    pub delay_assigned_total: u64,
+    pub delay_applied_total: u64,
+    pub delay_skipped_capacity_total: u64,
+    pub active_delay_slots: usize,
     pub sessions_evicted_total: u64,
     pub traces_dropped_otlp_total: u64,
     pub otlp_metrics_export_errors_total: u64,
@@ -378,6 +386,57 @@ impl StatsSnapshot {
             "guardkit_state_last_saved_timestamp_seconds {}",
             self.state_last_saved_s
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_state_degraded 1 when --state-file was corrupt/unreadable at startup and automatic overwrites are paused."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_state_degraded gauge");
+        let _ = writeln!(
+            out,
+            "guardkit_state_degraded {}",
+            if self.state_degraded { 1 } else { 0 }
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_delay_assigned_total Total tarpit/labyrinth delays assigned by policy."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_delay_assigned_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_delay_assigned_total {}",
+            self.delay_assigned_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_delay_applied_total Total tarpit/labyrinth delays actually applied using a delay slot."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_delay_applied_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_delay_applied_total {}",
+            self.delay_applied_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_delay_skipped_capacity_total Total tarpit/labyrinth delays skipped because delay slots were saturated."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_delay_skipped_capacity_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_delay_skipped_capacity_total {}",
+            self.delay_skipped_capacity_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_active_delay_slots Currently occupied tarpit/labyrinth delay slots."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_active_delay_slots gauge");
+        let _ = writeln!(out, "guardkit_active_delay_slots {}", self.active_delay_slots);
 
         let _ = writeln!(
             out,

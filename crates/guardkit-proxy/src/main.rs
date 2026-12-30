@@ -722,10 +722,19 @@ fn main() {
     if let Some(ref path_str) = state_file {
         let p = std::path::Path::new(path_str);
         core.set_state_file(Some(p.to_path_buf()));
-        if p.exists() {
-            match core.load_state_file(p) {
-                Ok(n) => eprintln!("loaded {n} persisted sessions from {path_str}"),
-                Err(e) => eprintln!("warning: failed to load state file '{path_str}': {e}"),
+        match core.load_or_quarantine_state_file(p, strict_env) {
+            Ok(guardkit_core::StateLoadOutcome::Fresh) => {}
+            Ok(guardkit_core::StateLoadOutcome::Loaded(n)) => {
+                eprintln!("loaded {n} persisted sessions from {path_str}");
+            }
+            Ok(guardkit_core::StateLoadOutcome::Degraded { error, backup_path }) => {
+                eprintln!(
+                    "SECURITY WARNING: state file '{path_str}' is corrupt/unreadable ({error}); quarantined to {backup_path:?}; running in degraded readiness (/readyz=503) and suppressing automatic state overwrites until recovered via POST /sync or clean restart"
+                );
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                std::process::exit(2);
             }
         }
     }
@@ -875,6 +884,10 @@ fn main() {
                                     let cur_billing_rev = save_core.billing_dirty_rev();
                                     let billing_changed = cur_billing_rev != last_billing_rev;
                                     if billing_changed || ticks_since_full >= 30 {
+                                        if save_core.is_state_degraded() {
+                                            // Suppress automatic overwrite until operator recovers degraded state.
+                                            continue;
+                                        }
                                         if let Err(e) = save_core.save_state_file(std::path::Path::new(&save_path)) {
                                             eprintln!("warning: failed to save state file '{save_path}': {e}");
                                         } else {
@@ -1009,7 +1022,11 @@ fn main() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
         }
         if let Some(ref path_str) = shutdown_state {
-            if let Err(e) = shutdown_core.save_state_file(std::path::Path::new(path_str)) {
+            if shutdown_core.is_state_degraded() {
+                eprintln!(
+                    "warning: skipping shutdown state flush to '{path_str}' because node is in degraded state (corrupt startup state preserved)"
+                );
+            } else if let Err(e) = shutdown_core.save_state_file(std::path::Path::new(path_str)) {
                 eprintln!("warning: failed to flush state file '{path_str}': {e}");
             } else {
                 eprintln!("flushed state to {path_str}");
