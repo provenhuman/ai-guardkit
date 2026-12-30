@@ -307,6 +307,55 @@ class TrainClassifierTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertFalse(out_p.exists())
 
+    def test_summary_out_writes_machine_readable_candidate_bundle(self):
+        import hashlib
+
+        benign = {
+            "label": "benign",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_chrome",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        bot = {
+            "label": "bot",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_python",
+            "signals": ["ua_suspicious", "missing_accept_language", "no_sec_fetch", "ja4_mismatch"],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tr_p = Path(td) / "train.ndjson"
+            ev_p = Path(td) / "eval.ndjson"
+            out_p = Path(td) / "model.json"
+            sum_p = Path(td) / "candidate-summary.json"
+            tr_p.write_text("\n".join(json.dumps(r) for r in ([benign] * 10 + [bot] * 10)) + "\n", encoding="utf-8")
+            ev_p.write_text("\n".join(json.dumps(r) for r in ([benign] * 4 + [bot] * 4)) + "\n", encoding="utf-8")
+
+            rc = tc.main([
+                "--logs", str(tr_p),
+                "--eval-logs", str(ev_p),
+                "--out", str(out_p),
+                "--summary-out", str(sum_p),
+                "--max-fpr", "0.01",
+                "--min-observed", "3",
+            ])
+            self.assertEqual(rc, 0)
+            model_bytes = out_p.read_bytes()
+            model_obj = json.loads(model_bytes.decode("utf-8"))
+            self.assertEqual(set(model_obj.keys()), {"kind", "weights", "bias"})
+
+            summary = json.loads(sum_p.read_text(encoding="utf-8"))
+            self.assertEqual(summary["schema"], "guardkit.classifier_candidate.v1")
+            self.assertEqual(summary["model_sha256"], hashlib.sha256(model_bytes).hexdigest())
+            self.assertEqual(summary["min_observed_features"], 3)
+            self.assertEqual(summary["recommended_threshold"], summary["classifier_config_snippet"]["threshold"])
+            self.assertIsNotNone(summary["holdout"])
+            self.assertEqual(summary["holdout"]["benign_samples"], 4)
+            self.assertEqual(summary["holdout"]["bot_samples"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

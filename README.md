@@ -341,8 +341,28 @@ For operators who want calibrated numeric scoring on top of deterministic rules,
 # Build with optional local classifier enabled (default build stays 100% rule-based)
 cargo build -p guardkit-proxy --release --locked --features ml-classifier
 
-# Calibrate weights offline from your own labeled NDJSON traffic logs (zero external Python deps)
-python3 tools/train_classifier.py --input labeled-traffic.ndjson --output model.json
+# Calibrate weights offline from independently labeled NDJSON traffic logs (zero external Python deps)
+# Provide a later independent holdout window containing both benign and bot classes via --eval-logs.
+python3 tools/train_classifier.py \
+  --logs labeled-train.ndjson \
+  --eval-logs labeled-holdout.ndjson \
+  --out model.json \
+  --summary-out model.summary.json \
+  --max-fpr 0.01 \
+  --min-observed 3
+```
+
+Training and holdout inputs MUST carry independent ground-truth `"label"` values (`"benign" | "bot"` or `0 | 1`) — never GuardKit's own `"action"` or FP Watch outputs.
+
+Because `model.json` stores only model weights (`kind`, `weights`, `bias`), loading `classifier.model_path` alone does **not** reproduce the calibrated operating point. Always pair `classifier.model_path`, `classifier.threshold` (from `recommended_threshold`), and `classifier.min_observed_features` inside the same `guard.json` revision (applied atomically on startup or `POST /reload`). Pass `--summary-out` to write a machine-readable `guardkit.classifier_candidate.v1` JSON containing `model_sha256`, `train`/`holdout` metrics, and a ready-to-paste `classifier_config_snippet`:
+
+```json
+"classifier": {
+  "enabled": true,
+  "model_path": "/etc/guardkit/model.json",
+  "threshold": 0.75,
+  "min_observed_features": 3
+}
 ```
 
 Design invariants: missing telemetry channels remain explicit `None` with an observation mask (never coerced to `0.0`), inference is skipped with `classifier_insufficient_features` in `X-Guard-Unknowns` when fewer than `min_observed_features` (default `3`) are observed, and score contribution is capped by `max_weight` (default `25`, hard cap `50`) so ML never unilaterally overrides deterministic perimeter rules.

@@ -7505,3 +7505,67 @@ fn cli_refuses_public_unauth_admin_and_unscoped_trust_proxy() {
         "unexpected stderr: {stderr2}"
     );
 }
+
+#[test]
+fn cli_doctor_normalizes_empty_and_whitespace_admin_token() {
+    let bin = env!("CARGO_BIN_EXE_guardkit");
+    let base_args = [
+        "doctor",
+        "--listen",
+        "127.0.0.1:0",
+        "--upstream",
+        "http://127.0.0.1:1",
+        "--admin-listen",
+        "0.0.0.0:0",
+    ];
+
+    let run_doctor = |extra_args: &[&str], env_token: Option<&str>| {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(base_args)
+            .args(extra_args)
+            .env_remove("GUARDKIT_ADMIN_TOKEN")
+            .env_remove("GUARDKIT_ALLOW_INSECURE_DEFAULTS")
+            .env_remove("GUARDKIT_STRICT")
+            .env_remove("GUARDKIT_STRICT_SECRETS");
+        if let Some(tok) = env_token {
+            cmd.env("GUARDKIT_ADMIN_TOKEN", tok);
+        }
+        let out = cmd.output().expect("spawn guardkit doctor");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    let absent_out = run_doctor(&[], None);
+    let empty_cli_out = run_doctor(&["--admin-token", ""], None);
+    let space_cli_out = run_doctor(&["--admin-token", "   "], None);
+    let space_env_out = run_doctor(&[], Some("   "));
+
+    for (label, report) in [
+        ("absent", &absent_out),
+        ("empty_cli", &empty_cli_out),
+        ("space_cli", &space_cli_out),
+        ("space_env", &space_env_out),
+    ] {
+        assert!(
+            report.contains("[FAIL]") && report.contains("public_unauth_admin"),
+            "{label}: expected [FAIL] public_unauth_admin, got:\n{report}"
+        );
+        assert!(
+            !report.contains("public_admin_bind"),
+            "{label}: must not emit public_admin_bind for empty/whitespace token, got:\n{report}"
+        );
+    }
+
+    let valid_out = run_doctor(&["--admin-token", "secret-tok"], None);
+    assert!(
+        valid_out.contains("[WARN]") && valid_out.contains("public_admin_bind"),
+        "valid_cli: expected [WARN] public_admin_bind, got:\n{valid_out}"
+    );
+    assert!(
+        !valid_out.contains("public_unauth_admin"),
+        "valid_cli: must not emit public_unauth_admin, got:\n{valid_out}"
+    );
+}

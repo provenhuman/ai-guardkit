@@ -50,6 +50,17 @@ fn usage_text() -> &'static str {
      \x20 -V, --version               Print guardkit version and exit"
 }
 
+fn normalize_non_empty_token(tok: Option<String>) -> Option<String> {
+    tok.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
@@ -350,6 +361,7 @@ fn main() {
                 })
             })
             .unwrap_or_default();
+        let d_admin_token = normalize_non_empty_token(d_admin_token);
         let checks = guardkit_proxy::doctor::run_checks(
             &cfg,
             &guardkit_proxy::doctor::DoctorInput {
@@ -719,14 +731,7 @@ fn main() {
     }
 
     // Normalize empty/whitespace admin tokens so `--admin-token ""` cannot bypass auth guards.
-    let admin_token = admin_token.and_then(|s| {
-        let t = s.trim().to_string();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t)
-        }
-    });
+    let admin_token = normalize_non_empty_token(admin_token);
 
     let addr: std::net::SocketAddr = listen.parse().unwrap_or_else(|e| {
         eprintln!("error: invalid --listen address '{listen}': {e}");

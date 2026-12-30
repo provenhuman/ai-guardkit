@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import struct
@@ -440,6 +441,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional independent labeled holdout NDJSON file (same supported formats)",
     )
     ap.add_argument("--out", required=True, help="Output path for BehavioralModel JSON")
+    ap.add_argument(
+        "--summary-out",
+        default=None,
+        help="Optional output path for machine-readable candidate summary JSON (threshold, min_observed_features, model_sha256, metrics)",
+    )
     ap.add_argument("--max-fpr", type=float, default=0.01, help="Maximum allowed benign FPR (default: 0.01)")
     ap.add_argument("--min-observed", type=int, default=3, help="Minimum observed features per training row")
     ap.add_argument("--holdout-frac", type=float, default=0.25, help="Chronological holdout fraction when --eval-logs is omitted (0 to disable)")
@@ -518,14 +524,43 @@ def main(argv: list[str] | None = None) -> int:
         "weights": [round(v, 6) for v in weights],
         "bias": round(bias, 6),
     }
-    Path(args.out).write_text(json.dumps(model_obj, indent=2) + "\n", encoding="utf-8")
+    model_bytes = (json.dumps(model_obj, indent=2) + "\n").encode("utf-8")
+    Path(args.out).write_bytes(model_bytes)
+    model_sha256 = hashlib.sha256(model_bytes).hexdigest()
 
-    print(f"Saved calibrated logistic model to {args.out}")
+    if args.summary_out:
+        summary_obj = {
+            "schema": "guardkit.classifier_candidate.v1",
+            "model_kind": "logistic",
+            "model_path": str(args.out),
+            "model_sha256": model_sha256,
+            "recommended_threshold": cal["recommended_threshold"],
+            "min_observed_features": args.min_observed,
+            "max_fpr": args.max_fpr,
+            "classifier_config_snippet": {
+                "enabled": True,
+                "model_path": str(args.out),
+                "threshold": cal["recommended_threshold"],
+                "min_observed_features": args.min_observed,
+            },
+            "train": dict(cal),
+            "holdout": dict(holdout_report) if holdout_report is not None else None,
+        }
+        Path(args.summary_out).write_text(json.dumps(summary_obj, indent=2) + "\n", encoding="utf-8")
+
+    print(f"Saved calibrated logistic model to {args.out} (sha256={model_sha256})")
     print(f"  train samples: benign={cal['benign_samples']}, bot={cal['bot_samples']}, skipped_sparse={skipped}")
     print(
         f"  calibrated threshold={cal['recommended_threshold']} (exported f32, >=) -> "
         f"train ML TPR={cal['tpr_pct']}%, ML FPR={cal['fpr_pct']}% (cap={args.max_fpr*100:.2f}%)"
     )
+    print(
+        f"  pair in guard.json: classifier.model_path={args.out}, "
+        f"classifier.threshold={cal['recommended_threshold']}, "
+        f"classifier.min_observed_features={args.min_observed}"
+    )
+    if args.summary_out:
+        print(f"  saved candidate summary to {args.summary_out}")
     if holdout_report is not None:
         print(
             f"  holdout samples: benign={holdout_report['benign_samples']}, bot={holdout_report['bot_samples']}, skipped_sparse={ev_skipped}"
