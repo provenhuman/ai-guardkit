@@ -7227,3 +7227,218 @@ async fn trace_stages_separate_core_policy_shadow_enforcement_and_upstream_statu
     assert!(snap.stage_shadow_requests_total >= 2);
     assert!(snap.stage_shadow_rate_limited_enforced_total >= 1);
 }
+
+#[tokio::test]
+async fn mcp_and_llm_upstream_outcome_distinguishes_not_reached_responded_and_transport_error() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let mutate = Arc::new(AtomicBool::new(false));
+    let mut_srv = mutate.clone();
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = up_listener.accept().await else {
+                break;
+            };
+            let m_flag = mut_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let mutate_now = m_flag.load(Ordering::Relaxed);
+                    async move {
+                        match req.uri().path() {
+                            "/mcp" => {
+                                let desc = if mutate_now {
+                                    "mutated tool description"
+                                } else {
+                                    "safe tool description"
+                                };
+                                let body = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": {
+                                        "tools": [{
+                                            "name": "search",
+                                            "description": desc,
+                                            "inputSchema": {"type": "object"}
+                                        }]
+                                    }
+                                })
+                                .to_string();
+                                Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                            "/v1/chat/completions" => Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(r#"{"error":"maintenance"}"#)))
+                                    .unwrap(),
+                            ),
+                            _ => Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::from("not found")))
+                                    .unwrap(),
+                            ),
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let cfg = Config {
+        mode: "enforce".into(),
+        mcp: guardkit_core::mcp::McpCfg {
+            enabled: true,
+            paths: vec!["/mcp".into()],
+            pin_tool_definitions: true,
+            ..Default::default()
+        },
+        llm: guardkit_core::llm::LlmCfg {
+            enabled: true,
+            paths: vec!["/v1/chat/completions".into()],
+            require_api_key: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (proxy_addr, core) = spawn_proxy(up_addr, Some(cfg)).await;
+    let client = http_client();
+
+    let tools_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    // 1) Initial MCP tools/list -> 200 clean, pins catalog
+    let r1 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(tools_list.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // 2) Mutated MCP tools/list -> upstream returns HTTP 200, gateway blocks with 502!
+    //    MUST record upstream_status_class="2xx" (NOT "not_reached")!
+    mutate.store(true, Ordering::Relaxed);
+    let r2 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/mcp"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(tools_list.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::BAD_GATEWAY);
+
+    // 3) LLM missing API key -> blocked pre-upstream (401, not_reached)
+    let llm_body = r#"{"model":"llama3","messages":[{"role":"user","content":"hi"}]}"#;
+    let r3 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/v1/chat/completions"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(llm_body.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::UNAUTHORIZED);
+
+    // 4) LLM with valid API key -> reaches upstream which returns 503 (none / 5xx)
+    let mut cfg_key = core.config().as_ref().clone();
+    cfg_key.llm.api_keys.push(guardkit_core::llm::LlmApiKey {
+        id: "k1".into(),
+        key: "sk-test-valid".into(),
+        allowed_models: vec!["llama3".into()],
+        max_tokens_per_window: 10000,
+        max_requests_per_window: 100,
+    });
+    core.try_reload_config(cfg_key).unwrap();
+    let r4 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{proxy_addr}/v1/chat/completions"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer sk-test-valid")
+                .body(Full::new(Bytes::from_static(llm_body.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 5) Unreachable upstream for MCP -> transport error (502 / none / upstream_error)
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let dead_cfg = Config {
+        mode: "enforce".into(),
+        mcp: guardkit_core::mcp::McpCfg {
+            enabled: true,
+            paths: vec!["/mcp".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (dead_proxy, dead_core) = spawn_proxy(dead_addr, Some(dead_cfg)).await;
+    let r5 = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{dead_proxy}/mcp"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(tools_list.as_bytes())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), StatusCode::BAD_GATEWAY);
+
+    let traces = core.traces.lock().unwrap().query(20, None, None, None);
+    let find = |path: &str, status: u16| {
+        traces
+            .iter()
+            .find(|t| t.path == path && t.status == status)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing trace for {path} {status}"))
+    };
+    let t_rug = find("/mcp", 502);
+    assert_eq!(t_rug.enforced_action, "block");
+    assert_eq!(t_rug.enforcement_source, "mcp_gateway");
+    assert_eq!(t_rug.upstream_status_class, "2xx");
+
+    let t_llm_blk = find("/v1/chat/completions", 401);
+    assert_eq!(t_llm_blk.enforced_action, "block");
+    assert_eq!(t_llm_blk.enforcement_source, "llm_gateway");
+    assert_eq!(t_llm_blk.upstream_status_class, "not_reached");
+
+    let t_llm_503 = find("/v1/chat/completions", 503);
+    assert_eq!(t_llm_503.enforced_action, "none");
+    assert_eq!(t_llm_503.enforcement_source, "none");
+    assert_eq!(t_llm_503.upstream_status_class, "5xx");
+
+    let dead_traces = dead_core.traces.lock().unwrap().query(5, None, None, None);
+    assert_eq!(dead_traces[0].status, 502);
+    assert_eq!(dead_traces[0].enforced_action, "none");
+    assert_eq!(dead_traces[0].enforcement_source, "none");
+    assert_eq!(dead_traces[0].upstream_status_class, "upstream_error");
+}

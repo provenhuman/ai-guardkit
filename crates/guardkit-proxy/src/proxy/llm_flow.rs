@@ -18,7 +18,15 @@ use super::forward::{
 };
 use super::{
     collect_limited, full_body, plain_response, BodyReadError, ConnTlsMeta, Handler, ProxyBody,
+    UpstreamOutcome,
 };
+
+pub(crate) struct LlmFlowResult {
+    pub(crate) resp: Response<ProxyBody>,
+    pub(crate) model_name: Option<String>,
+    pub(crate) blocked: bool,
+    pub(crate) upstream: UpstreamOutcome,
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_llm_request(
@@ -31,7 +39,7 @@ pub(crate) async fn handle_llm_request(
     traceparent: &str,
     shadow_mode: bool,
     h: &Handler,
-) -> (Response<ProxyBody>, Option<String>, bool) {
+) -> LlmFlowResult {
     let cfg = h.core.config();
     let path = guardkit_core::obs::normalize_path(req.uri().path());
     let (parts, body) = req.into_parts();
@@ -44,23 +52,25 @@ pub(crate) async fn handle_llm_request(
                 "LLM request payload exceeds gateway max_body_bytes",
                 413,
             );
-            return (
-                Response::builder()
+            return LlmFlowResult {
+                resp: Response::builder()
                     .status(StatusCode::PAYLOAD_TOO_LARGE)
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::CACHE_CONTROL, "no-store")
                     .body(full_body(err))
                     .unwrap(),
-                None,
-                true,
-            );
+                model_name: None,
+                blocked: true,
+                upstream: UpstreamOutcome::NotReached,
+            };
         }
         Err(BodyReadError::Io) => {
-            return (
-                plain_response(StatusCode::BAD_REQUEST, "Failed to read LLM request body"),
-                None,
-                true,
-            );
+            return LlmFlowResult {
+                resp: plain_response(StatusCode::BAD_REQUEST, "Failed to read LLM request body"),
+                model_name: None,
+                blocked: true,
+                upstream: UpstreamOutcome::NotReached,
+            };
         }
     };
 
@@ -117,7 +127,12 @@ pub(crate) async fn handle_llm_request(
                 if let Some(ra) = retry_after_s {
                     rb = rb.header(header::RETRY_AFTER, ra.to_string());
                 }
-                return (rb.body(full_body(err_json)).unwrap(), model, true);
+                return LlmFlowResult {
+                    resp: rb.body(full_body(err_json)).unwrap(),
+                    model_name: model,
+                    blocked: true,
+                    upstream: UpstreamOutcome::NotReached,
+                };
             }
             (
                 key_id.unwrap_or_else(|| "shadow".into()),
@@ -135,11 +150,12 @@ pub(crate) async fn handle_llm_request(
     let target_uri: Uri = match target_str.parse() {
         Ok(u) => u,
         Err(_) => {
-            return (
-                plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+            return LlmFlowResult {
+                resp: plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                 model_name,
-                shadowed_block,
-            );
+                blocked: shadowed_block,
+                upstream: UpstreamOutcome::NotReached,
+            };
         }
     };
     let proto_label = match parts.version {
@@ -279,28 +295,34 @@ pub(crate) async fn handle_llm_request(
     let up_res = match tokio::time::timeout(up_timeout, h.buffered_client.request(up_req)).await {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => {
-            return (
-                plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+            h.core.record_upstream_error();
+            return LlmFlowResult {
+                resp: plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                 model_name,
-                shadowed_block,
-            );
+                blocked: shadowed_block,
+                upstream: UpstreamOutcome::TransportError,
+            };
         }
         Err(_) => {
-            return (
-                plain_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"),
+            h.core.record_upstream_error();
+            return LlmFlowResult {
+                resp: plain_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"),
                 model_name,
-                shadowed_block,
-            );
+                blocked: shadowed_block,
+                upstream: UpstreamOutcome::TransportError,
+            };
         }
     };
 
     // Stream LLM response (including SSE token streams) straight through with zero extra buffering
     let (mut res_parts, res_body) = up_res.into_parts();
+    let upstream_outcome = UpstreamOutcome::Responded(res_parts.status.as_u16());
     strip_hop_by_hop(&mut res_parts.headers);
     strip_protected_upstream_cookies(&mut res_parts.headers);
-    (
-        Response::from_parts(res_parts, res_body.boxed()),
+    LlmFlowResult {
+        resp: Response::from_parts(res_parts, res_body.boxed()),
         model_name,
-        shadowed_block,
-    )
+        blocked: shadowed_block,
+        upstream: upstream_outcome,
+    }
 }

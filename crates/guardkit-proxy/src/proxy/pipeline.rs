@@ -919,7 +919,7 @@ async fn handle_inner(
         }
     }
     if is_mcp_post {
-        let (mcp_resp, mcp_tool, mcp_blocked, mcp_paid_payer) = handle_mcp_request(
+        let mcp_out = handle_mcp_request(
             req,
             cfg,
             peer,
@@ -937,8 +937,9 @@ async fn handle_inner(
             h,
         )
         .await;
-        let status = mcp_resp.status().as_u16();
-        let final_payer = paid_payer_header.or(mcp_paid_payer);
+        let status = mcp_out.resp.status().as_u16();
+        let final_payer = paid_payer_header.or(mcp_out.paid_payer);
+        let mcp_enforced = !shadow_mode && mcp_out.blocked;
         h.core.record_trace(guardkit_core::obs::TraceRecord {
             trace_id: trace_id.clone(),
             span_id,
@@ -956,7 +957,7 @@ async fn handle_inner(
             ja4h: verdict.ja4h.clone(),
             h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
             score: verdict.score,
-            action: if mcp_blocked || status >= 400 {
+            action: if mcp_out.blocked || status >= 400 {
                 "block".to_string()
             } else {
                 effective_action.to_string()
@@ -964,7 +965,7 @@ async fn handle_inner(
             core_decision: core_decision.to_string(),
             policy_action: effective_action.to_string(),
             shadow_mode,
-            enforced_action: if mcp_blocked {
+            enforced_action: if mcp_enforced {
                 if status == 402 {
                     "paywall".to_string()
                 } else {
@@ -973,30 +974,26 @@ async fn handle_inner(
             } else {
                 "none".to_string()
             },
-            enforcement_source: if mcp_blocked {
+            enforcement_source: if mcp_enforced {
                 "mcp_gateway".to_string()
             } else {
                 "none".to_string()
             },
-            upstream_status_class: if mcp_blocked {
-                "not_reached".to_string()
-            } else {
-                status_class(status).to_string()
-            },
+            upstream_status_class: mcp_out.upstream.status_class().to_string(),
             signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
             agent: verified_agent_header,
             payment: final_payer.map(|p| format!("settled:{p}")),
-            mcp_tool,
+            mcp_tool: mcp_out.tool_name,
             unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
         });
-        return attach_trace_headers(mcp_resp, &trace_id, &traceparent);
+        return attach_trace_headers(mcp_out.resp, &trace_id, &traceparent);
     }
 
     // --- 2.6) Self-Hosted LLM Gateway inspection (OpenAI /v1/*, Ollama /api/*, vLLM) ---
     if method == hyper::Method::POST
         && guardkit_core::llm::LlmInspector::matches_path(&cfg.llm, &norm_path)
     {
-        let (llm_resp, llm_model, llm_blocked) = handle_llm_request(
+        let llm_out = handle_llm_request(
             req,
             peer,
             &ip,
@@ -1008,7 +1005,8 @@ async fn handle_inner(
             h,
         )
         .await;
-        let status = llm_resp.status().as_u16();
+        let status = llm_out.resp.status().as_u16();
+        let llm_enforced = !shadow_mode && llm_out.blocked;
         h.core.record_trace(guardkit_core::obs::TraceRecord {
             trace_id: trace_id.clone(),
             span_id,
@@ -1026,7 +1024,7 @@ async fn handle_inner(
             ja4h: verdict.ja4h.clone(),
             h2fp: tls_meta.and_then(|m| m.h2fp.clone()),
             score: verdict.score,
-            action: if llm_blocked || status >= 400 {
+            action: if llm_out.blocked || status >= 400 {
                 "block".to_string()
             } else {
                 effective_action.to_string()
@@ -1034,28 +1032,24 @@ async fn handle_inner(
             core_decision: core_decision.to_string(),
             policy_action: effective_action.to_string(),
             shadow_mode,
-            enforced_action: if llm_blocked {
+            enforced_action: if llm_enforced {
                 "block".to_string()
             } else {
                 "none".to_string()
             },
-            enforcement_source: if llm_blocked {
+            enforcement_source: if llm_enforced {
                 "llm_gateway".to_string()
             } else {
                 "none".to_string()
             },
-            upstream_status_class: if llm_blocked {
-                "not_reached".to_string()
-            } else {
-                status_class(status).to_string()
-            },
+            upstream_status_class: llm_out.upstream.status_class().to_string(),
             signals: verdict.signals.iter().map(|s| s.name.to_string()).collect(),
             agent: verified_agent_header,
             payment: paid_payer_header.map(|p| format!("paid:{p}")),
-            mcp_tool: llm_model,
+            mcp_tool: llm_out.model_name,
             unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
         });
-        return attach_trace_headers(llm_resp, &trace_id, &traceparent);
+        return attach_trace_headers(llm_out.resp, &trace_id, &traceparent);
     }
 
     // --- 3) forward upstream via hyper-util client (including WebSocket Upgrade pass-through) ---

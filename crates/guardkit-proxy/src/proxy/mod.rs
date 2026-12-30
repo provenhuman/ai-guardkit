@@ -43,6 +43,32 @@ pub use guardkit_core::GuardCore;
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
+/// Whether the proxy attempted and received a response from upstream, independent of whether
+/// the gateway subsequently blocked or transformed the response body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpstreamOutcome {
+    NotReached,
+    TransportError,
+    Responded(u16),
+}
+
+impl UpstreamOutcome {
+    pub(crate) fn status_class(self) -> &'static str {
+        match self {
+            Self::NotReached => "not_reached",
+            Self::TransportError => "upstream_error",
+            Self::Responded(code) => match code {
+                100..=199 => "1xx",
+                200..=299 => "2xx",
+                300..=399 => "3xx",
+                400..=499 => "4xx",
+                500..=599 => "5xx",
+                _ => "other",
+            },
+        }
+    }
+}
+
 pub(crate) const MAX_BEACON_BODY_BYTES: usize = 4 * 1024;
 pub(crate) const MAX_ADMIN_BODY_BYTES: usize = 4 * 1024 * 1024;
 

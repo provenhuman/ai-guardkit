@@ -1227,6 +1227,9 @@ pub fn validate_external_payment_payload_strict(
     let exp_asset = expected_reqs["asset"].as_str().unwrap_or("");
     let exp_pay_to = expected_reqs["payTo"].as_str().unwrap_or("");
     let exp_amount = expected_reqs["amount"].as_str().unwrap_or("");
+    let exp_timeout = expected_reqs
+        .get("maxTimeoutSeconds")
+        .and_then(|v| v.as_u64());
 
     if let Some(accepted) = obj.get("accepted") {
         let acc = accepted.as_object().ok_or("invalid_payment_accepted")?;
@@ -1248,6 +1251,20 @@ pub fn validate_external_payment_payload_strict(
         }
         if acc.get("amount").and_then(|v| v.as_str()) != Some(exp_amount) {
             return Err("payment_requirements_mismatch");
+        }
+        match acc.get("maxTimeoutSeconds") {
+            Some(raw_to) => {
+                let Some(to) = raw_to.as_u64() else {
+                    return Err("invalid_payment_accepted");
+                };
+                if Some(to) != exp_timeout {
+                    return Err("payment_requirements_mismatch");
+                }
+            }
+            None if strict_accepted => {
+                return Err("payment_requirements_mismatch");
+            }
+            None => {}
         }
     } else if strict_accepted {
         return Err("missing_payment_accepted");
@@ -1760,5 +1777,73 @@ mod tests {
         assert_eq!(eng2.commit_staged_topup("staged-pack"), Some(size));
         assert_eq!(eng2.credits_of(sid), size);
         assert_eq!(eng2.reserve_prepaid_credit(None, Some(sid)).as_deref(), Some(sid));
+    }
+
+    #[test]
+    fn strict_x402_v2_enforces_matching_max_timeout_seconds() {
+        let mut cfg = PaywallCfg {
+            enabled: true,
+            pay_to: "0x1111111111111111111111111111111111111111".into(),
+            network: "eip155:8453".into(),
+            asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
+            price_usd: "0.01".into(),
+            max_timeout_seconds: 60,
+            ..Default::default()
+        };
+
+        let reqs = build_x402_payment_requirements(&cfg, "0.01").unwrap();
+        let make_sig = |accepted_timeout: Option<serde_json::Value>| {
+            let mut acc = reqs.clone();
+            match accepted_timeout {
+                Some(v) => {
+                    acc.as_object_mut().unwrap().insert("maxTimeoutSeconds".into(), v);
+                }
+                None => {
+                    acc.as_object_mut().unwrap().remove("maxTimeoutSeconds");
+                }
+            }
+            let payload = serde_json::json!({
+                "x402Version": 2,
+                "accepted": acc,
+                "payload": {"signature": "0xdeadbeef"}
+            });
+            base64_std_encode(payload.to_string().as_bytes())
+        };
+
+        // Strict mode: 60/60 OK; 90/60 mismatch; missing mismatch; wrong types invalid_payment_accepted
+        cfg.strict_x402_v2 = true;
+        assert!(build_facilitator_request_json(&cfg, "/mcp", "0.01", &make_sig(Some(serde_json::json!(60)))).is_ok());
+        assert_eq!(
+            build_facilitator_request_json(&cfg, "/mcp", "0.01", &make_sig(Some(serde_json::json!(90)))).unwrap_err(),
+            "payment_requirements_mismatch"
+        );
+        assert_eq!(
+            build_facilitator_request_json(&cfg, "/mcp", "0.01", &make_sig(None)).unwrap_err(),
+            "payment_requirements_mismatch"
+        );
+        for bad in [
+            serde_json::json!("60"),
+            serde_json::Value::Null,
+            serde_json::json!(true),
+            serde_json::json!(-1),
+        ] {
+            assert_eq!(
+                build_facilitator_request_json(&cfg, "/mcp", "0.01", &make_sig(Some(bad))).unwrap_err(),
+                "invalid_payment_accepted"
+            );
+        }
+
+        // Compatibility mode: omission allowed inside accepted; mismatch & wrong type still rejected
+        cfg.strict_x402_v2 = false;
+        assert!(build_facilitator_request_json(&cfg, "/mcp", "0.01", &make_sig(None)).is_ok());
+        assert!(build_facilitator_request_json(&cfg, "/mcp", "0.01", &make_sig(Some(serde_json::json!(60)))).is_ok());
+        assert_eq!(
+            build_facilitator_request_json(&cfg, "/mcp", "0.01", &make_sig(Some(serde_json::json!(90)))).unwrap_err(),
+            "payment_requirements_mismatch"
+        );
+        assert_eq!(
+            build_facilitator_request_json(&cfg, "/mcp", "0.01", &make_sig(Some(serde_json::json!("60")))).unwrap_err(),
+            "invalid_payment_accepted"
+        );
     }
 }

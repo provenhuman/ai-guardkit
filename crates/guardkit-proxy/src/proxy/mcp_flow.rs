@@ -30,7 +30,18 @@ use super::paywall_flow::{
     authorize_paywall, check_settlement_journal_retry, finalize_authorized_paywall,
     AuthorizePaywallOutcome, AuthorizedPayment, FinalizePaywallOutcome, JournalReplayOutcome,
 };
-use super::{collect_limited, full_body, plain_response, BodyReadError, ConnTlsMeta, Handler, ProxyBody};
+use super::{
+    collect_limited, full_body, plain_response, BodyReadError, ConnTlsMeta, Handler, ProxyBody,
+    UpstreamOutcome,
+};
+
+pub(crate) struct McpFlowResult {
+    pub(crate) resp: Response<ProxyBody>,
+    pub(crate) tool_name: Option<String>,
+    pub(crate) blocked: bool,
+    pub(crate) paid_payer: Option<String>,
+    pub(crate) upstream: UpstreamOutcome,
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_mcp_request(
@@ -49,26 +60,28 @@ pub(crate) async fn handle_mcp_request(
     traceparent: &str,
     shadow_mode: bool,
     h: &Handler,
-) -> (Response<ProxyBody>, Option<String>, bool, Option<String>) {
+) -> McpFlowResult {
     let path = guardkit_core::obs::normalize_path(req.uri().path());
     let (parts, body) = req.into_parts();
     let req_bytes = match collect_limited(body, cfg.mcp.max_body_bytes).await {
         Ok(b) => b,
         Err(BodyReadError::TooLarge) => {
-            return (
-                plain_response(StatusCode::PAYLOAD_TOO_LARGE, "MCP payload too large"),
-                None,
-                true,
-                None,
-            )
+            return McpFlowResult {
+                resp: plain_response(StatusCode::PAYLOAD_TOO_LARGE, "MCP payload too large"),
+                tool_name: None,
+                blocked: true,
+                paid_payer: None,
+                upstream: UpstreamOutcome::NotReached,
+            };
         }
         Err(BodyReadError::Io) => {
-            return (
-                plain_response(StatusCode::BAD_REQUEST, "Failed to read MCP body"),
-                None,
-                true,
-                None,
-            )
+            return McpFlowResult {
+                resp: plain_response(StatusCode::BAD_REQUEST, "Failed to read MCP body"),
+                tool_name: None,
+                blocked: true,
+                paid_payer: None,
+                upstream: UpstreamOutcome::NotReached,
+            };
         }
     };
 
@@ -116,8 +129,8 @@ pub(crate) async fn handle_mcp_request(
                         "error_description": description,
                     })
                     .to_string();
-                    return (
-                        Response::builder()
+                    return McpFlowResult {
+                        resp: Response::builder()
                             .status(StatusCode::UNAUTHORIZED)
                             .header(header::CONTENT_TYPE, "application/json")
                             .header(header::CACHE_CONTROL, "no-store")
@@ -125,10 +138,11 @@ pub(crate) async fn handle_mcp_request(
                             .header("x-guard-reason", description)
                             .body(full_body(body))
                             .unwrap(),
-                        None,
-                        true,
-                        None,
-                    );
+                        tool_name: None,
+                        blocked: true,
+                        paid_payer: None,
+                        upstream: UpstreamOutcome::NotReached,
+                    };
                 }
             }
             guardkit_core::mcp_oauth::McpOAuthOutcome::InsufficientScope {
@@ -142,8 +156,8 @@ pub(crate) async fn handle_mcp_request(
                         "scope": required,
                     })
                     .to_string();
-                    return (
-                        Response::builder()
+                    return McpFlowResult {
+                        resp: Response::builder()
                             .status(StatusCode::FORBIDDEN)
                             .header(header::CONTENT_TYPE, "application/json")
                             .header(header::CACHE_CONTROL, "no-store")
@@ -151,10 +165,11 @@ pub(crate) async fn handle_mcp_request(
                             .header("x-guard-reason", "insufficient_scope")
                             .body(full_body(body))
                             .unwrap(),
-                        None,
-                        true,
-                        None,
-                    );
+                        tool_name: None,
+                        blocked: true,
+                        paid_payer: None,
+                        upstream: UpstreamOutcome::NotReached,
+                    };
                 }
             }
         }
@@ -195,8 +210,8 @@ pub(crate) async fn handle_mcp_request(
                     StatusCode::FORBIDDEN
                 };
                 let err_json = guardkit_core::mcp::jsonrpc_error_body(&rpc_id, -32001, reason);
-                return (
-                    Response::builder()
+                return McpFlowResult {
+                    resp: Response::builder()
                         .status(status)
                         .header(header::CONTENT_TYPE, "application/json")
                         .header(header::CACHE_CONTROL, "no-store")
@@ -204,9 +219,10 @@ pub(crate) async fn handle_mcp_request(
                         .body(full_body(err_json))
                         .unwrap(),
                     tool_name,
-                    true,
-                    None,
-                );
+                    blocked: true,
+                    paid_payer: None,
+                    upstream: UpstreamOutcome::NotReached,
+                };
             }
             shadowed_block = true;
             let fallback_method = serde_json::from_slice::<serde_json::Value>(&req_bytes)
@@ -230,8 +246,8 @@ pub(crate) async fn handle_mcp_request(
                     "tool": tool,
                 })
                 .to_string();
-                return (
-                    Response::builder()
+                return McpFlowResult {
+                    resp: Response::builder()
                         .status(StatusCode::FORBIDDEN)
                         .header(header::CONTENT_TYPE, "application/json")
                         .header(header::CACHE_CONTROL, "no-store")
@@ -240,9 +256,10 @@ pub(crate) async fn handle_mcp_request(
                         .body(full_body(body))
                         .unwrap(),
                     tool_name,
-                    true,
-                    None,
-                );
+                    blocked: true,
+                    paid_payer: None,
+                    upstream: UpstreamOutcome::NotReached,
+                };
             }
         }
     }
@@ -290,11 +307,23 @@ pub(crate) async fn handle_mcp_request(
                     .header("x-guard-persist-status", persist_status)
                     .body(full_body(body_out))
                     .unwrap();
-                return (resp, tool_name, false, Some(payer));
+                return McpFlowResult {
+                    resp,
+                    tool_name,
+                    blocked: false,
+                    paid_payer: Some(payer),
+                    upstream: UpstreamOutcome::NotReached,
+                };
             }
             JournalReplayOutcome::Immediate(r) => {
                 let is_block = r.status().as_u16() >= 400;
-                return (r, tool_name, is_block, None);
+                return McpFlowResult {
+                    resp: r,
+                    tool_name,
+                    blocked: is_block,
+                    paid_payer: None,
+                    upstream: UpstreamOutcome::NotReached,
+                };
             }
         }
 
@@ -309,8 +338,8 @@ pub(crate) async fn handle_mcp_request(
             effective_agent,
         ) {
             let err_json = guardkit_core::mcp::jsonrpc_error_body(&rpc_id, -32001, reason);
-            return (
-                Response::builder()
+            return McpFlowResult {
+                resp: Response::builder()
                     .status(StatusCode::TOO_MANY_REQUESTS)
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::CACHE_CONTROL, "no-store")
@@ -318,9 +347,10 @@ pub(crate) async fn handle_mcp_request(
                     .body(full_body(err_json))
                     .unwrap(),
                 tool_name,
-                true,
-                None,
-            );
+                blocked: true,
+                paid_payer: None,
+                upstream: UpstreamOutcome::NotReached,
+            };
         }
 
         match authorize_paywall(
@@ -336,7 +366,13 @@ pub(crate) async fn handle_mcp_request(
         .await
         {
             AuthorizePaywallOutcome::Challenge(r) => {
-                return (r, tool_name, true, None);
+                return McpFlowResult {
+                    resp: r,
+                    tool_name,
+                    blocked: true,
+                    paid_payer: None,
+                    upstream: UpstreamOutcome::NotReached,
+                };
             }
             AuthorizePaywallOutcome::Authorized(auth) => {
                 pending_payment = Some(auth);
@@ -360,8 +396,8 @@ pub(crate) async fn handle_mcp_request(
             }
             if !shadow_mode {
                 let err_json = guardkit_core::mcp::jsonrpc_error_body(&rpc_id, -32001, reason);
-                return (
-                    Response::builder()
+                return McpFlowResult {
+                    resp: Response::builder()
                         .status(StatusCode::TOO_MANY_REQUESTS)
                         .header(header::CONTENT_TYPE, "application/json")
                         .header(header::CACHE_CONTROL, "no-store")
@@ -369,9 +405,10 @@ pub(crate) async fn handle_mcp_request(
                         .body(full_body(err_json))
                         .unwrap(),
                     tool_name,
-                    true,
-                    None,
-                );
+                    blocked: true,
+                    paid_payer: None,
+                    upstream: UpstreamOutcome::NotReached,
+                };
             }
             shadowed_block = true;
         }
@@ -388,12 +425,13 @@ pub(crate) async fn handle_mcp_request(
             if let Some(auth) = pending_payment.take() {
                 auth.abort();
             }
-            return (
-                plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+            return McpFlowResult {
+                resp: plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                 tool_name,
-                shadowed_block,
-                None,
-            );
+                blocked: shadowed_block,
+                paid_payer: None,
+                upstream: UpstreamOutcome::NotReached,
+            };
         }
     };
     let proto_label = match parts.version {
@@ -631,29 +669,34 @@ pub(crate) async fn handle_mcp_request(
     let up_res = match tokio::time::timeout(up_timeout, h.buffered_client.request(up_req)).await {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => {
+            h.core.record_upstream_error();
             if let Some(auth) = pending_payment.take() {
                 auth.abort();
             }
-            return (
-                plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+            return McpFlowResult {
+                resp: plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                 tool_name,
-                shadowed_block,
-                None,
-            );
+                blocked: shadowed_block,
+                paid_payer: None,
+                upstream: UpstreamOutcome::TransportError,
+            };
         }
         Err(_) => {
+            h.core.record_upstream_error();
             if let Some(auth) = pending_payment.take() {
                 auth.abort();
             }
-            return (
-                plain_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"),
+            return McpFlowResult {
+                resp: plain_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"),
                 tool_name,
-                shadowed_block,
-                None,
-            );
+                blocked: shadowed_block,
+                paid_payer: None,
+                upstream: UpstreamOutcome::TransportError,
+            };
         }
     };
     let (mut res_parts, res_body) = up_res.into_parts();
+    let upstream_outcome = UpstreamOutcome::Responded(res_parts.status.as_u16());
     strip_hop_by_hop(&mut res_parts.headers);
     strip_protected_upstream_cookies(&mut res_parts.headers);
     if let Some(pay_resp) = payment_response {
@@ -670,23 +713,25 @@ pub(crate) async fn handle_mcp_request(
         let res_bytes = match collect_limited(res_body, max_res).await {
             Ok(b) => b,
             Err(BodyReadError::TooLarge) => {
-                return (
-                    plain_response(
+                return McpFlowResult {
+                    resp: plain_response(
                         StatusCode::BAD_GATEWAY,
                         "Upstream MCP tools/list response too large",
                     ),
                     tool_name,
-                    true,
-                    None,
-                )
+                    blocked: true,
+                    paid_payer: None,
+                    upstream: upstream_outcome,
+                };
             }
             Err(BodyReadError::Io) => {
-                return (
-                    plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+                return McpFlowResult {
+                    resp: plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                     tool_name,
-                    true,
-                    None,
-                )
+                    blocked: true,
+                    paid_payer: None,
+                    upstream: upstream_outcome,
+                };
             }
         };
 
@@ -907,18 +952,19 @@ pub(crate) async fn handle_mcp_request(
                         -32002,
                         &format!("{reason}:{poisoned_tool}"),
                     );
-                    return (
-                        Response::builder()
+                    return McpFlowResult {
+                        resp: Response::builder()
                             .status(StatusCode::BAD_GATEWAY)
                             .header(header::CONTENT_TYPE, "application/json")
                             .header(header::CACHE_CONTROL, "no-store")
                             .header("x-guard-reason", reason)
                             .body(full_body(err_json))
                             .unwrap(),
-                        Some(poisoned_tool),
-                        true,
-                        None,
-                    );
+                        tool_name: Some(poisoned_tool),
+                        blocked: true,
+                        paid_payer: None,
+                        upstream: upstream_outcome,
+                    };
                 }
             }
             guardkit_core::mcp::McpResponseOutcome::Incomplete { reason } => {
@@ -933,12 +979,13 @@ pub(crate) async fn handle_mcp_request(
         if let Ok(v) = HeaderValue::from_str(&res_bytes.len().to_string()) {
             res_parts.headers.insert(header::CONTENT_LENGTH, v);
         }
-        return (
-            Response::from_parts(res_parts, full_body(res_bytes)),
+        return McpFlowResult {
+            resp: Response::from_parts(res_parts, full_body(res_bytes)),
             tool_name,
-            shadowed_block,
-            None,
-        );
+            blocked: shadowed_block,
+            paid_payer: None,
+            upstream: upstream_outcome,
+        };
     }
 
     // 8) Paywall Phase 2: buffer & strictly classify BOTH JSON and SSE `tools/call` responses.
@@ -951,12 +998,13 @@ pub(crate) async fn handle_mcp_request(
                 HeaderName::from_static("x-guard-payment-status"),
                 HeaderValue::from_static(PaymentStatus::Rejected.as_str()),
             );
-            return (
-                Response::from_parts(res_parts, res_body.boxed()),
+            return McpFlowResult {
+                resp: Response::from_parts(res_parts, res_body.boxed()),
                 tool_name,
-                shadowed_block,
-                None,
-            );
+                blocked: shadowed_block,
+                paid_payer: None,
+                upstream: upstream_outcome,
+            };
         }
 
         let max_res = cfg.mcp.max_body_bytes.saturating_mul(4).max(256 * 1024);
@@ -964,12 +1012,13 @@ pub(crate) async fn handle_mcp_request(
             Ok(b) => b,
             Err(_) => {
                 auth.abort();
-                return (
-                    plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+                return McpFlowResult {
+                    resp: plain_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
                     tool_name,
-                    true,
-                    None,
-                );
+                    blocked: true,
+                    paid_payer: None,
+                    upstream: upstream_outcome,
+                };
             }
         };
 
@@ -1008,12 +1057,13 @@ pub(crate) async fn handle_mcp_request(
             if let Ok(v) = HeaderValue::from_str(&res_bytes.len().to_string()) {
                 res_parts.headers.insert(header::CONTENT_LENGTH, v);
             }
-            return (
-                Response::from_parts(res_parts, full_body(res_bytes)),
+            return McpFlowResult {
+                resp: Response::from_parts(res_parts, full_body(res_bytes)),
                 tool_name,
-                shadowed_block,
-                None,
-            );
+                blocked: shadowed_block,
+                paid_payer: None,
+                upstream: upstream_outcome,
+            };
         }
 
         let cached_for_pending = (
@@ -1063,26 +1113,40 @@ pub(crate) async fn handle_mcp_request(
                 if let Ok(v) = HeaderValue::from_str(&res_bytes.len().to_string()) {
                     res_parts.headers.insert(header::CONTENT_LENGTH, v);
                 }
-                return (
-                    Response::from_parts(res_parts, full_body(res_bytes)),
+                return McpFlowResult {
+                    resp: Response::from_parts(res_parts, full_body(res_bytes)),
                     tool_name,
-                    shadowed_block,
-                    settled_payer,
-                );
+                    blocked: shadowed_block,
+                    paid_payer: settled_payer,
+                    upstream: upstream_outcome,
+                };
             }
             FinalizePaywallOutcome::Pending(resp) => {
-                return (resp, tool_name, false, None);
+                return McpFlowResult {
+                    resp,
+                    tool_name,
+                    blocked: false,
+                    paid_payer: None,
+                    upstream: upstream_outcome,
+                };
             }
             FinalizePaywallOutcome::Uncertain(resp) | FinalizePaywallOutcome::Rejected(resp) => {
-                return (resp, tool_name, true, None);
+                return McpFlowResult {
+                    resp,
+                    tool_name,
+                    blocked: true,
+                    paid_payer: None,
+                    upstream: upstream_outcome,
+                };
             }
         }
     }
 
-    (
-        Response::from_parts(res_parts, res_body.boxed()),
+    McpFlowResult {
+        resp: Response::from_parts(res_parts, res_body.boxed()),
         tool_name,
-        shadowed_block,
-        None,
-    )
+        blocked: shadowed_block,
+        paid_payer: None,
+        upstream: upstream_outcome,
+    }
 }
