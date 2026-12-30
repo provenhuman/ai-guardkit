@@ -250,6 +250,222 @@ def train_logistic(
     return w, b
 
 
+def _threshold_tie_stats(
+    probs: list[float],
+    ys: list[int],
+    th_f32: float,
+) -> dict:
+    """Count exact exported-f32 ties (`p == threshold`) per class and show strict `>` deltas."""
+    ties_benign = sum(1 for p, y in zip(probs, ys) if y == 0 and p == th_f32)
+    ties_bot = sum(1 for p, y in zip(probs, ys) if y == 1 and p == th_f32)
+    fp = sum(1 for p, y in zip(probs, ys) if y == 0 and p >= th_f32)
+    tp = sum(1 for p, y in zip(probs, ys) if y == 1 and p >= th_f32)
+    return {
+        "benign": ties_benign,
+        "bot": ties_bot,
+        "total": ties_benign + ties_bot,
+        "fp_if_strict_gt": fp - ties_benign,
+        "tp_if_strict_gt": tp - ties_bot,
+    }
+
+
+def load_logistic_model_json(path: Path) -> tuple[list[float], float]:
+    """Load and validate an exported GuardKit logistic model JSON file."""
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict) or obj.get("kind") != "logistic":
+        raise ValueError(f"{path}: expected model JSON with kind='logistic'")
+    raw_weights = obj.get("weights")
+    raw_bias = obj.get("bias")
+    if not isinstance(raw_weights, list) or len(raw_weights) != INPUT_DIM:
+        raise ValueError(f"{path}: expected weights list of length {INPUT_DIM}")
+    weights: list[float] = []
+    for idx, val in enumerate(raw_weights):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{path}: weights[{idx}] must be a finite number")
+        weights.append(float(val))
+    if isinstance(raw_bias, bool) or not isinstance(raw_bias, (int, float)) or not math.isfinite(float(raw_bias)):
+        raise ValueError(f"{path}: bias must be a finite number")
+    return weights, float(raw_bias)
+
+
+def compare_paired_predictions(
+    cand_probs: list[float | None],
+    base_probs: list[float | None],
+    ys: list[int],
+    cand_th_f32: float,
+    base_th_f32: float,
+) -> dict:
+    """Compute exact paired prediction flips between candidate and baseline on identical rows."""
+    flags_removed = 0
+    flags_added = 0
+    detections_lost = 0
+    detections_gained = 0
+    incomparable_pairs = 0
+    comparable_benign = 0
+    comparable_bot = 0
+    for cp, bp, y in zip(cand_probs, base_probs, ys):
+        if cp is None or bp is None:
+            incomparable_pairs += 1
+            continue
+        c_flag = cp >= cand_th_f32
+        b_flag = bp >= base_th_f32
+        if y == 0:
+            comparable_benign += 1
+            if b_flag and not c_flag:
+                flags_removed += 1
+            elif not b_flag and c_flag:
+                flags_added += 1
+        elif y == 1:
+            comparable_bot += 1
+            if b_flag and not c_flag:
+                detections_lost += 1
+            elif not b_flag and c_flag:
+                detections_gained += 1
+    return {
+        "flags_removed": flags_removed,
+        "flags_added": flags_added,
+        "detections_lost": detections_lost,
+        "detections_gained": detections_gained,
+        "incomparable_pairs": incomparable_pairs,
+        "comparable_benign": comparable_benign,
+        "comparable_bot": comparable_bot,
+    }
+
+
+def evaluate_transfer_by_group(
+    xs: list[list[float]],
+    ys: list[int],
+    groups: list[str | None],
+    cand_weights: list[float],
+    cand_bias: float,
+    cand_threshold: float,
+    base_weights: list[float] | None = None,
+    base_bias: float | None = None,
+    base_threshold: float | None = None,
+    max_fpr: float = 0.01,
+    min_groups: int = 3,
+) -> dict:
+    """Evaluate per-group transfer metrics and optional paired diffs without pooled-mean auto-selection."""
+    cand_qw, cand_qb = quantize_exported_f32(cand_weights, cand_bias)
+    cand_th_f32 = to_f32(cand_threshold)
+    cand_probs = [predict_f32(x, cand_qw, cand_qb) for x in xs]
+
+    has_baseline = (
+        base_weights is not None
+        and base_bias is not None
+        and base_threshold is not None
+    )
+    if has_baseline:
+        base_qw, base_qb = quantize_exported_f32(base_weights, base_bias)
+        base_th_f32 = to_f32(base_threshold)
+        base_probs: list[float | None] = [predict_f32(x, base_qw, base_qb) for x in xs]
+    else:
+        base_th_f32 = None
+        base_probs = [None] * len(xs)
+
+    buckets: dict[str, list[int]] = {}
+    missing_group_rows = 0
+    for idx, g in enumerate(groups):
+        if g is None or g == "":
+            missing_group_rows += 1
+            continue
+        buckets.setdefault(g, []).append(idx)
+
+    group_reports: dict[str, dict] = {}
+    comparable_groups = 0
+    incomparable_groups = 0
+    total_incomparable_pairs = missing_group_rows
+    regressed_groups: list[str] = []
+
+    for g_name in sorted(buckets):
+        idxs = buckets[g_name]
+        g_ys = [ys[i] for i in idxs]
+        g_cand_probs = [cand_probs[i] for i in idxs]
+        benign_total = sum(1 for y in g_ys if y == 0)
+        bot_total = sum(1 for y in g_ys if y == 1)
+        fp = sum(1 for p, y in zip(g_cand_probs, g_ys) if y == 0 and p >= cand_th_f32)
+        tp = sum(1 for p, y in zip(g_cand_probs, g_ys) if y == 1 and p >= cand_th_f32)
+        fpr = (fp / benign_total) if benign_total > 0 else None
+        tpr = (tp / bot_total) if bot_total > 0 else None
+        ties = _threshold_tie_stats(g_cand_probs, g_ys, cand_th_f32)
+
+        comparable = benign_total > 0 and bot_total > 0
+        if comparable:
+            comparable_groups += 1
+            incomparable_reason = None
+        else:
+            incomparable_groups += 1
+            if benign_total == 0 and bot_total == 0:
+                incomparable_reason = "empty_group"
+            elif benign_total == 0:
+                incomparable_reason = "missing_benign_class"
+            else:
+                incomparable_reason = "missing_bot_class"
+
+        fpr_exceeds_cap = (fpr > max_fpr) if fpr is not None else False
+        paired = None
+        if has_baseline and base_th_f32 is not None:
+            g_base_probs = [base_probs[i] for i in idxs]
+            paired = compare_paired_predictions(
+                g_cand_probs, g_base_probs, g_ys, cand_th_f32, base_th_f32
+            )
+            total_incomparable_pairs += paired["incomparable_pairs"]
+
+        regressed = fpr_exceeds_cap or (
+            paired is not None
+            and (
+                paired["flags_added"] > paired["flags_removed"]
+                or paired["detections_lost"] > paired["detections_gained"]
+            )
+        )
+        if regressed:
+            regressed_groups.append(g_name)
+
+        group_reports[g_name] = {
+            "benign_samples": benign_total,
+            "bot_samples": bot_total,
+            "fp": fp,
+            "tp": tp,
+            "ml_fpr": fpr,
+            "ml_tpr": tpr,
+            "ml_fpr_pct": round(fpr * 100.0, 2) if fpr is not None else None,
+            "ml_tpr_pct": round(tpr * 100.0, 2) if tpr is not None else None,
+            "fpr_exceeds_cap": fpr_exceeds_cap,
+            "threshold_comparison": ">=",
+            "threshold_precision": "exported_f32",
+            "threshold_ties": ties,
+            "comparable": comparable,
+            "incomparable_reason": incomparable_reason,
+            "paired_vs_baseline": paired,
+            "regressed": regressed,
+        }
+
+    sufficient_groups = comparable_groups >= min_groups
+    if not sufficient_groups:
+        transfer_status = "insufficient_data"
+    elif regressed_groups:
+        transfer_status = "per_group_regression"
+    else:
+        transfer_status = "ok"
+
+    return {
+        "transfer_status": transfer_status,
+        "sufficient_groups": sufficient_groups,
+        "total_groups": len(group_reports),
+        "comparable_groups": comparable_groups,
+        "incomparable_groups": incomparable_groups,
+        "missing_group_rows": missing_group_rows,
+        "incomparable_pairs": total_incomparable_pairs,
+        "regressed_groups": regressed_groups,
+        "selection_policy": {
+            "auto_select_by_pooled_mean": False,
+            "require_per_group_non_regression": True,
+            "min_independent_groups": min_groups,
+        },
+        "groups": group_reports,
+    }
+
+
 def evaluate_exported_f32(
     xs: list[list[float]],
     ys: list[int],
@@ -268,6 +484,7 @@ def evaluate_exported_f32(
     tp = sum(1 for p, y in zip(probs, ys) if y == 1 and p >= th_f32)
     fpr = (fp / benign_total) if benign_total > 0 else None
     tpr = (tp / bot_total) if bot_total > 0 else None
+    threshold_ties = _threshold_tie_stats(probs, ys, th_f32)
 
     if bot_total == 0:
         holdout_status = "missing_bot_class"
@@ -327,6 +544,10 @@ def evaluate_exported_f32(
 
     return {
         "threshold": round(float(threshold), 4),
+        "threshold_comparison": ">=",
+        "threshold_precision": "exported_f32",
+        "threshold_f32": float(th_f32),
+        "threshold_ties": threshold_ties,
         "ml_fpr": fpr,
         "ml_tpr": tpr,
         "ml_fpr_pct": round(fpr * 100.0, 2) if fpr is not None else None,
@@ -386,6 +607,10 @@ def calibrate_threshold(
             "feasible": False,
             "status": "no_benign_samples",
             "recommended_threshold": None,
+            "threshold_comparison": ">=",
+            "threshold_precision": "exported_f32",
+            "threshold_f32": None,
+            "threshold_ties": None,
             "tpr_pct": None,
             "fpr_pct": None,
             "min_observed_fpr_pct": None,
@@ -418,6 +643,10 @@ def calibrate_threshold(
             "feasible": False,
             "status": "no_feasible_threshold",
             "recommended_threshold": None,
+            "threshold_comparison": ">=",
+            "threshold_precision": "exported_f32",
+            "threshold_f32": None,
+            "threshold_ties": None,
             "tpr_pct": None,
             "fpr_pct": None,
             "min_observed_fpr_pct": round(min_fpr * 100.0, 2),
@@ -425,10 +654,15 @@ def calibrate_threshold(
             "bot_samples": bot_total,
         }
 
+    best_th_f32 = to_f32(best_th)
     return {
         "feasible": True,
         "status": "ok",
         "recommended_threshold": best_th,
+        "threshold_comparison": ">=",
+        "threshold_precision": "exported_f32",
+        "threshold_f32": float(best_th_f32),
+        "threshold_ties": _threshold_tie_stats(probs, ys, best_th_f32),
         "tpr_pct": round(best_tpr * 100.0, 2) if bot_total > 0 else None,
         "fpr_pct": round(best_fpr * 100.0, 2),
         "min_observed_fpr_pct": round(min_fpr * 100.0, 2),
@@ -444,12 +678,21 @@ def load_labeled_ndjson(
     return xs, ys, skipped
 
 
-def load_labeled_ndjson_with_actions(
-    path: Path, min_observed: int = 3
-) -> tuple[list[list[float]], list[int], list[dict[str, str | None]], int]:
+def load_labeled_ndjson_records(
+    path: Path,
+    min_observed: int = 3,
+    group_field: str | None = None,
+) -> tuple[
+    list[list[float]],
+    list[int],
+    list[dict[str, str | None]],
+    list[str | None],
+    int,
+]:
     xs: list[list[float]] = []
     ys: list[int] = []
     actions: list[dict[str, str | None]] = []
+    groups: list[str | None] = []
     skipped_sparse = 0
     for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         s = line.strip()
@@ -474,7 +717,62 @@ def load_labeled_ndjson_with_actions(
             "enforced_action": str(enforced_act) if isinstance(enforced_act, str) else None,
             "action": str(legacy_act) if isinstance(legacy_act, str) else None,
         })
+        if group_field:
+            raw_g = row.get(group_field)
+            if isinstance(raw_g, str):
+                stripped = raw_g.strip()
+                groups.append(stripped if stripped else None)
+            elif raw_g is not None and not isinstance(raw_g, (bool, dict, list)):
+                stripped = str(raw_g).strip()
+                groups.append(stripped if stripped else None)
+            else:
+                groups.append(None)
+        else:
+            groups.append(None)
+    return xs, ys, actions, groups, skipped_sparse
+
+
+def load_labeled_ndjson_with_actions(
+    path: Path, min_observed: int = 3
+) -> tuple[list[list[float]], list[int], list[dict[str, str | None]], int]:
+    xs, ys, actions, _groups, skipped_sparse = load_labeled_ndjson_records(
+        path, min_observed=min_observed
+    )
     return xs, ys, actions, skipped_sparse
+
+
+def _temporal_split_with_groups(
+    xs: list[list[float]],
+    ys: list[int],
+    actions: list[dict[str, str | None]],
+    groups: list[str | None],
+    holdout_frac: float,
+) -> tuple[
+    list[list[float]], list[int],
+    list[list[float]], list[int], list[dict[str, str | None]], list[str | None],
+]:
+    """Chronological split preserving time order within each class (no shuffling)."""
+    if holdout_frac <= 0.0 or holdout_frac >= 0.8:
+        return xs, ys, [], [], [], []
+    benign_idx = [i for i, y in enumerate(ys) if y == 0]
+    bot_idx = [i for i, y in enumerate(ys) if y == 1]
+    if len(benign_idx) < 4 or len(bot_idx) < 4:
+        return xs, ys, [], [], [], []
+    b_cut = max(1, int(len(benign_idx) * (1.0 - holdout_frac)))
+    a_cut = max(1, int(len(bot_idx) * (1.0 - holdout_frac)))
+    eval_set = set(benign_idx[b_cut:] + bot_idx[a_cut:])
+    tr_x, tr_y = [], []
+    ev_x, ev_y, ev_a, ev_g = [], [], [], []
+    for i, (x, y, a, g) in enumerate(zip(xs, ys, actions, groups)):
+        if i in eval_set:
+            ev_x.append(x)
+            ev_y.append(y)
+            ev_a.append(a)
+            ev_g.append(g)
+        else:
+            tr_x.append(x)
+            tr_y.append(y)
+    return tr_x, tr_y, ev_x, ev_y, ev_a, ev_g
 
 
 def _temporal_split(
@@ -486,26 +784,9 @@ def _temporal_split(
     list[list[float]], list[int],
     list[list[float]], list[int], list[dict[str, str | None]],
 ]:
-    """Chronological split preserving time order within each class (no shuffling)."""
-    if holdout_frac <= 0.0 or holdout_frac >= 0.8:
-        return xs, ys, [], [], []
-    benign_idx = [i for i, y in enumerate(ys) if y == 0]
-    bot_idx = [i for i, y in enumerate(ys) if y == 1]
-    if len(benign_idx) < 4 or len(bot_idx) < 4:
-        return xs, ys, [], [], []
-    b_cut = max(1, int(len(benign_idx) * (1.0 - holdout_frac)))
-    a_cut = max(1, int(len(bot_idx) * (1.0 - holdout_frac)))
-    eval_set = set(benign_idx[b_cut:] + bot_idx[a_cut:])
-    tr_x, tr_y = [], []
-    ev_x, ev_y, ev_a = [], [], []
-    for i, (x, y, a) in enumerate(zip(xs, ys, actions)):
-        if i in eval_set:
-            ev_x.append(x)
-            ev_y.append(y)
-            ev_a.append(a)
-        else:
-            tr_x.append(x)
-            tr_y.append(y)
+    tr_x, tr_y, ev_x, ev_y, ev_a, _ev_g = _temporal_split_with_groups(
+        xs, ys, actions, [None] * len(xs), holdout_frac
+    )
     return tr_x, tr_y, ev_x, ev_y, ev_a
 
 
@@ -532,7 +813,29 @@ def main(argv: list[str] | None = None) -> int:
         "--min-tpr",
         type=float,
         default=None,
-        help="Optional minimum holdout ML TPR gate in [0.0, 1.0]; exits 4 when holdout TPR falls below it",
+        help="Optional minimum holdout ML TPR gate in [0.0, 1.0]; exits 4 when holdout TPR falls below it or holdout is absent",
+    )
+    ap.add_argument(
+        "--group-field",
+        default=None,
+        help="Optional NDJSON field name defining predefined environments/tasks for per-group transfer evaluation",
+    )
+    ap.add_argument(
+        "--baseline-model",
+        default=None,
+        help="Optional baseline logistic model JSON path for exact paired holdout comparison",
+    )
+    ap.add_argument(
+        "--baseline-threshold",
+        type=float,
+        default=None,
+        help="Threshold in [0.0, 1.0] paired with --baseline-model",
+    )
+    ap.add_argument(
+        "--min-groups",
+        type=int,
+        default=3,
+        help="Minimum number of comparable groups required for transfer_status='ok' (default: 3)",
     )
     ap.add_argument("--min-observed", type=int, default=3, help="Minimum observed features per training row")
     ap.add_argument("--holdout-frac", type=float, default=0.25, help="Chronological holdout fraction when --eval-logs is omitted (0 to disable)")
@@ -543,10 +846,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.min_tpr is not None and (not math.isfinite(args.min_tpr) or args.min_tpr < 0.0 or args.min_tpr > 1.0):
         print("error: --min-tpr must be a finite number in [0.0, 1.0]", file=sys.stderr)
         return 2
+    if args.min_groups < 1:
+        print("error: --min-groups must be >= 1", file=sys.stderr)
+        return 2
+    if (args.baseline_model is None) != (args.baseline_threshold is None):
+        print("error: --baseline-model and --baseline-threshold must be provided together", file=sys.stderr)
+        return 2
+    if args.baseline_threshold is not None and (
+        not math.isfinite(args.baseline_threshold)
+        or args.baseline_threshold < 0.0
+        or args.baseline_threshold > 1.0
+    ):
+        print("error: --baseline-threshold must be a finite number in [0.0, 1.0]", file=sys.stderr)
+        return 2
+    base_weights: list[float] | None = None
+    base_bias: float | None = None
+    if args.baseline_model is not None:
+        try:
+            base_weights, base_bias = load_logistic_model_json(Path(args.baseline_model))
+        except (OSError, ValueError) as exc:
+            print(f"error: invalid --baseline-model: {exc}", file=sys.stderr)
+            return 2
 
     try:
-        xs, ys, actions, skipped = load_labeled_ndjson_with_actions(
-            Path(args.logs), min_observed=args.min_observed
+        xs, ys, actions, groups, skipped = load_labeled_ndjson_records(
+            Path(args.logs), min_observed=args.min_observed, group_field=args.group_field
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -558,8 +882,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.eval_logs:
         tr_x, tr_y = xs, ys
         try:
-            ev_x, ev_y, ev_a, ev_skipped = load_labeled_ndjson_with_actions(
-                Path(args.eval_logs), min_observed=args.min_observed
+            ev_x, ev_y, ev_a, ev_g, ev_skipped = load_labeled_ndjson_records(
+                Path(args.eval_logs), min_observed=args.min_observed, group_field=args.group_field
             )
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -574,7 +898,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 4
     else:
-        tr_x, tr_y, ev_x, ev_y, ev_a = _temporal_split(xs, ys, actions, args.holdout_frac)
+        tr_x, tr_y, ev_x, ev_y, ev_a, ev_g = _temporal_split_with_groups(
+            xs, ys, actions, groups, args.holdout_frac
+        )
         ev_skipped = 0
 
     weights, bias = train_logistic(tr_x, tr_y, l2=args.l2, epochs=args.epochs)
@@ -625,27 +951,79 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 4
+        if base_weights is not None and base_bias is not None and args.baseline_threshold is not None:
+            cand_qw, cand_qb = quantize_exported_f32(weights, bias)
+            base_qw, base_qb = quantize_exported_f32(base_weights, base_bias)
+            cand_probs = [predict_f32(x, cand_qw, cand_qb) for x in ev_x]
+            base_probs = [predict_f32(x, base_qw, base_qb) for x in ev_x]
+            holdout_report["paired_vs_baseline"] = compare_paired_predictions(
+                cand_probs,
+                base_probs,
+                ev_y,
+                to_f32(cal["recommended_threshold"]),
+                to_f32(args.baseline_threshold),
+            )
+    elif args.min_tpr is not None:
+        print(
+            "error: holdout_missing_for_min_tpr — --min-tpr requires a non-empty holdout split "
+            "(provide --eval-logs or enough samples with --holdout-frac > 0); refusing to export model.",
+            file=sys.stderr,
+        )
+        return 4
+
+    transfer_report = None
+    if holdout_report is not None and args.group_field:
+        transfer_report = evaluate_transfer_by_group(
+            ev_x,
+            ev_y,
+            ev_g,
+            weights,
+            bias,
+            cal["recommended_threshold"],
+            base_weights=base_weights,
+            base_bias=base_bias,
+            base_threshold=args.baseline_threshold,
+            max_fpr=args.max_fpr,
+            min_groups=args.min_groups,
+        )
 
     if holdout_report is None:
         holdout_status = None
         usable_for_detection = None
         export_status = "exported_no_holdout"
         candidate_suitability = "unverified_no_holdout"
+        auto_promote_allowed = False
     else:
         holdout_status = holdout_report["holdout_status"]
         usable_for_detection = holdout_report["usable_for_detection"]
-        if holdout_status == "ok":
-            export_status = "exported"
-            candidate_suitability = "candidate"
-        else:
+        if holdout_status != "ok":
             export_status = "exported_with_warning"
             candidate_suitability = holdout_status
+            auto_promote_allowed = False
             print(
                 f"WARNING: holdout_status={holdout_status} (tp={holdout_report['tp']}, "
                 f"bot_samples={holdout_report['bot_samples']}); model exported as non-detection candidate "
                 "(pass --min-tpr to fail closed).",
                 file=sys.stderr,
             )
+        elif transfer_report is not None and transfer_report["transfer_status"] != "ok":
+            export_status = "exported_with_warning"
+            auto_promote_allowed = False
+            if transfer_report["transfer_status"] == "insufficient_data":
+                candidate_suitability = "insufficient_transfer_data"
+            else:
+                candidate_suitability = "per_group_regression"
+            print(
+                f"WARNING: transfer_status={transfer_report['transfer_status']} "
+                f"(comparable_groups={transfer_report['comparable_groups']}, "
+                f"regressed_groups={transfer_report['regressed_groups']}); "
+                "do not promote by pooled mean.",
+                file=sys.stderr,
+            )
+        else:
+            export_status = "exported"
+            candidate_suitability = "candidate"
+            auto_promote_allowed = True
 
     model_obj = {
         "kind": "logistic",
@@ -669,6 +1047,8 @@ def main(argv: list[str] | None = None) -> int:
             "model_path": str(args.out),
             "model_sha256": model_sha256,
             "recommended_threshold": cal["recommended_threshold"],
+            "threshold_comparison": ">=",
+            "threshold_precision": "exported_f32",
             "min_observed_features": args.min_observed,
             "max_fpr": args.max_fpr,
             "min_tpr": args.min_tpr,
@@ -676,6 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
             "holdout_status": holdout_status,
             "usable_for_detection": usable_for_detection,
             "candidate_suitability": candidate_suitability,
+            "auto_promote_allowed": auto_promote_allowed,
             "classifier_config_snippet": {
                 "enabled": True,
                 "model_path": str(args.out),
@@ -684,6 +1065,7 @@ def main(argv: list[str] | None = None) -> int:
             },
             "train": train_summary,
             "holdout": holdout_summary,
+            "transfer": transfer_report,
         }
         Path(args.summary_out).write_text(json.dumps(summary_obj, indent=2) + "\n", encoding="utf-8")
 

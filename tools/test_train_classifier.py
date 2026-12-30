@@ -495,6 +495,260 @@ class TrainClassifierTests(unittest.TestCase):
             ])
             self.assertEqual(rc_bad, 2)
 
+    def test_min_tpr_without_holdout_refuses_export(self):
+        benign = {
+            "label": "benign",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_chrome",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        bot = {
+            "label": "bot",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_python",
+            "signals": ["ua_suspicious", "missing_accept_language", "no_sec_fetch", "ja4_mismatch"],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            # 1) 3 per class with default --holdout-frac 0.25 -> _temporal_split yields empty holdout
+            p3 = Path(td) / "small3.ndjson"
+            p3.write_text("\n".join(json.dumps(r) for r in ([benign] * 3 + [bot] * 3)) + "\n", encoding="utf-8")
+            out3 = Path(td) / "m3.json"
+            sum3 = Path(td) / "s3.json"
+            rc3 = tc.main([
+                "--logs", str(p3),
+                "--out", str(out3),
+                "--summary-out", str(sum3),
+                "--max-fpr", "0.01",
+                "--min-observed", "3",
+                "--min-tpr", "1.0",
+            ])
+            self.assertEqual(rc3, 4)
+            self.assertFalse(out3.exists())
+            self.assertFalse(sum3.exists())
+
+            # 2) 4 per class with --holdout-frac 0 -> empty holdout
+            p4 = Path(td) / "small4.ndjson"
+            p4.write_text("\n".join(json.dumps(r) for r in ([benign] * 4 + [bot] * 4)) + "\n", encoding="utf-8")
+            out4 = Path(td) / "m4.json"
+            sum4 = Path(td) / "s4.json"
+            rc4 = tc.main([
+                "--logs", str(p4),
+                "--out", str(out4),
+                "--summary-out", str(sum4),
+                "--max-fpr", "0.01",
+                "--min-observed", "3",
+                "--holdout-frac", "0",
+                "--min-tpr", "0.5",
+            ])
+            self.assertEqual(rc4, 4)
+            self.assertFalse(out4.exists())
+            self.assertFalse(sum4.exists())
+
+            # 3) Same without --min-tpr preserves existing exported_no_holdout behavior
+            out_ok = Path(td) / "m_ok.json"
+            sum_ok = Path(td) / "s_ok.json"
+            rc_ok = tc.main([
+                "--logs", str(p4),
+                "--out", str(out_ok),
+                "--summary-out", str(sum_ok),
+                "--max-fpr", "0.01",
+                "--min-observed", "3",
+                "--holdout-frac", "0",
+            ])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(out_ok.exists())
+            s_ok = json.loads(sum_ok.read_text(encoding="utf-8"))
+            self.assertEqual(s_ok["export_status"], "exported_no_holdout")
+            self.assertIsNone(s_ok["holdout"])
+            self.assertIsNone(s_ok["usable_for_detection"])
+            self.assertFalse(s_ok["auto_promote_allowed"])
+
+    def test_threshold_comparison_and_ties_reported_per_class(self):
+        # Zero weights + zero bias => sigmoid_f32(0.0) == 0.5 == to_f32(0.5) (exact tie)
+        zero_w = [0.0] * tc.INPUT_DIM
+        xs = [[0.0] * tc.INPUT_DIM for _ in range(5)]
+        ys = [0, 0, 1, 1, 1]
+        ev = tc.evaluate_exported_f32(xs, ys, zero_w, 0.0, 0.5)
+        self.assertEqual(ev["threshold_comparison"], ">=")
+        self.assertEqual(ev["threshold_precision"], "exported_f32")
+        self.assertEqual(ev["threshold_f32"], tc.to_f32(0.5))
+        self.assertEqual(ev["threshold_ties"], {
+            "benign": 2,
+            "bot": 3,
+            "total": 5,
+            "fp_if_strict_gt": 0,
+            "tp_if_strict_gt": 0,
+        })
+        self.assertEqual(ev["fp"], 2)
+        self.assertEqual(ev["tp"], 3)
+
+        benign = {
+            "label": "benign",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_chrome",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        bot = {
+            "label": "bot",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_python",
+            "signals": ["ua_suspicious", "missing_accept_language", "no_sec_fetch", "ja4_mismatch"],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tr_p = Path(td) / "tr.ndjson"
+            ev_p = Path(td) / "ev.ndjson"
+            out_p = Path(td) / "m.json"
+            sum_p = Path(td) / "s.json"
+            tr_p.write_text("\n".join(json.dumps(r) for r in ([benign] * 10 + [bot] * 10)) + "\n", encoding="utf-8")
+            ev_p.write_text("\n".join(json.dumps(r) for r in ([benign] * 3 + [bot] * 3)) + "\n", encoding="utf-8")
+            rc = tc.main([
+                "--logs", str(tr_p),
+                "--eval-logs", str(ev_p),
+                "--out", str(out_p),
+                "--summary-out", str(sum_p),
+                "--max-fpr", "0.01",
+            ])
+            self.assertEqual(rc, 0)
+            s = json.loads(sum_p.read_text(encoding="utf-8"))
+            self.assertEqual(s["threshold_comparison"], ">=")
+            self.assertEqual(s["threshold_precision"], "exported_f32")
+            self.assertEqual(s["train"]["threshold_comparison"], ">=")
+            self.assertIn("threshold_ties", s["train"])
+            self.assertEqual(s["holdout"]["threshold_comparison"], ">=")
+            self.assertIn("threshold_ties", s["holdout"])
+
+    def test_per_group_transfer_paired_diff_insufficient_groups_and_no_pooled_mean_autoselect(self):
+        benign = {
+            "label": "benign",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_chrome",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        bot = {
+            "label": "bot",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_python",
+            "signals": ["ua_suspicious", "missing_accept_language", "no_sec_fetch", "ja4_mismatch"],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        fp_benign = {**bot, "label": "benign"}
+
+        with tempfile.TemporaryDirectory() as td:
+            tr_p = Path(td) / "tr.ndjson"
+            tr_p.write_text("\n".join(json.dumps(r) for r in ([benign] * 10 + [bot] * 10)) + "\n", encoding="utf-8")
+
+            # Baseline model always predicts p=0.5 (never flags at threshold 0.9, flags all at 0.4)
+            base_p = Path(td) / "base.json"
+            base_p.write_text(json.dumps({"kind": "logistic", "weights": [0.0] * tc.INPUT_DIM, "bias": 0.0}), encoding="utf-8")
+
+            # 1) Only 2 comparable groups with default --min-groups 3 -> insufficient_data
+            ev2_p = Path(td) / "ev2.ndjson"
+            ev2_rows = [
+                {**benign, "env": "env_a"},
+                {**bot, "env": "env_a"},
+                {**benign, "env": "env_b"},
+                {**bot, "env": "env_b"},
+            ]
+            ev2_p.write_text("\n".join(json.dumps(r) for r in ev2_rows) + "\n", encoding="utf-8")
+            out2 = Path(td) / "m2.json"
+            sum2 = Path(td) / "s2.json"
+            rc2 = tc.main([
+                "--logs", str(tr_p),
+                "--eval-logs", str(ev2_p),
+                "--out", str(out2),
+                "--summary-out", str(sum2),
+                "--max-fpr", "0.01",
+                "--group-field", "env",
+            ])
+            self.assertEqual(rc2, 0)
+            s2 = json.loads(sum2.read_text(encoding="utf-8"))
+            self.assertEqual(s2["transfer"]["transfer_status"], "insufficient_data")
+            self.assertFalse(s2["transfer"]["sufficient_groups"])
+            self.assertEqual(s2["transfer"]["comparable_groups"], 2)
+            self.assertEqual(s2["candidate_suitability"], "insufficient_transfer_data")
+            self.assertFalse(s2["auto_promote_allowed"])
+            self.assertFalse(s2["transfer"]["selection_policy"]["auto_select_by_pooled_mean"])
+
+            # 2) 3 groups + baseline where pooled FPR = 1/100 (1.0% <= cap),
+            #    yet env_c regresses (1/10 = 10% FPR & flags_added=1) and 1 row misses group field.
+            ev3_reg = Path(td) / "ev3_reg.ndjson"
+            rows_reg = (
+                [{**benign, "env": "env_a"} for _ in range(45)]
+                + [{**bot, "env": "env_a"} for _ in range(2)]
+                + [{**benign, "env": "env_b"} for _ in range(45)]
+                + [{**bot, "env": "env_b"} for _ in range(2)]
+                + [{**benign, "env": "env_c"} for _ in range(9)]
+                + [{**fp_benign, "env": "env_c"}]
+                + [{**bot, "env": "env_c"} for _ in range(2)]
+                + [benign]  # missing env -> counted as incomparable_pairs, not pooled
+            )
+            ev3_reg.write_text("\n".join(json.dumps(r) for r in rows_reg) + "\n", encoding="utf-8")
+            out3r = Path(td) / "m3r.json"
+            sum3r = Path(td) / "s3r.json"
+            rc3r = tc.main([
+                "--logs", str(tr_p),
+                "--eval-logs", str(ev3_reg),
+                "--out", str(out3r),
+                "--summary-out", str(sum3r),
+                "--max-fpr", "0.01",
+                "--group-field", "env",
+                "--baseline-model", str(base_p),
+                "--baseline-threshold", "0.9",
+            ])
+            self.assertEqual(rc3r, 0)
+            s3r = json.loads(sum3r.read_text(encoding="utf-8"))
+            self.assertEqual(s3r["holdout"]["ml_fpr_pct"], 0.99)
+            self.assertEqual(s3r["transfer"]["transfer_status"], "per_group_regression")
+            self.assertIn("env_c", s3r["transfer"]["regressed_groups"])
+            self.assertEqual(s3r["transfer"]["missing_group_rows"], 1)
+            self.assertEqual(s3r["transfer"]["incomparable_pairs"], 1)
+            self.assertEqual(s3r["transfer"]["groups"]["env_c"]["paired_vs_baseline"]["flags_added"], 1)
+            self.assertEqual(s3r["transfer"]["groups"]["env_c"]["paired_vs_baseline"]["flags_removed"], 0)
+            self.assertEqual(s3r["transfer"]["groups"]["env_c"]["paired_vs_baseline"]["detections_gained"], 2)
+            self.assertEqual(s3r["transfer"]["groups"]["env_c"]["paired_vs_baseline"]["detections_lost"], 0)
+            self.assertEqual(s3r["candidate_suitability"], "per_group_regression")
+            self.assertFalse(s3r["auto_promote_allowed"])
+            self.assertFalse(s3r["transfer"]["selection_policy"]["auto_select_by_pooled_mean"])
+            self.assertEqual(s3r["holdout"]["paired_vs_baseline"]["detections_gained"], 6)
+            self.assertEqual(s3r["holdout"]["paired_vs_baseline"]["flags_added"], 1)
+
+            # 3) 3 clean comparable groups with baseline -> transfer_status='ok', auto_promote_allowed=True
+            ev3_ok = Path(td) / "ev3_ok.ndjson"
+            rows_ok = []
+            for g in ("env_a", "env_b", "env_c"):
+                rows_ok.append({**benign, "env": g})
+                rows_ok.append({**bot, "env": g})
+            ev3_ok.write_text("\n".join(json.dumps(r) for r in rows_ok) + "\n", encoding="utf-8")
+            out3o = Path(td) / "m3o.json"
+            sum3o = Path(td) / "s3o.json"
+            rc3o = tc.main([
+                "--logs", str(tr_p),
+                "--eval-logs", str(ev3_ok),
+                "--out", str(out3o),
+                "--summary-out", str(sum3o),
+                "--max-fpr", "0.01",
+                "--group-field", "env",
+                "--baseline-model", str(base_p),
+                "--baseline-threshold", "0.9",
+            ])
+            self.assertEqual(rc3o, 0)
+            s3o = json.loads(sum3o.read_text(encoding="utf-8"))
+            self.assertEqual(s3o["transfer"]["transfer_status"], "ok")
+            self.assertEqual(s3o["transfer"]["regressed_groups"], [])
+            self.assertEqual(s3o["candidate_suitability"], "candidate")
+            self.assertTrue(s3o["auto_promote_allowed"])
+
 
 if __name__ == "__main__":
     unittest.main()
