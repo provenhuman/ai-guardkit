@@ -1658,3 +1658,91 @@ fn state_file_fault_injection_preserves_committed_snapshot_quarantines_corrupt_a
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn state_file_quarantine_write_ahead_marker_prevents_silent_fresh_on_restart() {
+    let dir = std::env::temp_dir().join(format!("guardkit-state-wa-{}", random_hex(8)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let marker_path = GuardCore::state_degraded_marker_path(&state_path);
+    let marker_tmp_path = dir.join("state.json.degraded.tmp");
+    let corrupt_bytes = b"{\"sessions\":{\"ck:wa\":";
+
+    // 1) Clean first install (neither file exists) -> Fresh in both modes
+    assert_eq!(
+        GuardCore::new(None)
+            .load_or_quarantine_state_file_with_options(&state_path, false, false)
+            .unwrap(),
+        StateLoadOutcome::Fresh
+    );
+    assert_eq!(
+        GuardCore::new(None)
+            .load_or_quarantine_state_file_with_options(&state_path, true, false)
+            .unwrap(),
+        StateLoadOutcome::Fresh
+    );
+
+    // 2) Marker write failure (directory blocking .degraded.tmp) -> non-strict fails closed,
+    //    corrupt state file stays untouched at state.json, subsequent --strict fails (never Fresh).
+    std::fs::write(&state_path, corrupt_bytes).unwrap();
+    std::fs::create_dir(&marker_tmp_path).unwrap();
+    let err_wa = GuardCore::new(None)
+        .load_or_quarantine_state_file_with_options(&state_path, false, false)
+        .unwrap_err();
+    assert!(err_wa.contains("degraded marker") && err_wa.contains("could not be persisted"));
+    assert_eq!(std::fs::read(&state_path).unwrap(), corrupt_bytes);
+    assert!(!marker_path.exists());
+    let err_strict_after = GuardCore::new(None)
+        .load_or_quarantine_state_file_with_options(&state_path, true, false)
+        .unwrap_err();
+    assert!(err_strict_after.contains("refusing to start in --strict mode"));
+    std::fs::remove_dir(&marker_tmp_path).unwrap();
+
+    // 3) Simulated crash between marker write and quarantine move (both files exist):
+    //    --strict refuses preserving both; non-strict quarantines & keeps marker;
+    //    later restarts refuse in --strict and stay Degraded in non-strict.
+    std::fs::write(&marker_path, b"{\"error\":\"interrupted\"}").unwrap();
+    let err_both_strict = GuardCore::new(None)
+        .load_or_quarantine_state_file_with_options(&state_path, true, false)
+        .unwrap_err();
+    assert!(err_both_strict.contains("refusing to start in --strict mode"));
+    assert!(state_path.exists() && marker_path.exists());
+
+    let c_q = GuardCore::new(None);
+    match c_q
+        .load_or_quarantine_state_file_with_options(&state_path, false, false)
+        .unwrap()
+    {
+        StateLoadOutcome::Degraded { backup_path, .. } => {
+            let bp = backup_path.expect("expected corrupt backup path");
+            assert_eq!(std::fs::read(&bp).unwrap(), corrupt_bytes);
+        }
+        other => panic!("expected Degraded, got {other:?}"),
+    }
+    assert!(!state_path.exists());
+    assert!(marker_path.exists());
+    assert!(GuardCore::new(None)
+        .load_or_quarantine_state_file_with_options(&state_path, true, false)
+        .is_err());
+    assert!(matches!(
+        GuardCore::new(None)
+            .load_or_quarantine_state_file_with_options(&state_path, false, false)
+            .unwrap(),
+        StateLoadOutcome::Degraded { .. }
+    ));
+
+    // 4) Valid state snapshot recovery clears degraded marker cleanly in strict mode
+    let seed = GuardCore::new(None);
+    seed.note_labyrinth_hit("ck:recovered", "seed");
+    seed.save_state_file(&state_path).unwrap();
+    let c_ok = GuardCore::new(None);
+    assert_eq!(
+        c_ok.load_or_quarantine_state_file_with_options(&state_path, true, false)
+            .unwrap(),
+        StateLoadOutcome::Loaded(1)
+    );
+    assert!(!marker_path.exists());
+    assert!(!c_ok.is_state_degraded());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

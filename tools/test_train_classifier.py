@@ -819,26 +819,124 @@ class TrainClassifierTests(unittest.TestCase):
             self.assertFalse(s_u["auto_promote_allowed"])
             self.assertEqual(s_u["promotion_basis"], "none")
 
-            # 3) Clean 3/3 with --group-field -> holdout_and_transfer
+            # 3) Clean 3/3 with --group-field -> holdout_and_transfer_paired
             s_ok_t = run_case("ok_t", base_3x2, use_group_field=True)
             self.assertEqual(s_ok_t["transfer_status"], "ok")
             self.assertTrue(s_ok_t["transfer"]["group_coverage_complete"])
             self.assertTrue(s_ok_t["auto_promote_allowed"])
-            self.assertEqual(s_ok_t["promotion_basis"], "holdout_and_transfer")
+            self.assertFalse(s_ok_t["manual_review_required"])
+            self.assertEqual(s_ok_t["promotion_basis"], "holdout_and_transfer_paired")
 
-            # 4) Clean 3/3 WITHOUT --group-field -> not_requested, holdout_only
+            # 4) Clean 3/3 WITHOUT --group-field -> not_requested, manual review required
             s_ok_h = run_case("ok_h", base_3x2, use_group_field=False)
             self.assertIsNone(s_ok_h["transfer"])
             self.assertEqual(s_ok_h["transfer_status"], "not_requested")
-            self.assertTrue(s_ok_h["auto_promote_allowed"])
-            self.assertEqual(s_ok_h["promotion_basis"], "holdout_only")
+            self.assertFalse(s_ok_h["auto_promote_allowed"])
+            self.assertTrue(s_ok_h["manual_review_required"])
+            self.assertEqual(s_ok_h["promotion_basis"], "manual_review_transfer_not_requested")
 
             # 5) Evasive 7th row WITHOUT --group-field -> not_requested + baseline_regression blocks auto_promote
             s_br = run_case("br_h", base_3x2 + [evasive_bot], use_group_field=False)
             self.assertEqual(s_br["transfer_status"], "not_requested")
             self.assertEqual(s_br["candidate_suitability"], "baseline_regression")
             self.assertFalse(s_br["auto_promote_allowed"])
+            self.assertTrue(s_br["manual_review_required"])
             self.assertEqual(s_br["promotion_basis"], "none")
+
+    def test_per_group_no_detections_and_unverified_baseline_require_manual_review(self):
+        benign = {
+            "label": "benign",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_chrome",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        bot = {
+            "label": "bot",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_python",
+            "signals": ["ua_suspicious", "missing_accept_language", "no_sec_fetch", "ja4_mismatch"],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        evasive_bot = {**benign, "label": "bot"}
+
+        with tempfile.TemporaryDirectory() as td:
+            tr_p = Path(td) / "tr.ndjson"
+            tr_p.write_text("\n".join(json.dumps(r) for r in ([benign] * 10 + [bot] * 10)) + "\n", encoding="utf-8")
+            base_p = Path(td) / "base.json"
+            base_p.write_text(json.dumps({"kind": "logistic", "weights": [0.0] * tc.INPUT_DIM, "bias": 0.0}), encoding="utf-8")
+
+            def run_case(name, ev_rows, with_baseline=False, min_tpr=None):
+                ev_p = Path(td) / f"{name}.ndjson"
+                out_p = Path(td) / f"{name}.json"
+                sum_p = Path(td) / f"{name}.summary.json"
+                ev_p.write_text("\n".join(json.dumps(r) for r in ev_rows) + "\n", encoding="utf-8")
+                argv = [
+                    "--logs", str(tr_p),
+                    "--eval-logs", str(ev_p),
+                    "--out", str(out_p),
+                    "--summary-out", str(sum_p),
+                    "--max-fpr", "0.01",
+                    "--group-field", "env",
+                ]
+                if with_baseline:
+                    argv.extend(["--baseline-model", str(base_p), "--baseline-threshold", "0.4"])
+                if min_tpr is not None:
+                    argv.extend(["--min-tpr", str(min_tpr)])
+                rc = tc.main(argv)
+                self.assertEqual(rc, 0)
+                return json.loads(sum_p.read_text(encoding="utf-8"))
+
+            # 1) env_a 1/1, env_b 1/1, env_c 0/1 with --min-tpr 0.6 and NO baseline
+            rows_nd = [
+                {**benign, "env": "env_a"}, {**bot, "env": "env_a"},
+                {**benign, "env": "env_b"}, {**bot, "env": "env_b"},
+                {**benign, "env": "env_c"}, {**evasive_bot, "env": "env_c"},
+            ]
+            s_nd = run_case("nd", rows_nd, with_baseline=False, min_tpr=0.6)
+            self.assertEqual(s_nd["holdout_status"], "ok")
+            self.assertEqual(s_nd["transfer_status"], "per_group_no_detections")
+            self.assertEqual(s_nd["transfer"]["no_detection_groups"], ["env_c"])
+            self.assertEqual(s_nd["transfer"]["checks"], {
+                "group_coverage": "complete",
+                "sufficient_groups": "pass",
+                "per_group_fpr_cap": "pass",
+                "per_group_detection": "no_detections",
+                "paired_non_regression": "not_checked_no_baseline",
+            })
+            self.assertFalse(s_nd["auto_promote_allowed"])
+            self.assertTrue(s_nd["manual_review_required"])
+            self.assertEqual(s_nd["promotion_basis"], "none")
+
+            # 2) Clean 1/1 in all 3 groups WITHOUT baseline -> ok_without_baseline, manual review
+            rows_clean = [
+                {**benign, "env": "env_a"}, {**bot, "env": "env_a"},
+                {**benign, "env": "env_b"}, {**bot, "env": "env_b"},
+                {**benign, "env": "env_c"}, {**bot, "env": "env_c"},
+            ]
+            s_nb = run_case("nb", rows_clean, with_baseline=False)
+            self.assertEqual(s_nb["transfer_status"], "ok_without_baseline")
+            self.assertEqual(s_nb["transfer"]["checks"]["paired_non_regression"], "not_checked_no_baseline")
+            self.assertFalse(s_nb["auto_promote_allowed"])
+            self.assertTrue(s_nb["manual_review_required"])
+            self.assertEqual(s_nb["promotion_basis"], "manual_review_no_baseline")
+
+            # 3) Clean 1/1 in all 3 groups WITH baseline + 1 ungrouped benign (0 regressions) -> incomplete_group_coverage
+            s_ic = run_case("ic", rows_clean + [benign], with_baseline=True)
+            self.assertEqual(s_ic["transfer_status"], "incomplete_group_coverage")
+            self.assertEqual(s_ic["transfer"]["checks"]["group_coverage"], "incomplete")
+            self.assertFalse(s_ic["auto_promote_allowed"])
+            self.assertTrue(s_ic["manual_review_required"])
+            self.assertEqual(s_ic["promotion_basis"], "manual_review_incomplete_coverage")
+
+            # 4) Clean 1/1 in all 3 groups WITH baseline + complete coverage -> auto_promote_allowed=True
+            s_ok = run_case("ok", rows_clean, with_baseline=True)
+            self.assertEqual(s_ok["transfer_status"], "ok")
+            self.assertTrue(s_ok["auto_promote_allowed"])
+            self.assertFalse(s_ok["manual_review_required"])
+            self.assertEqual(s_ok["promotion_basis"], "holdout_and_transfer_paired")
 
 
 if __name__ == "__main__":

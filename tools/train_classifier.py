@@ -376,6 +376,9 @@ def evaluate_transfer_by_group(
     comparable_groups = 0
     incomparable_groups = 0
     total_incomparable_pairs = missing_group_rows
+    fpr_exceeded_groups: list[str] = []
+    no_detection_groups: list[str] = []
+    paired_regressed_groups: list[str] = []
     regressed_groups: list[str] = []
 
     for g_name in sorted(buckets):
@@ -389,6 +392,16 @@ def evaluate_transfer_by_group(
         fpr = (fp / benign_total) if benign_total > 0 else None
         tpr = (tp / bot_total) if bot_total > 0 else None
         ties = _threshold_tie_stats(g_cand_probs, g_ys, cand_th_f32)
+
+        if bot_total == 0:
+            detection_status = "missing_bot_class"
+        elif tp == 0:
+            detection_status = "no_detections"
+        else:
+            detection_status = "ok"
+        no_detections = bot_total > 0 and tp == 0
+        if no_detections:
+            no_detection_groups.append(g_name)
 
         comparable = benign_total > 0 and bot_total > 0
         if comparable:
@@ -404,6 +417,8 @@ def evaluate_transfer_by_group(
                 incomparable_reason = "missing_bot_class"
 
         fpr_exceeds_cap = (fpr > max_fpr) if fpr is not None else False
+        if fpr_exceeds_cap:
+            fpr_exceeded_groups.append(g_name)
         paired = None
         if has_baseline and base_th_f32 is not None:
             g_base_probs = [base_probs[i] for i in idxs]
@@ -412,13 +427,13 @@ def evaluate_transfer_by_group(
             )
             total_incomparable_pairs += paired["incomparable_pairs"]
 
-        regressed = fpr_exceeds_cap or (
-            paired is not None
-            and (
-                paired["flags_added"] > paired["flags_removed"]
-                or paired["detections_lost"] > paired["detections_gained"]
-            )
+        paired_regressed = paired is not None and (
+            paired["flags_added"] > paired["flags_removed"]
+            or paired["detections_lost"] > paired["detections_gained"]
         )
+        if paired_regressed:
+            paired_regressed_groups.append(g_name)
+        regressed = fpr_exceeds_cap or paired_regressed
         if regressed:
             regressed_groups.append(g_name)
 
@@ -432,6 +447,17 @@ def evaluate_transfer_by_group(
             "ml_fpr_pct": round(fpr * 100.0, 2) if fpr is not None else None,
             "ml_tpr_pct": round(tpr * 100.0, 2) if tpr is not None else None,
             "fpr_exceeds_cap": fpr_exceeds_cap,
+            "detection_status": detection_status,
+            "no_detections": no_detections,
+            "checks": {
+                "fpr_cap": "not_checked_no_benign" if benign_total == 0 else ("fail" if fpr_exceeds_cap else "pass"),
+                "detection": detection_status,
+                "paired_non_regression": (
+                    "not_checked_no_baseline"
+                    if paired is None
+                    else ("fail" if paired_regressed else "pass")
+                ),
+            },
             "threshold_comparison": ">=",
             "threshold_precision": "exported_f32",
             "threshold_ties": ties,
@@ -450,6 +476,13 @@ def evaluate_transfer_by_group(
     u_fpr = (u_fp / u_benign) if u_benign > 0 else None
     u_tpr = (u_tp / u_bot) if u_bot > 0 else None
     u_fpr_exceeds_cap = (u_fpr > max_fpr) if u_fpr is not None else False
+    if u_bot == 0:
+        u_detection_status = "missing_bot_class"
+    elif u_tp == 0:
+        u_detection_status = "no_detections"
+    else:
+        u_detection_status = "ok"
+    u_no_detections = u_bot > 0 and u_tp == 0
     u_paired = None
     if missing_group_idxs and has_baseline and base_th_f32 is not None:
         u_base_probs = [base_probs[i] for i in missing_group_idxs]
@@ -457,10 +490,10 @@ def evaluate_transfer_by_group(
             u_cand_probs, u_base_probs, u_ys, cand_th_f32, base_th_f32
         )
         total_incomparable_pairs += u_paired["incomparable_pairs"]
-    u_regressed = u_fpr_exceeds_cap or (
-        u_paired is not None
-        and (u_paired["flags_added"] > 0 or u_paired["detections_lost"] > 0)
+    u_paired_regressed = u_paired is not None and (
+        u_paired["flags_added"] > 0 or u_paired["detections_lost"] > 0
     )
+    u_regressed = u_fpr_exceeds_cap or u_paired_regressed
     ungrouped_report = {
         "row_count": missing_group_rows,
         "benign_samples": u_benign,
@@ -472,17 +505,37 @@ def evaluate_transfer_by_group(
         "ml_fpr_pct": round(u_fpr * 100.0, 2) if u_fpr is not None else None,
         "ml_tpr_pct": round(u_tpr * 100.0, 2) if u_tpr is not None else None,
         "fpr_exceeds_cap": u_fpr_exceeds_cap,
+        "detection_status": u_detection_status,
+        "no_detections": u_no_detections,
         "paired_vs_baseline": u_paired,
         "regressed": u_regressed,
     }
 
     sufficient_groups = comparable_groups >= min_groups
+    checks = {
+        "group_coverage": "complete" if missing_group_rows == 0 else "incomplete",
+        "sufficient_groups": "pass" if sufficient_groups else "insufficient_data",
+        "per_group_fpr_cap": "fail" if (fpr_exceeded_groups or u_fpr_exceeds_cap) else "pass",
+        "per_group_detection": "no_detections" if (no_detection_groups or u_no_detections) else "ok",
+        "paired_non_regression": (
+            "not_checked_no_baseline"
+            if not has_baseline
+            else ("fail" if (paired_regressed_groups or u_paired_regressed) else "pass")
+        ),
+    }
+
     if not sufficient_groups:
         transfer_status = "insufficient_data"
     elif regressed_groups:
         transfer_status = "per_group_regression"
     elif u_regressed:
         transfer_status = "ungrouped_regression"
+    elif no_detection_groups or u_no_detections:
+        transfer_status = "per_group_no_detections"
+    elif missing_group_rows > 0:
+        transfer_status = "incomplete_group_coverage"
+    elif not has_baseline:
+        transfer_status = "ok_without_baseline"
     else:
         transfer_status = "ok"
 
@@ -491,12 +544,17 @@ def evaluate_transfer_by_group(
         "sufficient_groups": sufficient_groups,
         "group_coverage_complete": missing_group_rows == 0,
         "ungrouped_regressed": u_regressed,
+        "ungrouped_no_detections": u_no_detections,
         "total_groups": len(group_reports),
         "comparable_groups": comparable_groups,
         "incomparable_groups": incomparable_groups,
         "missing_group_rows": missing_group_rows,
         "incomparable_pairs": total_incomparable_pairs,
+        "fpr_exceeded_groups": fpr_exceeded_groups,
+        "no_detection_groups": no_detection_groups,
+        "paired_regressed_groups": paired_regressed_groups,
         "regressed_groups": regressed_groups,
+        "checks": checks,
         "selection_policy": {
             "auto_select_by_pooled_mean": False,
             "require_per_group_non_regression": True,
@@ -1066,38 +1124,71 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         elif transfer_report is not None and transfer_report["transfer_status"] != "ok":
-            export_status = "exported_with_warning"
+            ts = transfer_report["transfer_status"]
             auto_promote_allowed = False
-            promotion_basis = "none"
-            if transfer_report["transfer_status"] == "insufficient_data":
-                candidate_suitability = "insufficient_transfer_data"
-            elif transfer_report["transfer_status"] == "ungrouped_regression":
-                candidate_suitability = "ungrouped_regression"
+            if ts == "ok_without_baseline":
+                export_status = "exported"
+                candidate_suitability = "candidate"
+                promotion_basis = "manual_review_no_baseline"
+            elif ts == "incomplete_group_coverage":
+                export_status = "exported_with_warning"
+                candidate_suitability = "incomplete_group_coverage"
+                promotion_basis = "manual_review_incomplete_coverage"
+                print(
+                    f"WARNING: transfer_status={ts} "
+                    f"(missing_group_rows={transfer_report['missing_group_rows']}); "
+                    "manual review required due to incomplete group coverage.",
+                    file=sys.stderr,
+                )
+            elif ts == "per_group_no_detections":
+                export_status = "exported_with_warning"
+                candidate_suitability = "per_group_no_detections"
+                promotion_basis = "none"
+                print(
+                    f"WARNING: transfer_status={ts} "
+                    f"(no_detection_groups={transfer_report['no_detection_groups']}, "
+                    f"ungrouped_no_detections={transfer_report['ungrouped_no_detections']}); "
+                    "manual review required; global TPR does not guarantee per-group detection.",
+                    file=sys.stderr,
+                )
             else:
-                candidate_suitability = "per_group_regression"
-            print(
-                f"WARNING: transfer_status={transfer_report['transfer_status']} "
-                f"(comparable_groups={transfer_report['comparable_groups']}, "
-                f"regressed_groups={transfer_report['regressed_groups']}, "
-                f"ungrouped_regressed={transfer_report['ungrouped_regressed']}); "
-                "do not promote by pooled mean.",
-                file=sys.stderr,
-            )
-        elif transfer_report is None and holdout_paired_regressed:
-            export_status = "exported_with_warning"
-            auto_promote_allowed = False
-            promotion_basis = "none"
-            candidate_suitability = "baseline_regression"
-            print(
-                "WARNING: holdout paired_vs_baseline regressed without group breakdown; "
-                "do not auto-promote.",
-                file=sys.stderr,
-            )
+                export_status = "exported_with_warning"
+                promotion_basis = "none"
+                if ts == "insufficient_data":
+                    candidate_suitability = "insufficient_transfer_data"
+                elif ts == "ungrouped_regression":
+                    candidate_suitability = "ungrouped_regression"
+                else:
+                    candidate_suitability = "per_group_regression"
+                print(
+                    f"WARNING: transfer_status={ts} "
+                    f"(comparable_groups={transfer_report['comparable_groups']}, "
+                    f"regressed_groups={transfer_report['regressed_groups']}, "
+                    f"ungrouped_regressed={transfer_report['ungrouped_regressed']}); "
+                    "do not promote by pooled mean.",
+                    file=sys.stderr,
+                )
+        elif transfer_report is None:
+            if holdout_paired_regressed:
+                export_status = "exported_with_warning"
+                auto_promote_allowed = False
+                promotion_basis = "none"
+                candidate_suitability = "baseline_regression"
+                print(
+                    "WARNING: holdout paired_vs_baseline regressed without group breakdown; "
+                    "do not auto-promote.",
+                    file=sys.stderr,
+                )
+            else:
+                export_status = "exported"
+                candidate_suitability = "candidate"
+                auto_promote_allowed = False
+                promotion_basis = "manual_review_transfer_not_requested"
         else:
             export_status = "exported"
             candidate_suitability = "candidate"
             auto_promote_allowed = True
-            promotion_basis = "holdout_and_transfer" if transfer_report is not None else "holdout_only"
+            promotion_basis = "holdout_and_transfer_paired"
 
     model_obj = {
         "kind": "logistic",
@@ -1131,6 +1222,7 @@ def main(argv: list[str] | None = None) -> int:
             "usable_for_detection": usable_for_detection,
             "candidate_suitability": candidate_suitability,
             "auto_promote_allowed": auto_promote_allowed,
+            "manual_review_required": not auto_promote_allowed,
             "promotion_basis": promotion_basis,
             "transfer_status": top_transfer_status,
             "classifier_config_snippet": {

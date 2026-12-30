@@ -829,11 +829,7 @@ impl GuardCore {
         Ok(self.import_state(snap))
     }
 
-    /// Quarantine a corrupt/unreadable state file to `<path>.corrupt.<ts>[.<rand>]` so its
-    /// raw contents are preserved for forensic inspection and never silently overwritten.
-    pub fn quarantine_corrupt_state_file(
-        path: &std::path::Path,
-    ) -> std::io::Result<std::path::PathBuf> {
+    fn choose_corrupt_backup_path(path: &std::path::Path) -> std::path::PathBuf {
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -846,9 +842,27 @@ impl GuardCore {
                 random_hex(3)
             ));
         }
-        if std::fs::rename(path, &backup).is_err() {
-            std::fs::copy(path, &backup)?;
+        backup
+    }
+
+    fn quarantine_corrupt_state_file_to(
+        path: &std::path::Path,
+        backup: &std::path::Path,
+    ) -> std::io::Result<()> {
+        if std::fs::rename(path, backup).is_err() {
+            std::fs::copy(path, backup)?;
+            std::fs::remove_file(path)?;
         }
+        Ok(())
+    }
+
+    /// Quarantine a corrupt/unreadable state file to `<path>.corrupt.<ts>[.<rand>]` so its
+    /// raw contents are preserved for forensic inspection and never silently overwritten.
+    pub fn quarantine_corrupt_state_file(
+        path: &std::path::Path,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let backup = Self::choose_corrupt_backup_path(path);
+        Self::quarantine_corrupt_state_file_to(path, &backup)?;
         Ok(backup)
     }
 
@@ -975,7 +989,15 @@ impl GuardCore {
         match self.load_state_file(path) {
             Ok(n) => {
                 if marker_exists {
-                    let _ = std::fs::remove_file(&marker_path);
+                    if let Err(re) = std::fs::remove_file(&marker_path) {
+                        if re.kind() != std::io::ErrorKind::NotFound {
+                            eprintln!(
+                                "SECURITY WARNING: state file '{}' loaded cleanly, but failed to remove degraded marker '{}': {re}",
+                                path.display(),
+                                marker_path.display()
+                            );
+                        }
+                    }
                 }
                 self.clear_state_degraded();
                 Ok(StateLoadOutcome::Loaded(n))
@@ -987,17 +1009,33 @@ impl GuardCore {
                         path.display()
                     ));
                 }
-                let backup_path = Self::quarantine_corrupt_state_file(path)
-                    .ok()
-                    .map(|p| p.display().to_string());
+                let planned_backup = Self::choose_corrupt_backup_path(path);
+                let planned_backup_str = planned_backup.display().to_string();
+                // Write-ahead: persist the degraded marker BEFORE moving the corrupt state file.
+                // If the marker cannot be durably written, preserve the original file at `path`
+                // and fail closed so a subsequent restart cannot mistake its absence for `Fresh`.
                 if let Err(me) =
-                    Self::write_degraded_marker(path, &e.to_string(), backup_path.as_deref())
+                    Self::write_degraded_marker(path, &e.to_string(), Some(&planned_backup_str))
                 {
-                    eprintln!(
-                        "SECURITY WARNING: failed to persist degraded marker for '{}': {me}",
-                        path.display()
-                    );
+                    return Err(format!(
+                        "refusing to start: state file '{}' is corrupt/unreadable ({e}) and degraded marker '{}' could not be persisted ({me}); original file preserved intact",
+                        path.display(),
+                        marker_path.display()
+                    ));
                 }
+                let backup_path = match Self::quarantine_corrupt_state_file_to(path, &planned_backup)
+                {
+                    Ok(()) => Some(planned_backup_str),
+                    Err(qe) => {
+                        eprintln!(
+                            "SECURITY WARNING: degraded marker written, but failed to move corrupt state file '{}' to '{}': {qe}; keeping original file on disk",
+                            path.display(),
+                            planned_backup.display()
+                        );
+                        let _ = Self::write_degraded_marker(path, &e.to_string(), None);
+                        None
+                    }
+                };
                 self.mark_state_degraded(e.to_string(), backup_path.clone());
                 Ok(StateLoadOutcome::Degraded {
                     error: e.to_string(),
