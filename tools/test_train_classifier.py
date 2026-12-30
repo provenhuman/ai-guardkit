@@ -749,6 +749,97 @@ class TrainClassifierTests(unittest.TestCase):
             self.assertEqual(s3o["candidate_suitability"], "candidate")
             self.assertTrue(s3o["auto_promote_allowed"])
 
+    def test_ungrouped_paired_regression_blocks_auto_promote_and_distinguishes_transfer_not_requested(self):
+        benign = {
+            "label": "benign",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_chrome",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        bot = {
+            "label": "bot",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_python",
+            "signals": ["ua_suspicious", "missing_accept_language", "no_sec_fetch", "ja4_mismatch"],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        # Evasive bot has benign features -> candidate misses it while baseline(th=0.4) catches it => detections_lost=1
+        evasive_bot = {**benign, "label": "bot"}
+
+        with tempfile.TemporaryDirectory() as td:
+            tr_p = Path(td) / "tr.ndjson"
+            tr_p.write_text("\n".join(json.dumps(r) for r in ([benign] * 10 + [bot] * 10)) + "\n", encoding="utf-8")
+            base_p = Path(td) / "base.json"
+            base_p.write_text(json.dumps({"kind": "logistic", "weights": [0.0] * tc.INPUT_DIM, "bias": 0.0}), encoding="utf-8")
+
+            base_3x2 = []
+            for g in ("env_a", "env_b", "env_c"):
+                base_3x2.append({**benign, "env": g})
+                base_3x2.append({**bot, "env": g})
+
+            def run_case(name, ev_rows, use_group_field=True):
+                ev_p = Path(td) / f"{name}.ndjson"
+                out_p = Path(td) / f"{name}.json"
+                sum_p = Path(td) / f"{name}.summary.json"
+                ev_p.write_text("\n".join(json.dumps(r) for r in ev_rows) + "\n", encoding="utf-8")
+                argv = [
+                    "--logs", str(tr_p),
+                    "--eval-logs", str(ev_p),
+                    "--out", str(out_p),
+                    "--summary-out", str(sum_p),
+                    "--max-fpr", "0.01",
+                    "--baseline-model", str(base_p),
+                    "--baseline-threshold", "0.4",
+                ]
+                if use_group_field:
+                    argv.extend(["--group-field", "env"])
+                rc = tc.main(argv)
+                self.assertEqual(rc, 0)
+                return json.loads(sum_p.read_text(encoding="utf-8"))
+
+            # 1) 7th evasive bot in env_c -> per_group_regression
+            s_c = run_case("ev_c", base_3x2 + [{**evasive_bot, "env": "env_c"}])
+            self.assertEqual(s_c["transfer_status"], "per_group_regression")
+            self.assertFalse(s_c["auto_promote_allowed"])
+            self.assertEqual(s_c["promotion_basis"], "none")
+
+            # 2) Same 7th evasive bot WITHOUT env -> ungrouped_regression blocks auto_promote_allowed
+            s_u = run_case("ev_u", base_3x2 + [evasive_bot])
+            self.assertEqual(s_u["holdout"]["paired_vs_baseline"]["detections_lost"], 1)
+            self.assertEqual(s_u["transfer"]["ungrouped"]["row_count"], 1)
+            self.assertEqual(s_u["transfer"]["ungrouped"]["paired_vs_baseline"]["detections_lost"], 1)
+            self.assertTrue(s_u["transfer"]["ungrouped_regressed"])
+            self.assertFalse(s_u["transfer"]["group_coverage_complete"])
+            self.assertEqual(s_u["transfer_status"], "ungrouped_regression")
+            self.assertEqual(s_u["transfer"]["transfer_status"], "ungrouped_regression")
+            self.assertEqual(s_u["candidate_suitability"], "ungrouped_regression")
+            self.assertFalse(s_u["auto_promote_allowed"])
+            self.assertEqual(s_u["promotion_basis"], "none")
+
+            # 3) Clean 3/3 with --group-field -> holdout_and_transfer
+            s_ok_t = run_case("ok_t", base_3x2, use_group_field=True)
+            self.assertEqual(s_ok_t["transfer_status"], "ok")
+            self.assertTrue(s_ok_t["transfer"]["group_coverage_complete"])
+            self.assertTrue(s_ok_t["auto_promote_allowed"])
+            self.assertEqual(s_ok_t["promotion_basis"], "holdout_and_transfer")
+
+            # 4) Clean 3/3 WITHOUT --group-field -> not_requested, holdout_only
+            s_ok_h = run_case("ok_h", base_3x2, use_group_field=False)
+            self.assertIsNone(s_ok_h["transfer"])
+            self.assertEqual(s_ok_h["transfer_status"], "not_requested")
+            self.assertTrue(s_ok_h["auto_promote_allowed"])
+            self.assertEqual(s_ok_h["promotion_basis"], "holdout_only")
+
+            # 5) Evasive 7th row WITHOUT --group-field -> not_requested + baseline_regression blocks auto_promote
+            s_br = run_case("br_h", base_3x2 + [evasive_bot], use_group_field=False)
+            self.assertEqual(s_br["transfer_status"], "not_requested")
+            self.assertEqual(s_br["candidate_suitability"], "baseline_regression")
+            self.assertFalse(s_br["auto_promote_allowed"])
+            self.assertEqual(s_br["promotion_basis"], "none")
+
 
 if __name__ == "__main__":
     unittest.main()
