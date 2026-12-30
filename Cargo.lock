@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "guardkit-axum"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "axum",
  "bytes",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "guardkit-core"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "ed25519-dalek",
  "rand",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "guardkit-proxy"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "bytes",
  "guardkit-core",

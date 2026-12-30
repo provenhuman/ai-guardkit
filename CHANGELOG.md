@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-30
+
+### Security & Startup Hardening
+- **Fail-Closed Startup Guards (`guardkit_proxy::doctor`, `main.rs`):**
+  - Added `validate_startup_guards`, refusing to start (`exit 2`) on non-loopback `--admin-listen` without `--admin-token` / `GUARDKIT_ADMIN_TOKEN` (enforced even when `--listen` is loopback) and on non-loopback `--listen` with `--trust-proxy` and empty `proxy.trusted_proxy_cidrs`. The lab-only `--allow-insecure-defaults` override downgrades refusals to warnings only when neither `--strict` nor `--strict-secrets` is enabled.
+  - Normalized empty/whitespace `--admin-token` values to `None` so blank tokens cannot bypass authentication guards.
+  - Upgraded `guardkit doctor`'s `unscoped_trust_proxy` check to `Fail` on non-loopback listeners (remains `Warn` on loopback).
+
+### Fixed
+- **Strict `x402 v2` Offer Timeout Matching (`guardkit_core::paywall`):**
+  - `validate_external_payment_payload_strict` now verifies `accepted.maxTimeoutSeconds` against `paymentRequirements.maxTimeoutSeconds` (requiring `u64`, rejecting mismatches and strict-mode omissions with `payment_requirements_mismatch` / `invalid_payment_accepted`, while preserving explicit omission allowance in compatibility mode).
+- **Accurate Upstream Outcome Attribution (`guardkit_proxy::proxy`):**
+  - Introduced structured `UpstreamOutcome` (`NotReached`, `TransportError`, `Responded(u16)`) across `mcp_flow.rs`, `llm_flow.rs`, and `pipeline.rs` so `upstream_status_class`, `enforced_action`, and `enforcement_source` accurately distinguish pre-upstream denials, upstream transport failures, post-upstream MCP `tools/list` rug-pull blocks (`2xx` -> `502`), and shadow-mode observations.
+
+### Reliability
+- **Supervised Background Tasks (`guardkit_proxy::supervisor`, `redis_sync.rs`, `otlp.rs`, `main.rs`):**
+  - Added `spawn_supervised` panic supervision with explicit error logging and bounded exponential backoff (`1s`..`30s`) for background `redis_sync`, `otlp_exporter`, and periodic `state_file` flusher tasks, with race-free graceful shutdown draining.
+
 ## [0.5.4] - 2026-12-30
 
 ### Security
