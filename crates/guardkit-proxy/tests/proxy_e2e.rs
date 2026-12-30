@@ -7442,3 +7442,66 @@ async fn mcp_and_llm_upstream_outcome_distinguishes_not_reached_responded_and_tr
     assert_eq!(dead_traces[0].enforcement_source, "none");
     assert_eq!(dead_traces[0].upstream_status_class, "upstream_error");
 }
+
+#[test]
+fn cli_refuses_public_unauth_admin_and_unscoped_trust_proxy() {
+    let bin = env!("CARGO_BIN_EXE_guardkit");
+
+    // Case 1: loopback --listen + non-loopback --admin-listen without token -> exit 2
+    let out1 = std::process::Command::new(bin)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:1",
+            "--admin-listen",
+            "0.0.0.0:0",
+        ])
+        .env_remove("GUARDKIT_ADMIN_TOKEN")
+        .env_remove("GUARDKIT_ALLOW_INSECURE_DEFAULTS")
+        .env_remove("GUARDKIT_STRICT")
+        .env_remove("GUARDKIT_STRICT_SECRETS")
+        .output()
+        .expect("spawn guardkit binary");
+    assert_eq!(out1.status.code(), Some(2));
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        stderr1.contains("refusing to bind non-loopback admin address"),
+        "unexpected stderr: {stderr1}"
+    );
+
+    // Case 2: non-loopback --listen + --trust-proxy + custom secrets + empty trusted_proxy_cidrs -> exit 2
+    let cfg_path = std::env::temp_dir().join(format!(
+        "guardkit-cli-guard-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let preset_json = Config::preset_json("anti-scraper").unwrap();
+    std::fs::write(&cfg_path, preset_json).unwrap();
+    let out2 = std::process::Command::new(bin)
+        .args([
+            "--listen",
+            "0.0.0.0:0",
+            "--upstream",
+            "http://127.0.0.1:1",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--trust-proxy",
+        ])
+        .env_remove("GUARDKIT_ADMIN_TOKEN")
+        .env_remove("GUARDKIT_ALLOW_INSECURE_DEFAULTS")
+        .env_remove("GUARDKIT_STRICT")
+        .env_remove("GUARDKIT_STRICT_SECRETS")
+        .output()
+        .expect("spawn guardkit binary");
+    let _ = std::fs::remove_file(&cfg_path);
+    assert_eq!(out2.status.code(), Some(2));
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("refusing to start with --trust-proxy on non-loopback address"),
+        "unexpected stderr: {stderr2}"
+    );
+}

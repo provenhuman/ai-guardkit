@@ -384,23 +384,24 @@ pub async fn flush_all_with_deadline(
     }
 }
 
-/// Spawn the background OTLP periodic exporter task with bounded multi-batch drain on shutdown.
+/// Spawn the background OTLP periodic exporter task with bounded multi-batch drain on shutdown
+/// and panic supervision.
 pub fn spawn_otlp_exporter(
     client: Client<UpstreamConnector, Full<Bytes>>,
     core: GuardCore,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let interval_ms = core.config().obs.otlp_flush_interval_ms.clamp(500, 300_000);
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {
-                    if let Err(e) = flush_once(&client, &core).await {
-                        eprintln!("warning: OTLP export failed: {e}");
-                    }
-                }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+    crate::supervisor::spawn_supervised(
+        "otlp_exporter",
+        Duration::from_secs(1),
+        Duration::from_secs(30),
+        shutdown_rx,
+        move |mut rx| {
+            let client = client.clone();
+            let core = core.clone();
+            async move {
+                loop {
+                    if *rx.borrow_and_update() {
                         if let Err(e) =
                             flush_all_with_deadline(&client, &core, Duration::from_secs(3)).await
                         {
@@ -408,10 +409,29 @@ pub fn spawn_otlp_exporter(
                         }
                         break;
                     }
+                    let interval_ms = core.config().obs.otlp_flush_interval_ms.clamp(500, 300_000);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {
+                            if let Err(e) = flush_once(&client, &core).await {
+                                eprintln!("warning: OTLP export failed: {e}");
+                            }
+                        }
+                        res = rx.changed() => {
+                            if res.is_err() || *rx.borrow() {
+                                if let Err(e) =
+                                    flush_all_with_deadline(&client, &core, Duration::from_secs(3))
+                                        .await
+                                {
+                                    eprintln!("warning: OTLP shutdown flush incomplete: {e}");
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-        }
-    })
+        },
+    )
 }
 
 #[cfg(test)]

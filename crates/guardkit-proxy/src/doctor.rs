@@ -157,14 +157,28 @@ pub fn run_checks(cfg: &Config, input: &DoctorInput<'_>) -> Vec<DoctorCheck> {
         }
     }
 
+    let is_public_listen = input
+        .listen
+        .parse::<SocketAddr>()
+        .map(|a| !a.ip().is_loopback())
+        .unwrap_or(true);
+
     // 3) Proxy header trust vs trusted_proxy_cidrs (XFF spoofing defense)
     if input.trust_proxy {
         if cfg.proxy.trusted_proxy_cidrs.is_empty() {
-            out.push(DoctorCheck {
-                level: CheckLevel::Warn,
-                code: "unscoped_trust_proxy",
-                message: "--trust-proxy is enabled without proxy.trusted_proxy_cidrs; any direct client can spoof X-Forwarded-For / X-Real-IP".into(),
-            });
+            if is_public_listen {
+                out.push(DoctorCheck {
+                    level: CheckLevel::Fail,
+                    code: "unscoped_trust_proxy",
+                    message: "--trust-proxy is enabled on non-loopback listener without proxy.trusted_proxy_cidrs; any direct client can spoof X-Forwarded-For / X-Real-IP".into(),
+                });
+            } else {
+                out.push(DoctorCheck {
+                    level: CheckLevel::Warn,
+                    code: "unscoped_trust_proxy",
+                    message: "--trust-proxy is enabled on loopback without proxy.trusted_proxy_cidrs; set proxy.trusted_proxy_cidrs (e.g. [\"127.0.0.1/32\", \"::1/128\"]) to harden".into(),
+                });
+            }
         } else {
             out.push(DoctorCheck {
                 level: CheckLevel::Pass,
@@ -184,11 +198,6 @@ pub fn run_checks(cfg: &Config, input: &DoctorInput<'_>) -> Vec<DoctorCheck> {
     }
 
     // 4) TLS / JA4 listener posture
-    let is_public_listen = input
-        .listen
-        .parse::<SocketAddr>()
-        .map(|a| !a.ip().is_loopback())
-        .unwrap_or(true);
     match (input.tls_cert, input.tls_key) {
         (Some(c), Some(k)) => {
             if !Path::new(c).is_file() || !Path::new(k).is_file() {
@@ -384,6 +393,79 @@ fn is_running_as_root_unix() -> bool {
     false
 }
 
+pub struct StartupGuardInput<'a> {
+    pub listen_addr: SocketAddr,
+    pub admin_addr: Option<SocketAddr>,
+    pub admin_token_set: bool,
+    pub trust_proxy: bool,
+    pub allow_insecure_defaults: bool,
+    pub strict_secrets: bool,
+    pub strict_env: bool,
+    pub config: &'a Config,
+}
+
+/// Enforces fail-closed startup invariants for non-loopback binds.
+/// Returns `Ok(warnings)` if startup may proceed, or `Err(fatal_message)` to refuse startup.
+pub fn validate_startup_guards(input: &StartupGuardInput<'_>) -> Result<Vec<String>, String> {
+    let bypass_allowed =
+        input.allow_insecure_defaults && !input.strict_secrets && !input.strict_env;
+    let mut warnings = Vec::new();
+
+    // A) Built-in default cryptographic secrets on non-loopback proxy listener
+    if !input.listen_addr.ip().is_loopback() {
+        let default_secrets = input.config.default_secret_warnings();
+        if !default_secrets.is_empty() {
+            let joined = default_secrets.join(", ");
+            if bypass_allowed {
+                warnings.push(format!(
+                    "SECURITY WARNING: binding non-loopback address {} with built-in default secrets: {joined} (--allow-insecure-defaults set)",
+                    input.listen_addr
+                ));
+            } else {
+                return Err(format!(
+                    "refusing to bind non-loopback address {} with built-in default secrets: {joined}\n  generate a config with fresh secrets via `guardkit init --preset anti-scraper --output guard.json`, or pass --allow-insecure-defaults for local lab use only",
+                    input.listen_addr
+                ));
+            }
+        }
+    }
+
+    // B) Unauthenticated non-loopback admin listener (checked even when --listen is loopback)
+    if let Some(admin_addr) = input.admin_addr {
+        if !admin_addr.ip().is_loopback() && !input.admin_token_set {
+            if bypass_allowed {
+                warnings.push(format!(
+                    "SECURITY WARNING: binding non-loopback admin address {admin_addr} without --admin-token / GUARDKIT_ADMIN_TOKEN (--allow-insecure-defaults set)"
+                ));
+            } else {
+                return Err(format!(
+                    "refusing to bind non-loopback admin address {admin_addr} without --admin-token / GUARDKIT_ADMIN_TOKEN\n  bind admin to 127.0.0.1:9090, set --admin-token / GUARDKIT_ADMIN_TOKEN, or pass --allow-insecure-defaults for local lab use only"
+                ));
+            }
+        }
+    }
+
+    // C) Unscoped --trust-proxy on non-loopback listener (XFF / X-Real-IP spoofing)
+    if !input.listen_addr.ip().is_loopback()
+        && input.trust_proxy
+        && input.config.proxy.trusted_proxy_cidrs.is_empty()
+    {
+        if bypass_allowed {
+            warnings.push(format!(
+                "SECURITY WARNING: --trust-proxy is enabled on non-loopback {} with empty proxy.trusted_proxy_cidrs; any peer can spoof X-Forwarded-For (--allow-insecure-defaults set)",
+                input.listen_addr
+            ));
+        } else {
+            return Err(format!(
+                "refusing to start with --trust-proxy on non-loopback address {} and empty proxy.trusted_proxy_cidrs (any peer could spoof X-Forwarded-For / X-Real-IP)\n  set proxy.trusted_proxy_cidrs in --config (e.g. [\"127.0.0.1/32\", \"10.0.0.0/8\"]), omit --trust-proxy, or pass --allow-insecure-defaults for local lab use only",
+                input.listen_addr
+            ));
+        }
+    }
+
+    Ok(warnings)
+}
+
 pub fn has_failures(checks: &[DoctorCheck]) -> bool {
     checks.iter().any(|c| c.level == CheckLevel::Fail)
 }
@@ -421,8 +503,134 @@ mod tests {
         );
         assert!(checks.iter().any(|c| c.code == "default_secrets" && c.level == CheckLevel::Fail));
         assert!(checks.iter().any(|c| c.code == "public_unauth_admin" && c.level == CheckLevel::Fail));
-        assert!(checks.iter().any(|c| c.code == "unscoped_trust_proxy" && c.level == CheckLevel::Warn));
+        assert!(checks.iter().any(|c| c.code == "unscoped_trust_proxy" && c.level == CheckLevel::Fail));
         assert!(has_failures(&checks));
+
+        // On loopback, unscoped --trust-proxy remains a Warn (not Fail) for local reverse-proxy setups.
+        let loopback_checks = run_checks(
+            &cfg,
+            &DoctorInput {
+                listen: "127.0.0.1:8080",
+                upstream: "http://127.0.0.1:3000",
+                config_path: None,
+                tls_cert: None,
+                tls_key: None,
+                admin_listen: None,
+                admin_token_set: false,
+                trust_proxy: true,
+            },
+        );
+        assert!(loopback_checks
+            .iter()
+            .any(|c| c.code == "unscoped_trust_proxy" && c.level == CheckLevel::Warn));
+    }
+
+    #[test]
+    fn startup_guards_refuse_public_unauth_admin_and_unscoped_trust_proxy() {
+        let preset_json = Config::preset_json("anti-scraper").unwrap();
+        let cfg: Config = serde_json::from_str(&preset_json).unwrap();
+        assert!(cfg.default_secret_warnings().is_empty());
+        assert!(cfg.proxy.trusted_proxy_cidrs.is_empty());
+
+        let loopback: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let public: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let public_admin: SocketAddr = "0.0.0.0:9090".parse().unwrap();
+
+        // Loopback --listen + non-loopback --admin-listen without token -> refuse
+        let err = validate_startup_guards(&StartupGuardInput {
+            listen_addr: loopback,
+            admin_addr: Some(public_admin),
+            admin_token_set: false,
+            trust_proxy: false,
+            allow_insecure_defaults: false,
+            strict_secrets: false,
+            strict_env: false,
+            config: &cfg,
+        })
+        .unwrap_err();
+        assert!(err.contains("refusing to bind non-loopback admin address"));
+
+        // Non-loopback --admin-listen WITH token -> allow
+        assert!(validate_startup_guards(&StartupGuardInput {
+            listen_addr: loopback,
+            admin_addr: Some(public_admin),
+            admin_token_set: true,
+            trust_proxy: false,
+            allow_insecure_defaults: false,
+            strict_secrets: false,
+            strict_env: false,
+            config: &cfg,
+        })
+        .unwrap()
+        .is_empty());
+
+        // Non-loopback --listen + --trust-proxy + empty CIDRs (even with custom secrets) -> refuse
+        let err = validate_startup_guards(&StartupGuardInput {
+            listen_addr: public,
+            admin_addr: None,
+            admin_token_set: false,
+            trust_proxy: true,
+            allow_insecure_defaults: false,
+            strict_secrets: false,
+            strict_env: false,
+            config: &cfg,
+        })
+        .unwrap_err();
+        assert!(err.contains("refusing to start with --trust-proxy on non-loopback address"));
+
+        // Non-loopback --listen + --trust-proxy + scoped CIDRs -> allow
+        let mut scoped_cfg = cfg.clone();
+        scoped_cfg.proxy.trusted_proxy_cidrs = vec!["10.0.0.0/8".into()];
+        assert!(validate_startup_guards(&StartupGuardInput {
+            listen_addr: public,
+            admin_addr: Some(public_admin),
+            admin_token_set: true,
+            trust_proxy: true,
+            allow_insecure_defaults: false,
+            strict_secrets: false,
+            strict_env: false,
+            config: &scoped_cfg,
+        })
+        .unwrap()
+        .is_empty());
+
+        // --allow-insecure-defaults turns both into warnings (without strict flags)
+        let warnings = validate_startup_guards(&StartupGuardInput {
+            listen_addr: public,
+            admin_addr: Some(public_admin),
+            admin_token_set: false,
+            trust_proxy: true,
+            allow_insecure_defaults: true,
+            strict_secrets: false,
+            strict_env: false,
+            config: &cfg,
+        })
+        .unwrap();
+        assert_eq!(warnings.len(), 2);
+
+        // --strict / --strict-secrets override --allow-insecure-defaults
+        assert!(validate_startup_guards(&StartupGuardInput {
+            listen_addr: public,
+            admin_addr: Some(public_admin),
+            admin_token_set: false,
+            trust_proxy: true,
+            allow_insecure_defaults: true,
+            strict_secrets: true,
+            strict_env: false,
+            config: &cfg,
+        })
+        .is_err());
+        assert!(validate_startup_guards(&StartupGuardInput {
+            listen_addr: public,
+            admin_addr: Some(public_admin),
+            admin_token_set: false,
+            trust_proxy: true,
+            allow_insecure_defaults: true,
+            strict_secrets: false,
+            strict_env: true,
+            config: &cfg,
+        })
+        .is_err());
     }
 
     #[test]

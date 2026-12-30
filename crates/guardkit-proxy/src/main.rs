@@ -40,7 +40,8 @@ fn usage_text() -> &'static str {
      \x20 --shadow                    Observe-only mode: score, log, and trace without blocking/challenging/trapping\n\
      \x20 --trust-proxy               Trust X-Real-IP / X-Forwarded-For headers for client IP\n\
      \x20 --strict-secrets            Refuse to start on non-loopback interfaces with default crypto secrets (or env GUARDKIT_STRICT_SECRETS=1)\n\
-     \x20 --strict                    Fail-closed production preflight (implies --strict-secrets + blocks root, world-readable keys/config, public unauth admin; or env GUARDKIT_STRICT=1)\n\
+     \x20 --allow-insecure-defaults   Lab-only override: downgrade non-loopback default-secret, unauth-admin, and unscoped trust-proxy refusals to warnings (ignored under --strict/--strict-secrets)\n\
+     \x20 --strict                    Fail-closed production preflight (implies --strict-secrets + blocks root, world-readable keys/config, public unauth admin, unscoped trust-proxy; or env GUARDKIT_STRICT=1)\n\
      \x20 --decode-watermark TEXT     Decode zero-width watermarks & canary IDs from leaked text\n\
      \x20 --decode-watermark-file F   Read leaked text from file F and decode watermarks/canaries\n\
      \x20 --keygen                    Generate a fresh Ed25519 keypair (JSON) for agent mandates\n\
@@ -717,12 +718,30 @@ fn main() {
         }
     }
 
+    // Normalize empty/whitespace admin tokens so `--admin-token ""` cannot bypass auth guards.
+    let admin_token = admin_token.and_then(|s| {
+        let t = s.trim().to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    });
+
     let addr: std::net::SocketAddr = listen.parse().unwrap_or_else(|e| {
         eprintln!("error: invalid --listen address '{listen}': {e}");
         std::process::exit(2);
     });
 
-    if !addr.ip().is_loopback() || strict_env {
+    let admin_addr: Option<std::net::SocketAddr> = admin_listen.as_deref().map(|admin_str| {
+        admin_str.parse().unwrap_or_else(|e| {
+            eprintln!("error: invalid --admin-listen address '{admin_str}': {e}");
+            std::process::exit(2);
+        })
+    });
+
+    let has_public_admin = admin_addr.is_some_and(|a| !a.ip().is_loopback());
+    if !addr.ip().is_loopback() || has_public_admin || strict_env {
         let checks = guardkit_proxy::doctor::run_checks(
             &core.config(),
             &guardkit_proxy::doctor::DoctorInput {
@@ -741,55 +760,32 @@ fn main() {
             eprintln!("error: --strict preflight failed; resolve [FAIL] findings above before starting");
             std::process::exit(2);
         }
-        if !addr.ip().is_loopback() {
-            let default_secrets = core.config().default_secret_warnings();
-            if !default_secrets.is_empty() {
-                let joined = default_secrets.join(", ");
-                if allow_insecure_defaults && !strict_secrets && !strict_env {
-                    eprintln!(
-                        "SECURITY WARNING: binding non-loopback address {addr} with built-in default secrets: {joined} (--allow-insecure-defaults set)"
-                    );
-                } else {
-                    eprintln!(
-                        "error: refusing to bind non-loopback address {addr} with built-in default secrets: {joined}\n  generate a config with fresh secrets via `guardkit init --preset anti-scraper --output guard.json`, or pass --allow-insecure-defaults for local lab use only"
-                    );
-                    std::process::exit(2);
-                }
+    }
+
+    match guardkit_proxy::doctor::validate_startup_guards(
+        &guardkit_proxy::doctor::StartupGuardInput {
+            listen_addr: addr,
+            admin_addr,
+            admin_token_set: admin_token.is_some(),
+            trust_proxy,
+            allow_insecure_defaults,
+            strict_secrets,
+            strict_env,
+            config: &core.config(),
+        },
+    ) {
+        Ok(warnings) => {
+            for w in warnings {
+                eprintln!("{w}");
             }
-            if trust_proxy && core.config().proxy.trusted_proxy_cidrs.is_empty() {
-                eprintln!(
-                    "SECURITY WARNING: --trust-proxy is enabled on non-loopback {addr} with empty proxy.trusted_proxy_cidrs; any peer can spoof X-Forwarded-For (set proxy.trusted_proxy_cidrs in --config)"
-                );
-            }
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
         }
     }
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-
-    if let Some(ref path_str) = state_file {
-        let save_core = core.clone();
-        let save_path = path_str.clone();
-        rt.spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-            interval.tick().await;
-            let mut ticks_since_full = 0u64;
-            let mut last_billing_rev = save_core.billing_dirty_rev();
-            loop {
-                interval.tick().await;
-                ticks_since_full += 1;
-                let cur_billing_rev = save_core.billing_dirty_rev();
-                let billing_changed = cur_billing_rev != last_billing_rev;
-                if billing_changed || ticks_since_full >= 30 {
-                    if let Err(e) = save_core.save_state_file(std::path::Path::new(&save_path)) {
-                        eprintln!("warning: failed to save state file '{save_path}': {e}");
-                    } else {
-                        last_billing_rev = cur_billing_rev;
-                        ticks_since_full = 0;
-                    }
-                }
-            }
-        });
-    }
 
     #[cfg(feature = "tls")]
     let shared_tls_acceptor: Option<std::sync::Arc<std::sync::RwLock<tokio_rustls::TlsAcceptor>>> =
@@ -804,11 +800,7 @@ fn main() {
             _ => None,
         };
 
-    if let Some(admin_str) = admin_listen {
-        let admin_addr: std::net::SocketAddr = admin_str.parse().unwrap_or_else(|e| {
-            eprintln!("error: invalid --admin-listen address '{admin_str}': {e}");
-            std::process::exit(2);
-        });
+    if let Some(admin_addr) = admin_addr {
         let admin_core = core.clone();
         let auth_enabled = admin_token.is_some();
         let admin_opts = proxy::AdminOptions {
@@ -851,6 +843,52 @@ fn main() {
     let server_res: Result<(), String> = rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (bg_shutdown_tx, bg_shutdown_rx) = tokio::sync::watch::channel(false);
+
+        // Supervised periodic state-file flusher (exits cleanly on shutdown)
+        let state_flush_handle = state_file.clone().map(|save_path| {
+            let save_core = core.clone();
+            guardkit_proxy::supervisor::spawn_supervised(
+                "state_flusher",
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(30),
+                bg_shutdown_rx.clone(),
+                move |mut rx| {
+                    let save_core = save_core.clone();
+                    let save_path = save_path.clone();
+                    async move {
+                        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                        interval.tick().await;
+                        let mut ticks_since_full = 0u64;
+                        let mut last_billing_rev = save_core.billing_dirty_rev();
+                        loop {
+                            if *rx.borrow_and_update() {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = interval.tick() => {
+                                    ticks_since_full += 1;
+                                    let cur_billing_rev = save_core.billing_dirty_rev();
+                                    let billing_changed = cur_billing_rev != last_billing_rev;
+                                    if billing_changed || ticks_since_full >= 30 {
+                                        if let Err(e) = save_core.save_state_file(std::path::Path::new(&save_path)) {
+                                            eprintln!("warning: failed to save state file '{save_path}': {e}");
+                                        } else {
+                                            last_billing_rev = cur_billing_rev;
+                                            ticks_since_full = 0;
+                                        }
+                                    }
+                                }
+                                res = rx.changed() => {
+                                    if res.is_err() || *rx.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        });
 
         // Optional Redis / Valkey state sync backend
         let redis_handle = if let Some(ref rurl) = core.config().store.redis_url {
@@ -961,6 +999,9 @@ fn main() {
         }
         if let Some(h) = redis_handle {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(3), h).await;
+        }
+        if let Some(h) = state_flush_handle {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
         }
         if let Some(ref path_str) = shutdown_state {
             if let Err(e) = shutdown_core.save_state_file(std::path::Path::new(path_str)) {

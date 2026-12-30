@@ -503,33 +503,49 @@ pub async fn sync_once(
     Ok(merged)
 }
 
-/// Spawn the background Redis/Valkey state synchronization task with final flush on shutdown.
+/// Spawn the background Redis/Valkey state synchronization task with final flush on shutdown
+/// and panic supervision.
 pub fn spawn_redis_sync(
     ep: RedisEndpoint,
     key: String,
     ttl_s: u64,
     interval_s: u64,
     core: GuardCore,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let period = Duration::from_secs(interval_s.clamp(2, 3600));
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(period) => {
-                    if let Err(e) = sync_once(&ep, &key, ttl_s, &core).await {
-                        eprintln!("warning: redis state sync failed: {e}");
-                    }
-                }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+    crate::supervisor::spawn_supervised(
+        "redis_sync",
+        Duration::from_secs(1),
+        Duration::from_secs(30),
+        shutdown_rx,
+        move |mut rx| {
+            let ep = ep.clone();
+            let key = key.clone();
+            let core = core.clone();
+            async move {
+                let period = Duration::from_secs(interval_s.clamp(2, 3600));
+                loop {
+                    if *rx.borrow_and_update() {
                         let _ = sync_once(&ep, &key, ttl_s, &core).await;
                         break;
                     }
+                    tokio::select! {
+                        _ = tokio::time::sleep(period) => {
+                            if let Err(e) = sync_once(&ep, &key, ttl_s, &core).await {
+                                eprintln!("warning: redis state sync failed: {e}");
+                            }
+                        }
+                        res = rx.changed() => {
+                            if res.is_err() || *rx.borrow() {
+                                let _ = sync_once(&ep, &key, ttl_s, &core).await;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-        }
-    })
+        },
+    )
 }
 
 #[cfg(test)]
