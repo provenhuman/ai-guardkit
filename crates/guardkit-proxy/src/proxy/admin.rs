@@ -163,15 +163,10 @@ async fn handle_admin(
             .unwrap(),
         ("GET", "/readyz") => {
             let snap = core.stats_snapshot();
-            if let Some((err, backup)) = core.state_degraded_info() {
+            if core.is_state_degraded() {
                 let body = serde_json::json!({
                     "status": "degraded",
                     "state_degraded": true,
-                    "state_load_error": err,
-                    "state_corrupt_backup": backup,
-                    "active_sessions": snap.active_sessions,
-                    "audit_rows": snap.audit_rows,
-                    "requests_total": snap.requests_total,
                 })
                 .to_string();
                 Response::builder()
@@ -417,14 +412,65 @@ async fn handle_admin(
             match serde_json::from_slice::<guardkit_core::StateSnapshot>(&bytes) {
                 Ok(snap) => {
                     let merged = core.import_state(snap);
-                    core.clear_state_degraded();
-                    let payload = serde_json::json!({ "merged_sessions": merged, "state_degraded": false });
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .header(header::CACHE_CONTROL, "no-store")
-                        .body(full_body(payload.to_string()))
-                        .unwrap()
+                    if core.has_state_file() {
+                        match core.flush_state_if_configured() {
+                            Ok(_) => {
+                                if let Err(e) = core.clear_state_degraded_marker_if_configured() {
+                                    let payload = serde_json::json!({
+                                        "merged_sessions": merged,
+                                        "persisted": true,
+                                        "state_degraded": core.is_state_degraded(),
+                                        "persist_error": format!("failed to clear degraded marker: {e}"),
+                                    });
+                                    return Response::builder()
+                                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .header(header::CACHE_CONTROL, "no-store")
+                                        .body(full_body(payload.to_string()))
+                                        .unwrap();
+                                }
+                                core.clear_state_degraded();
+                                let payload = serde_json::json!({
+                                    "merged_sessions": merged,
+                                    "persisted": true,
+                                    "state_degraded": false,
+                                });
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .header(header::CACHE_CONTROL, "no-store")
+                                    .body(full_body(payload.to_string()))
+                                    .unwrap()
+                            }
+                            Err(e) => {
+                                let payload = serde_json::json!({
+                                    "merged_sessions": merged,
+                                    "persisted": false,
+                                    "state_degraded": core.is_state_degraded(),
+                                    "persist_error": e.to_string(),
+                                });
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .header(header::CACHE_CONTROL, "no-store")
+                                    .body(full_body(payload.to_string()))
+                                    .unwrap()
+                            }
+                        }
+                    } else {
+                        core.clear_state_degraded();
+                        let payload = serde_json::json!({
+                            "merged_sessions": merged,
+                            "persisted": false,
+                            "state_degraded": false,
+                        });
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(full_body(payload.to_string()))
+                            .unwrap()
+                    }
                 }
                 Err(e) => plain_response(StatusCode::BAD_REQUEST, format!("Invalid snapshot: {e}")),
             }

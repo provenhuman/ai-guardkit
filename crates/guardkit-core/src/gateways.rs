@@ -783,6 +783,11 @@ impl GuardCore {
         top_ja4.truncate(20);
 
         let audit_rows = self.lock_mandates().rows.len();
+        let degraded_info = self.state_degraded_info();
+        let (state_load_error, state_corrupt_backup) = match degraded_info {
+            Some((err, backup)) => (Some(err), backup),
+            None => (None, None),
+        };
         StatsSnapshot {
             process_epoch: self.instance_id.clone(),
             process_started_at_s: self.started_at_s,
@@ -833,12 +838,16 @@ impl GuardCore {
             state_save_errors_total: g.stats.state_save_errors_total,
             state_last_saved_s: g.stats.state_last_saved_s,
             state_degraded: self.is_state_degraded(),
+            state_load_error,
+            state_corrupt_backup,
             delay_assigned_total: g.stats.delay_assigned_total,
             delay_applied_total: g.stats.delay_applied_total,
+            delay_completed_total: g.stats.delay_completed_total,
             delay_skipped_capacity_total: g.stats.delay_skipped_capacity_total,
             active_delay_slots: self
                 .active_delay_slots
                 .load(std::sync::atomic::Ordering::Relaxed),
+            mcp_pin_sync_conflicts_total: g.stats.mcp_pin_sync_conflicts_total,
             sessions_evicted_total,
             traces_dropped_otlp_total,
             otlp_metrics_export_errors_total: g.stats.otlp_metrics_export_errors_total,

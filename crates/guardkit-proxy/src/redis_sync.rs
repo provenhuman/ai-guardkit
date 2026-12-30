@@ -994,11 +994,39 @@ mod tests {
         node_a.mandates.lock().unwrap().mandates.get_mut("m-chaos-1").unwrap().used = 3;
         assert!(node_a.revoke_mandate("m-chaos-1"));
 
+        // Seed distinct local-wins MCP tool pins on Node A and Node B to prove conflicts stay local
+        // and increment mcp_pin_sync_conflicts_total.
+        node_a
+            .lock_mcp()
+            .tool_pins
+            .insert("search".into(), "pin-node-a".into());
+        node_b
+            .lock_mcp()
+            .tool_pins
+            .insert("search".into(), "pin-node-b".into());
+
         let lagging_b_snap = node_b.export_state();
         sync_once(&ep, "guardkit:chaos", 3600, &node_a).await.unwrap();
-        // Node B pushes its stale snapshot directly to Redis; Node A syncs and must NOT lose revocation,
-        // decrease mandate usage, or resurrect the spent credit balance.
-        let _ = lagging_b_snap;
+
+        // Inject Node B's stale pre-revocation snapshot directly into mock Redis so Node A actually
+        // syncs against a lagging snapshot and must NOT lose revocation, decrease mandate usage,
+        // resurrect the spent credit balance, or overwrite its local MCP tool pin.
+        let stale_bytes = serde_json::to_vec(&lagging_b_snap).unwrap();
+        kv.lock()
+            .unwrap()
+            .insert("guardkit:chaos".to_string(), stale_bytes);
+        sync_once(&ep, "guardkit:chaos", 3600, &node_a).await.unwrap();
+        assert_eq!(
+            node_a.lock_mcp().tool_pins.get("search").map(String::as_str),
+            Some("pin-node-a"),
+            "MCP tool pin conflict must retain local pin"
+        );
+        assert!(
+            node_a.stats_snapshot().mcp_pin_sync_conflicts_total >= 1,
+            "MCP tool pin conflict must increment mcp_pin_sync_conflicts_total"
+        );
+
+        // Also exercise live Node B adding credits before syncing with Node A.
         node_b.lock_paywall().add_credits("acct-chaos", 5);
         sync_once(&ep, "guardkit:chaos", 3600, &node_b).await.unwrap();
         sync_once(&ep, "guardkit:chaos", 3600, &node_a).await.unwrap();

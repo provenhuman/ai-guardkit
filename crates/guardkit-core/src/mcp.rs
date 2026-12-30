@@ -197,7 +197,7 @@ pub struct McpCatalogSnapshot {
 }
 
 /// Managed lifecycle state for one MCP catalog scope (`route + access_profile + protocol_version`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpCatalogRecord {
     pub scope_key: String,
     pub approved: Option<McpCatalogSnapshot>,

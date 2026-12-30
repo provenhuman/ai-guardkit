@@ -8,7 +8,7 @@ use guardkit_proxy::proxy;
 fn usage_text() -> &'static str {
     "Usage: guardkit [--listen ADDR] [--upstream URL] [--config PATH]\n\
      \x20               [--tls-cert PEM --tls-key PEM] [--upstream-ca PEM]\n\
-     \x20               [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH] [--audit-file PATH]\n\
+     \x20               [--admin-listen ADDR] [--admin-token TOKEN] [--state-file PATH] [--require-state-file] [--audit-file PATH]\n\
      \x20               [--redis-url URL] [--otlp-endpoint URL]\n\
      \x20               [--log-json] [--shadow] [--trust-proxy] [--strict] [--allow-insecure-defaults]\n\
      \x20      guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway|llm-gateway> [--output PATH]\n\
@@ -32,7 +32,8 @@ fn usage_text() -> &'static str {
      \x20 --tls-key PATH              TLS private key PEM (requires --tls-cert)\n\
      \x20 --admin-listen ADDR         Internal admin/observability address (/healthz, /readyz, /stats, /metrics, /traces, /audit, /decode, /state, /sync, /reload, /mandates, /web-bot-auth/keys, /paywall/*, /mcp/pins)\n\
      \x20 --admin-token TOKEN         Require Bearer / X-Admin-Token on admin endpoints (or env GUARDKIT_ADMIN_TOKEN)\n\
-     \x20 --state-file PATH           Persist sessions, credits, mandate usage & MCP pins across restarts (flushed every 30s & on shutdown)\n\
+     \x20 --state-file PATH           Persist sessions, credits, mandate usage & MCP pins across restarts (flushed when dirty/30s & on shutdown)\n\
+     \x20 --require-state-file        Refuse startup if --state-file is missing (prevents silent cold-start after wiped storage)\n\
      \x20 --audit-file PATH           Append-only Ed25519 hash-chained NDJSON audit log written asynchronously off the hot path\n\
      \x20 --redis-url URL             Redis / Valkey state sync backend (redis://[user:pass@]host[:port][/db] or env GUARDKIT_REDIS_URL)\n\
      \x20 --otlp-endpoint URL         OpenTelemetry OTLP/HTTP base URL for traces & metrics (e.g. http://127.0.0.1:4318 or env GUARDKIT_OTLP_ENDPOINT)\n\
@@ -412,6 +413,7 @@ fn main() {
     let mut strict_env = std::env::var("GUARDKIT_STRICT")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let mut require_state_file = false;
     let mut decode_text: Option<String> = None;
     let mut decode_file: Option<String> = None;
     let mut keygen = false;
@@ -477,6 +479,7 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--require-state-file" => require_state_file = true,
             "--audit-file" => {
                 audit_file = Some(it.next().unwrap_or_else(|| {
                     eprintln!("error: --audit-file requires a path");
@@ -722,7 +725,7 @@ fn main() {
     if let Some(ref path_str) = state_file {
         let p = std::path::Path::new(path_str);
         core.set_state_file(Some(p.to_path_buf()));
-        match core.load_or_quarantine_state_file(p, strict_env) {
+        match core.load_or_quarantine_state_file_with_options(p, strict_env, require_state_file) {
             Ok(guardkit_core::StateLoadOutcome::Fresh) => {}
             Ok(guardkit_core::StateLoadOutcome::Loaded(n)) => {
                 eprintln!("loaded {n} persisted sessions from {path_str}");

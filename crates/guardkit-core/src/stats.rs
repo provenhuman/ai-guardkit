@@ -52,7 +52,9 @@ pub struct Stats {
     pub otlp_metrics_export_errors_total: u64,
     pub delay_assigned_total: u64,
     pub delay_applied_total: u64,
+    pub delay_completed_total: u64,
     pub delay_skipped_capacity_total: u64,
+    pub mcp_pin_sync_conflicts_total: u64,
     pub stage_core_decisions: HashMap<String, u64>,
     pub stage_policy_actions: HashMap<String, u64>,
     pub stage_enforced_actions: HashMap<String, u64>,
@@ -113,10 +115,14 @@ pub struct StatsSnapshot {
     pub state_save_errors_total: u64,
     pub state_last_saved_s: u64,
     pub state_degraded: bool,
+    pub state_load_error: Option<String>,
+    pub state_corrupt_backup: Option<String>,
     pub delay_assigned_total: u64,
     pub delay_applied_total: u64,
+    pub delay_completed_total: u64,
     pub delay_skipped_capacity_total: u64,
     pub active_delay_slots: usize,
+    pub mcp_pin_sync_conflicts_total: u64,
     pub sessions_evicted_total: u64,
     pub traces_dropped_otlp_total: u64,
     pub otlp_metrics_export_errors_total: u64,
@@ -411,13 +417,24 @@ impl StatsSnapshot {
 
         let _ = writeln!(
             out,
-            "# HELP guardkit_delay_applied_total Total tarpit/labyrinth delays actually applied using a delay slot."
+            "# HELP guardkit_delay_applied_total Total tarpit/labyrinth delays started using an acquired delay slot."
         );
         let _ = writeln!(out, "# TYPE guardkit_delay_applied_total counter");
         let _ = writeln!(
             out,
             "guardkit_delay_applied_total {}",
             self.delay_applied_total
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_delay_completed_total Total tarpit/labyrinth delays that completed sleeping."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_delay_completed_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_delay_completed_total {}",
+            self.delay_completed_total
         );
 
         let _ = writeln!(
@@ -437,6 +454,17 @@ impl StatsSnapshot {
         );
         let _ = writeln!(out, "# TYPE guardkit_active_delay_slots gauge");
         let _ = writeln!(out, "guardkit_active_delay_slots {}", self.active_delay_slots);
+
+        let _ = writeln!(
+            out,
+            "# HELP guardkit_mcp_pin_sync_conflicts_total Conflicting MCP tool pin or catalog entries observed during state sync (local entry retained)."
+        );
+        let _ = writeln!(out, "# TYPE guardkit_mcp_pin_sync_conflicts_total counter");
+        let _ = writeln!(
+            out,
+            "guardkit_mcp_pin_sync_conflicts_total {}",
+            self.mcp_pin_sync_conflicts_total
+        );
 
         let _ = writeln!(
             out,

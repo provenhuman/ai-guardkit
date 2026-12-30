@@ -256,7 +256,7 @@ def evaluate_exported_f32(
     weights: list[float],
     bias: float,
     threshold: float,
-    actions: list[str | None] | None = None,
+    actions: list[str | dict | None] | None = None,
 ) -> dict:
     """Evaluate exact exported f32 weights with `p >= threshold` semantics."""
     qw, qb = quantize_exported_f32(weights, bias)
@@ -269,12 +269,61 @@ def evaluate_exported_f32(
     fpr = (fp / benign_total) if benign_total > 0 else None
     tpr = (tp / bot_total) if bot_total > 0 else None
 
-    benign_final_enforced_pct = None
+    if bot_total == 0:
+        holdout_status = "missing_bot_class"
+    elif tp == 0:
+        holdout_status = "no_detections"
+    else:
+        holdout_status = "ok"
+
+    benign_enforced = 0
+    benign_observed_enforced_action = 0
+    benign_observed_legacy_action = 0
+    benign_unknown = 0
     if actions is not None and benign_total > 0:
-        enforced_benign = sum(
-            1 for a, y in zip(actions, ys) if y == 0 and (a or "") in ENFORCED_ACTIONS
+        for a, y in zip(actions, ys):
+            if y != 0:
+                continue
+            if isinstance(a, dict):
+                ea = a.get("enforced_action")
+                la = a.get("action")
+                if isinstance(ea, str) and ea != "":
+                    benign_observed_enforced_action += 1
+                    if ea in ENFORCED_ACTIONS:
+                        benign_enforced += 1
+                elif isinstance(la, str) and la != "":
+                    benign_observed_legacy_action += 1
+                    if la in ENFORCED_ACTIONS:
+                        benign_enforced += 1
+                else:
+                    benign_unknown += 1
+            elif isinstance(a, str) and a != "":
+                benign_observed_legacy_action += 1
+                if a in ENFORCED_ACTIONS:
+                    benign_enforced += 1
+            else:
+                benign_unknown += 1
+
+    benign_observed = benign_observed_enforced_action + benign_observed_legacy_action
+    if actions is not None and benign_total > 0:
+        enforced_pct = (
+            round((benign_enforced / benign_total) * 100.0, 2)
+            if benign_unknown == 0
+            else None
         )
-        benign_final_enforced_pct = round((enforced_benign / benign_total) * 100.0, 2)
+        enforced_observed_pct = (
+            round((benign_enforced / benign_observed) * 100.0, 2)
+            if benign_observed > 0
+            else None
+        )
+        enforced_interval_pct = [
+            round((benign_enforced / benign_total) * 100.0, 2),
+            round(((benign_enforced + benign_unknown) / benign_total) * 100.0, 2),
+        ]
+    else:
+        enforced_pct = None
+        enforced_observed_pct = None
+        enforced_interval_pct = None
 
     return {
         "threshold": round(float(threshold), 4),
@@ -286,7 +335,35 @@ def evaluate_exported_f32(
         "tp": tp,
         "benign_samples": benign_total,
         "bot_samples": bot_total,
-        "benign_existing_enforced_pct": benign_final_enforced_pct,
+        "holdout_status": holdout_status,
+        "usable_for_detection": holdout_status == "ok",
+        "benign_existing_enforced": benign_enforced if actions is not None else None,
+        "benign_existing_observed": benign_observed if actions is not None else None,
+        "benign_existing_unknown": benign_unknown if actions is not None else None,
+        "benign_existing_observed_enforced_action": (
+            benign_observed_enforced_action if actions is not None else None
+        ),
+        "benign_existing_observed_legacy_action": (
+            benign_observed_legacy_action if actions is not None else None
+        ),
+        "benign_existing_enforced_pct": enforced_pct,
+        "benign_existing_enforced_observed_pct": enforced_observed_pct,
+        "benign_existing_enforced_interval_pct": enforced_interval_pct,
+        "enforced_measures": {
+            "total": benign_total if actions is not None else None,
+            "observed": benign_observed if actions is not None else None,
+            "unknown": benign_unknown if actions is not None else None,
+            "observed_enforced_action": (
+                benign_observed_enforced_action if actions is not None else None
+            ),
+            "observed_legacy_action": (
+                benign_observed_legacy_action if actions is not None else None
+            ),
+            "enforced": benign_enforced if actions is not None else None,
+            "enforced_pct": enforced_pct,
+            "enforced_observed_pct": enforced_observed_pct,
+            "enforced_interval_pct": enforced_interval_pct,
+        },
     }
 
 
@@ -369,10 +446,10 @@ def load_labeled_ndjson(
 
 def load_labeled_ndjson_with_actions(
     path: Path, min_observed: int = 3
-) -> tuple[list[list[float]], list[int], list[str | None], int]:
+) -> tuple[list[list[float]], list[int], list[dict[str, str | None]], int]:
     xs: list[list[float]] = []
     ys: list[int] = []
-    actions: list[str | None] = []
+    actions: list[dict[str, str | None]] = []
     skipped_sparse = 0
     for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         s = line.strip()
@@ -391,19 +468,23 @@ def load_labeled_ndjson_with_actions(
             continue
         xs.append(vec)
         ys.append(lbl)
-        act = row.get("action")
-        actions.append(str(act) if isinstance(act, str) else None)
+        enforced_act = row.get("enforced_action")
+        legacy_act = row.get("action")
+        actions.append({
+            "enforced_action": str(enforced_act) if isinstance(enforced_act, str) else None,
+            "action": str(legacy_act) if isinstance(legacy_act, str) else None,
+        })
     return xs, ys, actions, skipped_sparse
 
 
 def _temporal_split(
     xs: list[list[float]],
     ys: list[int],
-    actions: list[str | None],
+    actions: list[dict[str, str | None]],
     holdout_frac: float,
 ) -> tuple[
     list[list[float]], list[int],
-    list[list[float]], list[int], list[str | None],
+    list[list[float]], list[int], list[dict[str, str | None]],
 ]:
     """Chronological split preserving time order within each class (no shuffling)."""
     if holdout_frac <= 0.0 or holdout_frac >= 0.8:
@@ -447,11 +528,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output path for machine-readable candidate summary JSON (threshold, min_observed_features, model_sha256, metrics)",
     )
     ap.add_argument("--max-fpr", type=float, default=0.01, help="Maximum allowed benign FPR (default: 0.01)")
+    ap.add_argument(
+        "--min-tpr",
+        type=float,
+        default=None,
+        help="Optional minimum holdout ML TPR gate in [0.0, 1.0]; exits 4 when holdout TPR falls below it",
+    )
     ap.add_argument("--min-observed", type=int, default=3, help="Minimum observed features per training row")
     ap.add_argument("--holdout-frac", type=float, default=0.25, help="Chronological holdout fraction when --eval-logs is omitted (0 to disable)")
     ap.add_argument("--epochs", type=int, default=400)
     ap.add_argument("--l2", type=float, default=0.05)
     args = ap.parse_args(argv)
+
+    if args.min_tpr is not None and (not math.isfinite(args.min_tpr) or args.min_tpr < 0.0 or args.min_tpr > 1.0):
+        print("error: --min-tpr must be a finite number in [0.0, 1.0]", file=sys.stderr)
+        return 2
 
     try:
         xs, ys, actions, skipped = load_labeled_ndjson_with_actions(
@@ -518,6 +609,43 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 4
+        if args.min_tpr is not None:
+            if holdout_report["bot_samples"] == 0:
+                print(
+                    "error: holdout_missing_bot_class — --min-tpr requires >= 1 bot sample in holdout; refusing to export model.",
+                    file=sys.stderr,
+                )
+                return 4
+            exact_holdout_tpr = holdout_report["tp"] / holdout_report["bot_samples"]
+            if exact_holdout_tpr < args.min_tpr:
+                print(
+                    f"error: holdout_tpr_below_min — exported f32 model achieved exact holdout ML TPR="
+                    f"{holdout_report['tp']}/{holdout_report['bot_samples']} ({exact_holdout_tpr*100:.4f}%) < "
+                    f"min_tpr={args.min_tpr*100:.2f}%; refusing to export model.",
+                    file=sys.stderr,
+                )
+                return 4
+
+    if holdout_report is None:
+        holdout_status = None
+        usable_for_detection = None
+        export_status = "exported_no_holdout"
+        candidate_suitability = "unverified_no_holdout"
+    else:
+        holdout_status = holdout_report["holdout_status"]
+        usable_for_detection = holdout_report["usable_for_detection"]
+        if holdout_status == "ok":
+            export_status = "exported"
+            candidate_suitability = "candidate"
+        else:
+            export_status = "exported_with_warning"
+            candidate_suitability = holdout_status
+            print(
+                f"WARNING: holdout_status={holdout_status} (tp={holdout_report['tp']}, "
+                f"bot_samples={holdout_report['bot_samples']}); model exported as non-detection candidate "
+                "(pass --min-tpr to fail closed).",
+                file=sys.stderr,
+            )
 
     model_obj = {
         "kind": "logistic",
@@ -529,6 +657,12 @@ def main(argv: list[str] | None = None) -> int:
     model_sha256 = hashlib.sha256(model_bytes).hexdigest()
 
     if args.summary_out:
+        train_summary = dict(cal)
+        train_summary["skipped_sparse"] = skipped
+        holdout_summary = None
+        if holdout_report is not None:
+            holdout_summary = dict(holdout_report)
+            holdout_summary["skipped_sparse"] = ev_skipped
         summary_obj = {
             "schema": "guardkit.classifier_candidate.v1",
             "model_kind": "logistic",
@@ -537,14 +671,19 @@ def main(argv: list[str] | None = None) -> int:
             "recommended_threshold": cal["recommended_threshold"],
             "min_observed_features": args.min_observed,
             "max_fpr": args.max_fpr,
+            "min_tpr": args.min_tpr,
+            "export_status": export_status,
+            "holdout_status": holdout_status,
+            "usable_for_detection": usable_for_detection,
+            "candidate_suitability": candidate_suitability,
             "classifier_config_snippet": {
                 "enabled": True,
                 "model_path": str(args.out),
                 "threshold": cal["recommended_threshold"],
                 "min_observed_features": args.min_observed,
             },
-            "train": dict(cal),
-            "holdout": dict(holdout_report) if holdout_report is not None else None,
+            "train": train_summary,
+            "holdout": holdout_summary,
         }
         Path(args.summary_out).write_text(json.dumps(summary_obj, indent=2) + "\n", encoding="utf-8")
 
@@ -565,13 +704,19 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"  holdout samples: benign={holdout_report['benign_samples']}, bot={holdout_report['bot_samples']}, skipped_sparse={ev_skipped}"
         )
-        extra = (
-            f", benign_existing_enforced={holdout_report['benign_existing_enforced_pct']}%"
-            if holdout_report["benign_existing_enforced_pct"] is not None
-            else ""
-        )
+        if holdout_report["benign_existing_enforced_pct"] is not None:
+            extra = f", benign_existing_enforced={holdout_report['benign_existing_enforced_pct']}%"
+        elif holdout_report["benign_existing_enforced_interval_pct"] is not None:
+            lo, hi = holdout_report["benign_existing_enforced_interval_pct"]
+            extra = (
+                f", benign_existing_enforced=unknown "
+                f"(observed={holdout_report['benign_existing_observed']}/{holdout_report['benign_samples']}, "
+                f"unknown={holdout_report['benign_existing_unknown']}, interval=[{lo}%, {hi}%])"
+            )
+        else:
+            extra = ""
         print(
-            f"  holdout (exported f32, >=): ML TPR={holdout_report['ml_tpr_pct']}%, "
+            f"  holdout (exported f32, >=): status={holdout_status}, ML TPR={holdout_report['ml_tpr_pct']}%, "
             f"ML FPR={holdout_report['ml_fpr_pct']}%{extra}"
         )
     print("  learned feature weights:")

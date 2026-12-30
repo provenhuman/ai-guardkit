@@ -559,6 +559,10 @@ impl GuardCore {
         self.lock().stats.delay_applied_total += 1;
     }
 
+    pub fn record_delay_completed(&self) {
+        self.lock().stats.delay_completed_total += 1;
+    }
+
     pub fn record_delay_skipped_capacity(&self) {
         self.lock().stats.delay_skipped_capacity_total += 1;
     }
@@ -587,6 +591,33 @@ impl GuardCore {
     /// state to disk before returning HTTP 200.
     pub fn set_state_file(&self, path: Option<PathBuf>) {
         *self.state_file.write().unwrap_or_else(|e| e.into_inner()) = path;
+    }
+
+    /// Return the configured `--state-file` path, if any.
+    pub fn state_file_path(&self) -> Option<PathBuf> {
+        self.state_file
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Return `true` when `--state-file` persistence is configured.
+    pub fn has_state_file(&self) -> bool {
+        self.state_file_path().is_some()
+    }
+
+    /// Remove the persistent `<state>.degraded.json` marker if `--state-file` is configured.
+    pub fn clear_state_degraded_marker_if_configured(&self) -> std::io::Result<()> {
+        if let Some(p) = self.state_file_path() {
+            let marker = Self::state_degraded_marker_path(&p);
+            match std::fs::remove_file(marker) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(())
+        }
     }
 
     /// Monotonic counter bumped whenever prepaid paywall credit balances change.

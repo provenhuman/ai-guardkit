@@ -355,6 +355,145 @@ class TrainClassifierTests(unittest.TestCase):
             self.assertIsNotNone(summary["holdout"])
             self.assertEqual(summary["holdout"]["benign_samples"], 4)
             self.assertEqual(summary["holdout"]["bot_samples"], 4)
+            self.assertEqual(summary["holdout_status"], "ok")
+            self.assertTrue(summary["usable_for_detection"])
+            self.assertEqual(summary["export_status"], "exported")
+            self.assertEqual(summary["candidate_suitability"], "candidate")
+            self.assertEqual(summary["train"]["skipped_sparse"], 0)
+            self.assertEqual(summary["holdout"]["skipped_sparse"], 0)
+
+    def test_holdout_enforced_accounting_separates_unknown_enforced_action_and_legacy_action(self):
+        base_benign = {
+            "label": "benign",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_chrome",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        bot = {
+            "label": "bot",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_python",
+            "signals": ["ua_suspicious", "missing_accept_language", "no_sec_fetch", "ja4_mismatch"],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        # 4 benign rows:
+        # 1) missing both action and enforced_action -> unknown
+        # 2) action=block, enforced_action=none (shadow mode!) -> observed via enforced_action, NOT enforced
+        # 3) action=allow (legacy) -> observed via legacy action, NOT enforced
+        # 4) enforced_action=block -> observed via enforced_action, enforced
+        ev_rows = [
+            dict(base_benign),
+            {**base_benign, "action": "block", "enforced_action": "none"},
+            {**base_benign, "action": "allow"},
+            {**base_benign, "action": "block", "enforced_action": "block"},
+            bot,
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tr_p = Path(td) / "train.ndjson"
+            ev_p = Path(td) / "eval.ndjson"
+            out_p = Path(td) / "model.json"
+            sum_p = Path(td) / "summary.json"
+            tr_p.write_text("\n".join(json.dumps(r) for r in ([base_benign] * 10 + [bot] * 10)) + "\n", encoding="utf-8")
+            ev_p.write_text("\n".join(json.dumps(r) for r in ev_rows) + "\n", encoding="utf-8")
+
+            rc = tc.main([
+                "--logs", str(tr_p),
+                "--eval-logs", str(ev_p),
+                "--out", str(out_p),
+                "--summary-out", str(sum_p),
+                "--max-fpr", "0.01",
+            ])
+            self.assertEqual(rc, 0)
+            s = json.loads(sum_p.read_text(encoding="utf-8"))
+            h = s["holdout"]
+            self.assertIsNone(h["benign_existing_enforced_pct"])
+            self.assertEqual(h["benign_existing_enforced"], 1)
+            self.assertEqual(h["benign_existing_observed"], 3)
+            self.assertEqual(h["benign_existing_unknown"], 1)
+            self.assertEqual(h["benign_existing_observed_enforced_action"], 2)
+            self.assertEqual(h["benign_existing_observed_legacy_action"], 1)
+            self.assertEqual(h["benign_existing_enforced_observed_pct"], 33.33)
+            self.assertEqual(h["benign_existing_enforced_interval_pct"], [25.0, 50.0])
+            em = h["enforced_measures"]
+            self.assertEqual(em["total"], 4)
+            self.assertEqual(em["observed"], 3)
+            self.assertEqual(em["unknown"], 1)
+
+    def test_holdout_no_detections_skipped_sparse_and_optional_min_tpr(self):
+        benign = {
+            "label": "benign",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_chrome",
+            "signals": [],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        bot_obvious = {
+            "label": "bot",
+            "method": "GET",
+            "path": "/docs",
+            "ja4": "t13d_python",
+            "signals": ["ua_suspicious", "missing_accept_language", "no_sec_fetch", "ja4_mismatch"],
+            "unknowns": ["js_unobserved", "timing_insufficient"],
+        }
+        # Holdout bot looks identical to benign -> tp=0, holdout_status='no_detections'
+        bot_evasive = {**benign, "label": "bot"}
+        sparse_row = {"label": "benign", "ml_features": [None] * 8}
+
+        with tempfile.TemporaryDirectory() as td:
+            tr_p = Path(td) / "train.ndjson"
+            ev_p = Path(td) / "eval.ndjson"
+            out_warn = Path(td) / "model_warn.json"
+            sum_warn = Path(td) / "summary_warn.json"
+            tr_p.write_text(
+                "\n".join(json.dumps(r) for r in ([benign] * 10 + [bot_obvious] * 10 + [sparse_row] * 2)) + "\n",
+                encoding="utf-8",
+            )
+            ev_p.write_text(
+                "\n".join(json.dumps(r) for r in ([benign] * 4 + [bot_evasive] * 2 + [sparse_row] * 3)) + "\n",
+                encoding="utf-8",
+            )
+
+            # Without --min-tpr: exports with explicit warning metadata
+            rc = tc.main([
+                "--logs", str(tr_p),
+                "--eval-logs", str(ev_p),
+                "--out", str(out_warn),
+                "--summary-out", str(sum_warn),
+                "--max-fpr", "0.01",
+            ])
+            self.assertEqual(rc, 0)
+            s = json.loads(sum_warn.read_text(encoding="utf-8"))
+            self.assertEqual(s["holdout_status"], "no_detections")
+            self.assertFalse(s["usable_for_detection"])
+            self.assertEqual(s["export_status"], "exported_with_warning")
+            self.assertEqual(s["candidate_suitability"], "no_detections")
+            self.assertEqual(s["train"]["skipped_sparse"], 2)
+            self.assertEqual(s["holdout"]["skipped_sparse"], 3)
+
+            # With --min-tpr 0.5: refuses export (exit 4)
+            out_fail = Path(td) / "model_fail.json"
+            rc_fail = tc.main([
+                "--logs", str(tr_p),
+                "--eval-logs", str(ev_p),
+                "--out", str(out_fail),
+                "--max-fpr", "0.01",
+                "--min-tpr", "0.5",
+            ])
+            self.assertEqual(rc_fail, 4)
+            self.assertFalse(out_fail.exists())
+
+            # Invalid --min-tpr exits 2
+            rc_bad = tc.main([
+                "--logs", str(tr_p),
+                "--eval-logs", str(ev_p),
+                "--out", str(out_fail),
+                "--min-tpr", "1.5",
+            ])
+            self.assertEqual(rc_bad, 2)
 
 
 if __name__ == "__main__":

@@ -99,6 +99,7 @@ pub(crate) async fn try_guard_route(
             if let Some(_guard) = super::DelaySlotGuard::try_acquire(&h.tarpit_sem, core) {
                 core.record_delay_applied();
                 tokio::time::sleep(std::time::Duration::from_millis(cfg.labyrinth.delay_ms)).await;
+                core.record_delay_completed();
             } else {
                 core.record_delay_skipped_capacity();
             }

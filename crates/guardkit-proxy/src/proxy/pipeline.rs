@@ -626,6 +626,8 @@ async fn handle_inner(
     let mut early_enforced_source: &'static str = "core_policy";
     let mut early_enforced_action: &'static str = effective_action;
 
+    let mut tarpit_skipped_capacity = false;
+    let mut tarpit_applied = false;
     let mut resp = if shadow_mode {
         None
     } else {
@@ -743,8 +745,11 @@ async fn handle_inner(
                         h.core.record_delay_applied();
                         let delay = h.core.tarpit_delay_ms();
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        h.core.record_delay_completed();
+                        tarpit_applied = true;
                     } else {
                         h.core.record_delay_skipped_capacity();
+                        tarpit_skipped_capacity = true;
                     }
                     None
                 }
@@ -975,11 +980,15 @@ async fn handle_inner(
                 } else {
                     "block".to_string()
                 }
+            } else if tarpit_applied {
+                "tarpit".to_string()
             } else {
                 "none".to_string()
             },
             enforcement_source: if mcp_enforced {
                 "mcp_gateway".to_string()
+            } else if tarpit_applied {
+                "core_policy".to_string()
             } else {
                 "none".to_string()
             },
@@ -988,7 +997,13 @@ async fn handle_inner(
             agent: verified_agent_header,
             payment: final_payer.map(|p| format!("settled:{p}")),
             mcp_tool: mcp_out.tool_name,
-            unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+            unknowns: {
+                let mut u: Vec<String> = verdict.unknowns.iter().map(|u| (*u).to_string()).collect();
+                if tarpit_skipped_capacity {
+                    u.push("delay_skipped_capacity".to_string());
+                }
+                u
+            },
         });
         return attach_trace_headers(mcp_out.resp, &trace_id, &traceparent);
     }
@@ -1038,11 +1053,15 @@ async fn handle_inner(
             shadow_mode,
             enforced_action: if llm_enforced {
                 "block".to_string()
+            } else if tarpit_applied {
+                "tarpit".to_string()
             } else {
                 "none".to_string()
             },
             enforcement_source: if llm_enforced {
                 "llm_gateway".to_string()
+            } else if tarpit_applied {
+                "core_policy".to_string()
             } else {
                 "none".to_string()
             },
@@ -1051,7 +1070,13 @@ async fn handle_inner(
             agent: verified_agent_header,
             payment: paid_payer_header.map(|p| format!("paid:{p}")),
             mcp_tool: llm_out.model_name,
-            unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+            unknowns: {
+                let mut u: Vec<String> = verdict.unknowns.iter().map(|u| (*u).to_string()).collect();
+                if tarpit_skipped_capacity {
+                    u.push("delay_skipped_capacity".to_string());
+                }
+                u
+            },
         });
         return attach_trace_headers(llm_out.resp, &trace_id, &traceparent);
     }
@@ -1187,12 +1212,12 @@ async fn handle_inner(
                     core_decision: core_decision.to_string(),
                     policy_action: effective_action.to_string(),
                     shadow_mode,
-                    enforced_action: if !shadow_mode && effective_action == "tarpit" {
+                    enforced_action: if tarpit_applied {
                         "tarpit".to_string()
                     } else {
                         "none".to_string()
                     },
-                    enforcement_source: if !shadow_mode && effective_action == "tarpit" {
+                    enforcement_source: if tarpit_applied {
                         "core_policy".to_string()
                     } else {
                         "none".to_string()
@@ -1202,7 +1227,13 @@ async fn handle_inner(
                     agent: verified_agent_header,
                     payment: paid_payer_header.map(|p| format!("paid:{p}")),
                     mcp_tool: None,
-                    unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+                    unknowns: {
+                        let mut u: Vec<String> = verdict.unknowns.iter().map(|u| (*u).to_string()).collect();
+                        if tarpit_skipped_capacity {
+                            u.push("delay_skipped_capacity".to_string());
+                        }
+                        u
+                    },
                 });
                 return attach_trace_headers(r, &trace_id, &traceparent);
             }
@@ -1232,12 +1263,12 @@ async fn handle_inner(
                     core_decision: core_decision.to_string(),
                     policy_action: effective_action.to_string(),
                     shadow_mode,
-                    enforced_action: if !shadow_mode && effective_action == "tarpit" {
+                    enforced_action: if tarpit_applied {
                         "tarpit".to_string()
                     } else {
                         "none".to_string()
                     },
-                    enforcement_source: if !shadow_mode && effective_action == "tarpit" {
+                    enforcement_source: if tarpit_applied {
                         "core_policy".to_string()
                     } else {
                         "none".to_string()
@@ -1247,7 +1278,13 @@ async fn handle_inner(
                     agent: verified_agent_header,
                     payment: paid_payer_header.map(|p| format!("paid:{p}")),
                     mcp_tool: None,
-                    unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+                    unknowns: {
+                        let mut u: Vec<String> = verdict.unknowns.iter().map(|u| (*u).to_string()).collect();
+                        if tarpit_skipped_capacity {
+                            u.push("delay_skipped_capacity".to_string());
+                        }
+                        u
+                    },
                 });
                 return attach_trace_headers(r, &trace_id, &traceparent);
             }
@@ -1304,7 +1341,7 @@ async fn handle_inner(
     h.core.record_html_response(injectable_html, will_inject_trap);
     let final_enforced_action: &'static str = if will_inject_trap {
         "trap"
-    } else if !shadow_mode && effective_action == "tarpit" {
+    } else if tarpit_applied {
         "tarpit"
     } else {
         "none"
@@ -1342,7 +1379,13 @@ async fn handle_inner(
         agent: verified_agent_header,
         payment: paid_payer_header.map(|p| format!("paid:{p}")),
         mcp_tool: None,
-        unknowns: verdict.unknowns.iter().map(|u| (*u).to_string()).collect(),
+        unknowns: {
+            let mut u: Vec<String> = verdict.unknowns.iter().map(|u| (*u).to_string()).collect();
+            if tarpit_skipped_capacity {
+                u.push("delay_skipped_capacity".to_string());
+            }
+            u
+        },
     });
 
     // --- 4) streaming HTML injection: traps (Gap G2) and/or visible Consent notice banner ---

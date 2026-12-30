@@ -1602,6 +1602,32 @@ fn state_file_fault_injection_preserves_committed_snapshot_quarantines_corrupt_a
         .stats_snapshot()
         .to_prometheus()
         .contains("guardkit_state_degraded 1"));
+    assert!(GuardCore::state_degraded_marker_path(&state_path).exists());
+
+    // 6) Second start AFTER quarantine (state.json absent, .degraded.json present):
+    //    non-strict stays Degraded; strict refuses startup instead of treating it as Fresh.
+    let c_restart_deg = GuardCore::new(None);
+    match c_restart_deg
+        .load_or_quarantine_state_file_with_options(&state_path, false, false)
+        .unwrap()
+    {
+        StateLoadOutcome::Degraded { .. } => {}
+        other => panic!("expected persistent Degraded outcome after quarantine, got {other:?}"),
+    }
+    assert!(c_restart_deg.is_state_degraded());
+    let c_restart_strict = GuardCore::new(None);
+    let err2 = c_restart_strict
+        .load_or_quarantine_state_file_with_options(&state_path, true, false)
+        .unwrap_err();
+    assert!(err2.contains("unresolved degraded state marker"));
+
+    // 7) --require-state-file rejects a genuinely missing state file without a marker
+    let missing_path = dir.join("missing.json");
+    let c_req = GuardCore::new(None);
+    let err_missing = c_req
+        .load_or_quarantine_state_file_with_options(&missing_path, false, true)
+        .unwrap_err();
+    assert!(err_missing.contains("--require-state-file"));
 
     c_deg.clear_state_degraded();
     assert!(!c_deg.is_state_degraded());
@@ -1609,6 +1635,26 @@ fn state_file_fault_injection_preserves_committed_snapshot_quarantines_corrupt_a
         .stats_snapshot()
         .to_prometheus()
         .contains("guardkit_state_degraded 0"));
+
+    // 8) Conflicting MCP tool pin on import_state keeps local pin and increments conflict counter
+    c_deg
+        .lock_mcp()
+        .tool_pins
+        .insert("fetch".into(), "local-hash".into());
+    let mut incoming = c_deg.export_state();
+    incoming
+        .mcp_tool_pins
+        .insert("fetch".into(), "remote-hash".into());
+    c_deg.import_state(incoming);
+    assert_eq!(
+        c_deg.lock_mcp().tool_pins.get("fetch").map(String::as_str),
+        Some("local-hash")
+    );
+    assert_eq!(c_deg.stats_snapshot().mcp_pin_sync_conflicts_total, 1);
+    assert!(c_deg
+        .stats_snapshot()
+        .to_prometheus()
+        .contains("guardkit_mcp_pin_sync_conflicts_total 1"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

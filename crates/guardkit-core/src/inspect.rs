@@ -717,12 +717,44 @@ impl GuardCore {
                 .import_settlement_journal(snap.paywall_settlements);
         }
         if !snap.mcp_tool_pins.is_empty() || !snap.mcp_catalogs.is_empty() {
-            let mut m = self.lock_mcp();
-            for (k, v) in snap.mcp_tool_pins {
-                m.tool_pins.entry(k).or_insert(v);
+            let mut mcp_conflicts = 0u64;
+            {
+                let mut m = self.lock_mcp();
+                for (k, v) in snap.mcp_tool_pins {
+                    match m.tool_pins.entry(k) {
+                        std::collections::hash_map::Entry::Occupied(cur) => {
+                            if cur.get() != &v {
+                                mcp_conflicts += 1;
+                                eprintln!(
+                                    "WARNING: MCP tool pin sync conflict for '{}': keeping local pin over incoming snapshot",
+                                    cur.key()
+                                );
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(v);
+                        }
+                    }
+                }
+                for (k, v) in snap.mcp_catalogs {
+                    match m.catalogs.entry(k) {
+                        std::collections::hash_map::Entry::Occupied(cur) => {
+                            if cur.get() != &v {
+                                mcp_conflicts += 1;
+                                eprintln!(
+                                    "WARNING: MCP catalog sync conflict for '{}': keeping local catalog over incoming snapshot",
+                                    cur.key()
+                                );
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(v);
+                        }
+                    }
+                }
             }
-            for (k, v) in snap.mcp_catalogs {
-                m.catalogs.entry(k).or_insert(v);
+            if mcp_conflicts > 0 {
+                self.lock().stats.mcp_pin_sync_conflicts_total += mcp_conflicts;
             }
         }
         if !snap.mandate_usage.is_empty() {
@@ -820,20 +852,131 @@ impl GuardCore {
         Ok(backup)
     }
 
+    /// Sidecar marker path (`<state_file>.degraded.json`) written when a corrupt state file is
+    /// quarantined so subsequent restarts cannot mistake the missing state file for a fresh install.
+    pub fn state_degraded_marker_path(path: &std::path::Path) -> std::path::PathBuf {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.json");
+        path.with_file_name(format!("{file_name}.degraded.json"))
+    }
+
+    fn write_degraded_marker(
+        path: &std::path::Path,
+        error: &str,
+        backup_path: Option<&str>,
+    ) -> std::io::Result<std::path::PathBuf> {
+        use std::io::Write;
+        let marker = Self::state_degraded_marker_path(path);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.json");
+        let tmp = path.with_file_name(format!("{file_name}.degraded.tmp"));
+        let payload = serde_json::json!({
+            "error": error,
+            "backup_path": backup_path,
+            "quarantined_at_s": now_s(),
+        });
+        let data = serde_json::to_vec(&payload)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &marker)?;
+        Ok(marker)
+    }
+
+    fn read_degraded_marker(marker_path: &std::path::Path) -> (String, Option<String>) {
+        if let Ok(raw) = std::fs::read(marker_path) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                let err = v
+                    .get("error")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("unresolved previous state quarantine")
+                    .to_string();
+                let backup = v
+                    .get("backup_path")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string);
+                return (err, backup);
+            }
+        }
+        (
+            "unresolved previous state quarantine (degraded marker present)".to_string(),
+            None,
+        )
+    }
+
     /// Startup loader distinguishing clean first installation (`Fresh`), healthy restore (`Loaded`),
     /// and unreadable/corrupt existing files (refuses startup in `strict_mode`, otherwise
-    /// quarantines the corrupt file and marks the node degraded so `/readyz` returns 503 and
-    /// background flushes suppress empty overwrites).
+    /// quarantines the corrupt file, persists a `<state>.degraded.json` marker so later restarts
+    /// stay degraded, and marks the node degraded so `/readyz` returns 503 and background flushes
+    /// suppress empty overwrites).
     pub fn load_or_quarantine_state_file(
         &self,
         path: &std::path::Path,
         strict_mode: bool,
     ) -> Result<StateLoadOutcome, String> {
-        if !path.exists() {
+        self.load_or_quarantine_state_file_with_options(path, strict_mode, false)
+    }
+
+    /// Same as [`Self::load_or_quarantine_state_file`], with optional `require_existing_state`
+    /// (`--require-state-file`) to fail closed when the state file is missing even without a
+    /// degraded sidecar marker.
+    pub fn load_or_quarantine_state_file_with_options(
+        &self,
+        path: &std::path::Path,
+        strict_mode: bool,
+        require_existing_state: bool,
+    ) -> Result<StateLoadOutcome, String> {
+        let marker_path = Self::state_degraded_marker_path(path);
+        let state_exists = path.try_exists().map_err(|e| {
+            format!(
+                "refusing to start: cannot stat state file '{}': {e}",
+                path.display()
+            )
+        })?;
+        let marker_exists = marker_path.try_exists().map_err(|e| {
+            format!(
+                "refusing to start: cannot stat state degraded marker '{}': {e}",
+                marker_path.display()
+            )
+        })?;
+
+        if !state_exists {
+            if marker_exists {
+                let (err, backup_path) = Self::read_degraded_marker(&marker_path);
+                if strict_mode {
+                    return Err(format!(
+                        "refusing to start in --strict mode: unresolved degraded state marker '{}' present for missing state file '{}' ({err}, backup={backup_path:?})",
+                        marker_path.display(),
+                        path.display()
+                    ));
+                }
+                self.mark_state_degraded(err.clone(), backup_path.clone());
+                return Ok(StateLoadOutcome::Degraded {
+                    error: err,
+                    backup_path,
+                });
+            }
+            if require_existing_state {
+                return Err(format!(
+                    "refusing to start with --require-state-file: state file '{}' does not exist",
+                    path.display()
+                ));
+            }
             return Ok(StateLoadOutcome::Fresh);
         }
+
         match self.load_state_file(path) {
             Ok(n) => {
+                if marker_exists {
+                    let _ = std::fs::remove_file(&marker_path);
+                }
                 self.clear_state_degraded();
                 Ok(StateLoadOutcome::Loaded(n))
             }
@@ -847,6 +990,14 @@ impl GuardCore {
                 let backup_path = Self::quarantine_corrupt_state_file(path)
                     .ok()
                     .map(|p| p.display().to_string());
+                if let Err(me) =
+                    Self::write_degraded_marker(path, &e.to_string(), backup_path.as_deref())
+                {
+                    eprintln!(
+                        "SECURITY WARNING: failed to persist degraded marker for '{}': {me}",
+                        path.display()
+                    );
+                }
                 self.mark_state_degraded(e.to_string(), backup_path.clone());
                 Ok(StateLoadOutcome::Degraded {
                     error: e.to_string(),

@@ -7999,3 +7999,352 @@ async fn paywall_disabled_isolates_normal_traffic_from_dead_facilitator_and_reco
     assert_eq!(upstream_execs.load(Ordering::SeqCst), 1);
     assert_eq!(settle_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn sync_restore_persists_before_ready_survives_immediate_restart_and_fails_closed_on_write_error() {
+    let bin = env!("CARGO_BIN_EXE_guardkit");
+    let dir = std::env::temp_dir().join(format!(
+        "guardkit-sync-restore-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let marker_path = GuardCore::state_degraded_marker_path(&state_path);
+    let tmp_path = state_path.with_extension("tmp");
+    let missing_path = dir.join("never-created.json");
+
+    // 1) --require-state-file rejects a genuinely missing state file via CLI
+    let out_req = std::process::Command::new(bin)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:1",
+            "--state-file",
+            missing_path.to_str().unwrap(),
+            "--require-state-file",
+        ])
+        .env_remove("GUARDKIT_ADMIN_TOKEN")
+        .env_remove("GUARDKIT_ALLOW_INSECURE_DEFAULTS")
+        .output()
+        .expect("spawn guardkit with --require-state-file");
+    assert_eq!(out_req.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out_req.stderr).contains("--require-state-file"));
+
+    // 2) Quarantine corrupt file in non-strict mode -> marker persisted & state.json removed
+    std::fs::write(&state_path, b"{\"sessions\":{\"broken\":").unwrap();
+    let core = GuardCore::new(None);
+    core.set_state_file(Some(state_path.clone()));
+    match core
+        .load_or_quarantine_state_file_with_options(&state_path, false, false)
+        .unwrap()
+    {
+        guardkit_core::StateLoadOutcome::Degraded { .. } => {}
+        other => panic!("expected Degraded, got {other:?}"),
+    }
+    assert!(!state_path.exists());
+    assert!(marker_path.exists());
+
+    // 3) 2nd start in --strict mode sees persistent .degraded.json and exits 2
+    let out_strict2 = std::process::Command::new(bin)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:1",
+            "--state-file",
+            state_path.to_str().unwrap(),
+            "--strict",
+        ])
+        .env_remove("GUARDKIT_ADMIN_TOKEN")
+        .env_remove("GUARDKIT_ALLOW_INSECURE_DEFAULTS")
+        .output()
+        .expect("spawn guardkit 2nd strict start after quarantine");
+    assert_eq!(out_strict2.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out_strict2.stderr).contains("degraded state marker"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_strict2.stderr)
+    );
+
+    // 4) Admin listener: unauth /readyz is minimal (no error/backup path leak), /stats has details
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = listener.local_addr().unwrap();
+    let admin_core = core.clone();
+    tokio::spawn(async move {
+        guardkit_proxy::proxy::serve_admin_listener(listener, admin_core).await;
+    });
+    let client = http_client();
+
+    let r_deg = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/readyz"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_deg.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let deg_json: serde_json::Value =
+        serde_json::from_slice(&r_deg.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(deg_json["status"], "degraded");
+    assert_eq!(deg_json["state_degraded"], true);
+    assert!(deg_json.get("state_load_error").is_none());
+    assert!(deg_json.get("state_corrupt_backup").is_none());
+
+    let r_stats = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/stats"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_stats.status(), StatusCode::OK);
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&r_stats.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(stats_json["state_load_error"].is_string());
+    assert!(stats_json["state_corrupt_backup"].is_string());
+
+    // Build a valid snapshot containing 1 session
+    let src = GuardCore::new(None);
+    src.note_labyrinth_hit("ck:recovered-sync", "seed-ok");
+    let snap_bytes = serde_json::to_vec(&src.export_state()).unwrap();
+
+    // 5) Blocking .tmp dir makes POST /sync fail closed (503, still degraded, marker preserved)
+    std::fs::create_dir(&tmp_path).unwrap();
+    let r_sync_fail = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/sync"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(snap_bytes.clone())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sync_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let sf_json: serde_json::Value =
+        serde_json::from_slice(&r_sync_fail.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(sf_json["persisted"], false);
+    assert_eq!(sf_json["state_degraded"], true);
+    assert!(marker_path.exists());
+    let r_still_deg = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/readyz"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_still_deg.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 6) Unblocking .tmp lets POST /sync persist before returning 200 and clearing marker
+    std::fs::remove_dir(&tmp_path).unwrap();
+    let r_sync_ok = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/sync"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(snap_bytes)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sync_ok.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&r_sync_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_json["persisted"], true);
+    assert_eq!(ok_json["state_degraded"], false);
+    assert!(state_path.exists());
+    assert!(!marker_path.exists());
+
+    let r_ready = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/readyz"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ready.status(), StatusCode::OK);
+
+    // 7) Immediate restart loads persisted session cleanly under --strict + --require-state-file
+    let restarted = GuardCore::new(None);
+    assert_eq!(
+        restarted
+            .load_or_quarantine_state_file_with_options(&state_path, true, true)
+            .unwrap(),
+        guardkit_core::StateLoadOutcome::Loaded(1)
+    );
+    assert!(restarted.peek_session("ck:recovered-sync").is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn skipped_delay_agrees_with_enforcement_and_enforces_max_connections_div_2() {
+    let upstream = spawn_mock_upstream().await;
+    let client = http_client();
+
+    // Part A: max_connections = 1 -> headroom cap is 0 -> tarpit assigned but skipped on both 200 and 502!
+    let mut cfg1 = Config {
+        mode: "enforce".into(),
+        ..Default::default()
+    };
+    cfg1.proxy.max_connections = 1;
+    cfg1.proxy.max_connections_per_ip = 8;
+    cfg1.tarpit.max_concurrent = 4;
+    cfg1.tarpit.min_ms = 500;
+    cfg1.tarpit.max_ms = 500;
+    cfg1.thresholds.tarpit = 10;
+    cfg1.thresholds.challenge = 100;
+    cfg1.thresholds.trap = 100;
+    cfg1.thresholds.block = 100;
+    cfg1.mcp.enabled = true;
+    cfg1.mcp.paths = vec!["/mcp".into()];
+    cfg1.mcp.denied_tools = vec!["forbidden".into()];
+
+    let (addr_ok, core_ok) = spawn_proxy(upstream, Some(cfg1.clone())).await;
+    let r_ok = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{addr_ok}/html"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    let snap_ok = core_ok.stats_snapshot();
+    assert_eq!(snap_ok.delay_assigned_total, 1);
+    assert_eq!(snap_ok.delay_applied_total, 0);
+    assert_eq!(snap_ok.delay_completed_total, 0);
+    assert_eq!(snap_ok.delay_skipped_capacity_total, 1);
+    assert_eq!(
+        snap_ok.stage_enforced_actions.get("tarpit").copied().unwrap_or(0),
+        0,
+        "skipped tarpit must not be counted in stage_enforced_actions.tarpit"
+    );
+    let traces_ok = core_ok.query_traces(5, None, None, None);
+    assert_eq!(traces_ok[0].policy_action, "tarpit");
+    assert_eq!(traces_ok[0].enforced_action, "none");
+    assert_eq!(traces_ok[0].enforcement_source, "none");
+    assert!(traces_ok[0]
+        .unknowns
+        .contains(&"delay_skipped_capacity".to_string()));
+
+    // MCP late block takes priority over skipped tarpit
+    let r_mcp = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{addr_ok}/mcp"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"forbidden","arguments":{}}}"#,
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mcp.status(), StatusCode::FORBIDDEN);
+    let traces_mcp = core_ok.query_traces(1, None, None, None);
+    assert_eq!(traces_mcp[0].enforced_action, "block");
+    assert_eq!(traces_mcp[0].enforcement_source, "mcp_gateway");
+    assert!(traces_mcp[0]
+        .unknowns
+        .contains(&"delay_skipped_capacity".to_string()));
+
+    // 502 upstream error with skipped tarpit must also record enforced_action="none"
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let (addr_502, core_502) = spawn_proxy(dead_addr, Some(cfg1)).await;
+    let r_502 = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{addr_502}/html"))
+                .header(header::USER_AGENT, "curl/8.5.0")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_502.status(), StatusCode::BAD_GATEWAY);
+    let traces_502 = core_502.query_traces(1, None, None, None);
+    assert_eq!(traces_502[0].policy_action, "tarpit");
+    assert_eq!(traces_502[0].enforced_action, "none");
+    assert!(traces_502[0]
+        .unknowns
+        .contains(&"delay_skipped_capacity".to_string()));
+
+    // Part B: max_connections = 4, tarpit.max_concurrent = 10 -> effective cap is 4 / 2 = 2
+    let mut cfg4 = Config {
+        mode: "enforce".into(),
+        ..Default::default()
+    };
+    cfg4.proxy.max_connections = 4;
+    cfg4.proxy.max_connections_per_ip = 16;
+    cfg4.tarpit.max_concurrent = 10;
+    cfg4.tarpit.min_ms = 2000;
+    cfg4.tarpit.max_ms = 2000;
+    cfg4.labyrinth.enabled = true;
+    cfg4.labyrinth.delay_ms = 2000;
+    let (addr4, core4) = spawn_proxy(upstream, Some(cfg4)).await;
+
+    let mut handles = Vec::new();
+    for i in 0..2 {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move {
+            let _ = c
+                .request(
+                    Request::builder()
+                        .uri(format!("http://{addr4}/__ghp/labyrinth/cap-{i}"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await;
+        }));
+    }
+    for _ in 0..100 {
+        if core4.stats_snapshot().active_delay_slots == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(core4.stats_snapshot().active_delay_slots, 2);
+
+    let r_third = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{addr4}/__ghp/labyrinth/cap-overflow"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_third.status(), StatusCode::OK);
+    for h in handles {
+        let _ = h.await;
+    }
+    let snap4 = core4.stats_snapshot();
+    assert_eq!(snap4.delay_assigned_total, 3);
+    assert_eq!(snap4.delay_applied_total, 2);
+    assert_eq!(snap4.delay_completed_total, 2);
+    assert_eq!(snap4.delay_skipped_capacity_total, 1);
+    assert_eq!(snap4.active_delay_slots, 0);
+}
