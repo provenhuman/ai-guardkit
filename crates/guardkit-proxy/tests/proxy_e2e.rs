@@ -8348,3 +8348,180 @@ async fn skipped_delay_agrees_with_enforcement_and_enforces_max_connections_div_
     assert_eq!(snap4.delay_skipped_capacity_total, 1);
     assert_eq!(snap4.active_delay_slots, 0);
 }
+
+#[tokio::test]
+async fn privacy_minimized_zero_traces_no_session_history_and_cli_env_rejection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let seen_headers = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_c = seen_headers.clone();
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = up_listener.accept().await {
+            let s = seen_c.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n > 0 {
+                    s.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut cfg = Config {
+        mode: "shadow".into(),
+        ..Default::default()
+    };
+    cfg.obs.privacy_profile = "minimized".into();
+    cfg.obs.json_logs = false;
+    cfg.obs.max_traces = 0;
+    cfg.store.persist_session_history = false;
+    cfg.store.trust_session_header = true;
+    cfg.proxy.forward_context_headers = false;
+    cfg.proxy.origin_token = Some("origin-secret-123".into());
+    cfg.validate().unwrap();
+
+    let (proxy_addr, core) = spawn_proxy(up_addr, Some(cfg)).await;
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let ac = core.clone();
+    tokio::spawn(async move {
+        guardkit_proxy::proxy::serve_admin_listener(admin_listener, ac).await;
+    });
+
+    let client = http_client();
+    for p in ["/article/priv-a", "/article/priv-b"] {
+        let r = client
+            .request(
+                Request::builder()
+                    .uri(format!("http://{proxy_addr}{p}"))
+                    .header("x-guard-session", "sess-priv-01")
+                    .header(header::USER_AGENT, "Mozilla/5.0")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // 1) Zero-trace buffer stays empty while summary stats increment
+    let r_traces = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/traces"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_traces.status(), StatusCode::OK);
+    let traces_body = r_traces.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(traces_body.as_ref(), b"[]");
+    assert_eq!(core.stats_snapshot().requests_total, 2);
+
+    // 2) /state omits ephemeral navigation paths & ordinary browsing sessions
+    let r_state = client
+        .request(
+            Request::builder()
+                .uri(format!("http://{admin_addr}/state"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_state.status(), StatusCode::OK);
+    let state_body = String::from_utf8_lossy(
+        &r_state.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .into_owned();
+    assert!(!state_body.contains("priv-a"));
+    assert!(!state_body.contains("priv-b"));
+    assert!(!state_body.contains("sess-priv-01"));
+
+    // 3) Upstream receives X-Guard-Origin-Token but NOT X-Forwarded-For / X-Guard-JA4H / X-Guard-Score
+    let last_req = seen_headers.lock().unwrap().last().cloned().unwrap_or_default();
+    assert!(last_req.contains("x-guard-origin-token: origin-secret-123"));
+    assert!(!last_req.contains("x-forwarded-for:"));
+    assert!(!last_req.contains("x-guard-ja4h:"));
+    assert!(!last_req.contains("x-guard-score:"));
+
+    // 4) Hot-reload trying to enable max_traces>0 under minimized profile is rejected (400)
+    let bad_reload = serde_json::json!({
+        "mode": "shadow",
+        "obs": {
+            "privacy_profile": "minimized",
+            "json_logs": false,
+            "max_traces": 5
+        },
+        "store": { "persist_session_history": false }
+    });
+    let r_reload = client
+        .request(
+            Request::builder()
+                .method("POST")
+                .uri(format!("http://{admin_addr}/reload"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(bad_reload.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_reload.status(), StatusCode::BAD_REQUEST);
+
+    // 5) CLI guardkit & doctor reject incompatible --log-json / GUARDKIT_OTLP_ENDPOINT on minimized config
+    let dir = std::env::temp_dir().join(format!("guardkit-min-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("min.json");
+    let min_cfg = serde_json::json!({
+        "mode": "shadow",
+        "store": {
+            "session_secret": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+            "persist_session_history": false
+        },
+        "traps": { "watermark": false },
+        "obs": { "privacy_profile": "minimized", "json_logs": false, "max_traces": 0 },
+        "proxy": { "forward_context_headers": false }
+    });
+    std::fs::write(&cfg_path, min_cfg.to_string()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_guardkit");
+
+    let out_start = std::process::Command::new(bin)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:1",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--log-json",
+        ])
+        .env_remove("GUARDKIT_OTLP_ENDPOINT")
+        .output()
+        .unwrap();
+    assert_eq!(out_start.status.code(), Some(2));
+
+    let out_doc_env = std::process::Command::new(bin)
+        .args([
+            "doctor",
+            "--listen",
+            "127.0.0.1:8080",
+            "--upstream",
+            "http://127.0.0.1:3000",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("GUARDKIT_OTLP_ENDPOINT", "http://127.0.0.1:4318")
+        .output()
+        .unwrap();
+    assert_eq!(out_doc_env.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_doc_env.stderr).contains("export_channels"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

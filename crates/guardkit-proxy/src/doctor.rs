@@ -32,6 +32,10 @@ pub struct DoctorInput<'a> {
     pub admin_listen: Option<&'a str>,
     pub admin_token_set: bool,
     pub trust_proxy: bool,
+    pub log_json: bool,
+    pub otlp_endpoint: Option<&'a str>,
+    pub state_file: Option<&'a str>,
+    pub audit_file: Option<&'a str>,
 }
 
 pub fn run_checks(cfg: &Config, input: &DoctorInput<'_>) -> Vec<DoctorCheck> {
@@ -197,7 +201,51 @@ pub fn run_checks(cfg: &Config, input: &DoctorInput<'_>) -> Vec<DoctorCheck> {
         });
     }
 
-    // 4) TLS / JA4 listener posture
+    // 4) Effective data/export channels inventory (never emits secrets, tokens, or OTLP URL credentials)
+    let otlp_on = input
+        .otlp_endpoint
+        .or(cfg.obs.otlp_endpoint.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    let feat_on = cfg
+        .obs
+        .shadow_feature_export_path
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let state_on = input.state_file.is_some_and(|s| !s.trim().is_empty());
+    let audit_on = input
+        .audit_file
+        .or(cfg.mandates.audit_file.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    let json_on = input.log_json || cfg.obs.json_logs;
+    let on_off = |b: bool| if b { "on" } else { "off" };
+    out.push(DoctorCheck {
+        level: CheckLevel::Pass,
+        code: "export_channels",
+        message: format!(
+            "privacy_profile={} stdout_json_logs={} trace_ring_buffer={} otlp={} shadow_feature_export={} state_file={} persist_session_history={} audit_file={} origin_context_headers={} trust_session_header={}",
+            cfg.obs.privacy_profile.trim().to_ascii_lowercase(),
+            on_off(json_on),
+            cfg.obs.max_traces,
+            on_off(otlp_on),
+            on_off(feat_on),
+            on_off(state_on),
+            on_off(cfg.store.persist_session_history),
+            on_off(audit_on),
+            on_off(cfg.proxy.forward_context_headers),
+            on_off(cfg.store.trust_session_header),
+        ),
+    });
+    if cfg.obs.privacy_profile.eq_ignore_ascii_case("minimized")
+        && cfg.proxy.forward_context_headers
+    {
+        out.push(DoctorCheck {
+            level: CheckLevel::Warn,
+            code: "minimized_origin_context_headers",
+            message: "obs.privacy_profile='minimized' still forwards X-Forwarded-For / X-Guard-* context headers to upstream; set proxy.forward_context_headers=false to suppress them".into(),
+        });
+    }
+
+    // 5) TLS / JA4 listener posture
     match (input.tls_cert, input.tls_key) {
         (Some(c), Some(k)) => {
             if !Path::new(c).is_file() || !Path::new(k).is_file() {
@@ -499,6 +547,7 @@ mod tests {
                 admin_listen: Some("0.0.0.0:9090"),
                 admin_token_set: false,
                 trust_proxy: true,
+                ..DoctorInput::default()
             },
         );
         assert!(checks.iter().any(|c| c.code == "default_secrets" && c.level == CheckLevel::Fail));
@@ -518,6 +567,7 @@ mod tests {
                 admin_listen: None,
                 admin_token_set: false,
                 trust_proxy: true,
+                ..DoctorInput::default()
             },
         );
         assert!(loopback_checks
@@ -648,6 +698,7 @@ mod tests {
                 admin_listen: Some("127.0.0.1:9090"),
                 admin_token_set: true,
                 trust_proxy: false,
+                ..DoctorInput::default()
             },
         );
         assert!(!has_failures(&checks), "unexpected failures: {checks:?}");
@@ -669,6 +720,7 @@ mod tests {
                     admin_listen: Some("127.0.0.1:9090"),
                     admin_token_set: true,
                     trust_proxy: false,
+                    ..DoctorInput::default()
                 },
             );
             assert!(!has_failures(&checks), "preset {preset} failed doctor: {checks:?}");
@@ -695,5 +747,60 @@ mod tests {
         assert!(checks.iter().any(|c| c.code == "invalid_listen_addr" && c.level == CheckLevel::Fail));
         assert!(checks.iter().any(|c| c.code == "invalid_upstream_url" && c.level == CheckLevel::Fail));
         assert!(checks.iter().any(|c| c.code == "inverted_thresholds" && c.level == CheckLevel::Warn));
+    }
+
+    #[test]
+    fn doctor_reports_effective_export_channels_without_secrets_and_enforces_minimized_profile() {
+        let secret_val = "super-secret-otlp-token-value";
+        let json = Config::preset_json("anti-scraper").unwrap();
+        let mut cfg = Config::try_from_json(&json).unwrap();
+        cfg.obs.privacy_profile = "minimized".into();
+        cfg.obs.json_logs = false;
+        cfg.obs.max_traces = 0;
+        cfg.obs.otlp_endpoint = None;
+        cfg.obs.otlp_headers.insert("Authorization".into(), format!("Bearer {secret_val}"));
+        cfg.obs.shadow_feature_export_path = None;
+        cfg.store.persist_session_history = false;
+        cfg.proxy.forward_context_headers = true;
+
+        let checks = run_checks(
+            &cfg,
+            &DoctorInput {
+                listen: "127.0.0.1:8080",
+                upstream: "http://127.0.0.1:3000",
+                admin_listen: Some("127.0.0.1:9090"),
+                admin_token_set: true,
+                state_file: Some("/var/lib/guardkit/state.json"),
+                audit_file: Some("/var/lib/guardkit/audit.ndjson"),
+                ..DoctorInput::default()
+            },
+        );
+        let exp = checks.iter().find(|c| c.code == "export_channels").expect("export_channels check");
+        assert_eq!(exp.level, CheckLevel::Pass);
+        assert!(exp.message.contains("privacy_profile=minimized"));
+        assert!(exp.message.contains("stdout_json_logs=off"));
+        assert!(exp.message.contains("trace_ring_buffer=0"));
+        assert!(exp.message.contains("otlp=off"));
+        assert!(exp.message.contains("state_file=on"));
+        assert!(exp.message.contains("persist_session_history=off"));
+        assert!(exp.message.contains("audit_file=on"));
+        assert!(exp.message.contains("origin_context_headers=on"));
+        assert!(!exp.message.contains(secret_val));
+        assert!(checks.iter().any(|c| c.code == "minimized_origin_context_headers" && c.level == CheckLevel::Warn));
+        assert!(!has_failures(&checks));
+
+        // Incompatible minimized config fails doctor
+        cfg.obs.otlp_endpoint = Some(format!("https://user:{secret_val}@otlp.example/v1"));
+        let bad_checks = run_checks(
+            &cfg,
+            &DoctorInput {
+                listen: "127.0.0.1:8080",
+                upstream: "http://127.0.0.1:3000",
+                otlp_endpoint: cfg.obs.otlp_endpoint.as_deref(),
+                ..DoctorInput::default()
+            },
+        );
+        assert!(bad_checks.iter().any(|c| c.code == "config_invalid" && c.level == CheckLevel::Fail));
+        assert!(bad_checks.iter().all(|c| !c.message.contains(secret_val)));
     }
 }

@@ -1746,3 +1746,177 @@ fn state_file_quarantine_write_ahead_marker_prevents_silent_fresh_on_restart() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn max_traces_zero_disables_buffer_clears_on_reload_and_preserves_summary_and_otlp() {
+    let mut cfg = Config::default();
+    cfg.obs.json_logs = false;
+    cfg.obs.max_traces = 0;
+    let core = GuardCore::new(Some(cfg.clone()));
+
+    let mk_trace = |id: &str, path: &str| obs::TraceRecord {
+        trace_id: id.into(),
+        span_id: "span1".into(),
+        ts_ms: now_ms(),
+        duration_ms: 1,
+        method: "GET".into(),
+        path: path.into(),
+        status: 200,
+        client_ip: "127.0.0.1".into(),
+        sid: "ck:t".into(),
+        proto: "http/1.1".into(),
+        action: "allow".into(),
+        core_decision: "allow".into(),
+        policy_action: "allow".into(),
+        enforced_action: "none".into(),
+        enforcement_source: "none".into(),
+        upstream_status_class: "2xx".into(),
+        ..Default::default()
+    };
+
+    core.record_trace(mk_trace("t1", "/article/first"));
+    core.record_trace(mk_trace("t2", "/article/second"));
+    assert!(core.query_traces(10, None, None, None).is_empty());
+    assert_eq!(core.stats_snapshot().stage_core_decisions.get("allow").copied(), Some(2));
+
+    // OTLP enqueue stays independent of max_traces=0
+    let mut cfg_otlp = cfg.clone();
+    cfg_otlp.obs.otlp_endpoint = Some("http://127.0.0.1:4318".into());
+    core.try_reload_config(cfg_otlp).unwrap();
+    core.record_trace(mk_trace("t3", "/article/otlp"));
+    assert!(core.query_traces(10, None, None, None).is_empty());
+    assert_eq!(core.drain_otlp_traces(10).len(), 1);
+
+    // Reload from max_traces=10 -> 0 immediately wipes previously stored rows
+    let mut cfg_on = Config::default();
+    cfg_on.obs.max_traces = 10;
+    core.try_reload_config(cfg_on).unwrap();
+    core.record_trace(mk_trace("t4", "/article/kept"));
+    assert_eq!(core.query_traces(10, None, None, None).len(), 1);
+
+    let mut cfg_off = Config::default();
+    cfg_off.obs.max_traces = 0;
+    core.try_reload_config(cfg_off).unwrap();
+    assert!(core.query_traces(10, None, None, None).is_empty());
+}
+
+#[test]
+fn persist_session_history_false_strips_nav_history_but_preserves_credits_pins_mandates_and_consents() {
+    let mut cfg = Config::default();
+    cfg.store.persist_session_history = false;
+    let core = GuardCore::new(Some(cfg));
+
+    // Ordinary browsing session (no durable state) -> omitted from export_state
+    let empty_hdrs = HashMap::new();
+    core.inspect(Ctx {
+        headers: &empty_hdrs,
+        method: "GET",
+        ua: "Mozilla/5.0",
+        ip: "127.0.0.1",
+        session: Some("ck:browse"),
+        ja3_browser: Some(true),
+        ja4: Some("t13d_test"),
+        ja4h: None,
+        path: Some("/article/ephemeral"),
+    });
+    // Durable session (consent + PoW grace + navigation) -> kept WITHOUT nav/timing/JA4
+    core.inspect(Ctx {
+        headers: &empty_hdrs,
+        method: "GET",
+        ua: "Mozilla/5.0",
+        ip: "127.0.0.1",
+        session: Some("ck:durable"),
+        ja3_browser: Some(true),
+        ja4: Some("t13d_durable"),
+        ja4h: None,
+        path: Some("/article/durable-secret"),
+    });
+    core.record_consent("ck:durable", "127.0.0.1", Some("t13d_durable"), "UA", "en");
+    core.sessions.with_session_mut("ck:durable", now_s(), &core.config().store, |s| {
+        s.passed_until = now_s() + 3600;
+    });
+    core.lock_paywall().add_credits("acct-min", 7);
+    core.lock_mcp().tool_pins.insert("search_docs".into(), "pin-hash-1".into());
+    let (owner_pk, owner_sk) = mandate::generate_keypair();
+    let (agent_pk, _) = mandate::generate_keypair();
+    let mut cfg2 = (*core.config()).clone();
+    cfg2.mandates.trusted_owners = vec![owner_pk.clone()];
+    core.try_reload_config(cfg2).unwrap();
+    let sm = mandate::sign_mandate(
+        mandate::Mandate {
+            version: 1,
+            id: "m-min-1".into(),
+            owner_pk,
+            agent_pk,
+            allowed_methods: vec!["GET".into()],
+            allowed_paths: vec!["/docs".into()],
+            max_requests: 5,
+            not_before_s: now_s().saturating_sub(10),
+            expires_s: now_s() + 3600,
+        },
+        &owner_sk,
+    )
+    .unwrap();
+    core.register_mandate(sm).unwrap();
+
+    let snap = core.export_state();
+    assert!(!snap.sessions.contains_key("ck:browse"));
+    assert!(snap.challenges.is_empty());
+    assert!(snap.probe_owners.is_empty());
+    assert!(snap.labyrinth_owners.is_empty());
+    let dur = snap.sessions.get("ck:durable").expect("durable session retained");
+    assert!(dur.recent_paths.is_empty());
+    assert!(dur.ts.is_empty());
+    assert!(dur.hits.is_empty());
+    assert!(dur.beacons.is_empty());
+    assert!(dur.issued.is_empty());
+    assert!(dur.last_ja4.is_none());
+    assert!(dur.consent_granted_s > 0);
+    assert!(dur.passed_until > now_s());
+    assert_eq!(snap.paywall_credits.get("acct-min").copied(), Some(7));
+    assert_eq!(snap.mcp_tool_pins.get("search_docs").map(String::as_str), Some("pin-hash-1"));
+    assert!(snap.mandate_usage.contains_key("m-min-1"));
+    assert!(snap.consents.contains_key("ck:durable"));
+}
+
+#[test]
+fn privacy_profile_minimized_rejects_incompatible_exports_and_reload() {
+    let mut cfg = Config::default();
+    cfg.obs.privacy_profile = "minimized".into();
+    cfg.obs.json_logs = false;
+    cfg.obs.max_traces = 0;
+    cfg.obs.otlp_endpoint = None;
+    cfg.obs.shadow_feature_export_path = None;
+    cfg.store.persist_session_history = false;
+    // Audit file stays allowed under minimized profile
+    cfg.mandates.audit_file = Some("/tmp/audit.ndjson".into());
+    assert!(cfg.validate().is_ok());
+
+    let core = GuardCore::new(Some(cfg.clone()));
+
+    let mut bad_json = cfg.clone();
+    bad_json.obs.json_logs = true;
+    assert!(bad_json.validate().is_err());
+    assert!(core.try_reload_config(bad_json).is_err());
+
+    let mut bad_traces = cfg.clone();
+    bad_traces.obs.max_traces = 10;
+    assert!(bad_traces.validate().is_err());
+    assert!(core.try_reload_config(bad_traces).is_err());
+
+    let mut bad_otlp = cfg.clone();
+    bad_otlp.obs.otlp_endpoint = Some("http://127.0.0.1:4318".into());
+    assert!(bad_otlp.validate().is_err());
+
+    let mut bad_feat = cfg.clone();
+    bad_feat.obs.shadow_feature_export_path = Some("/tmp/features.jsonl".into());
+    assert!(bad_feat.validate().is_err());
+
+    let mut bad_sess = cfg.clone();
+    bad_sess.store.persist_session_history = true;
+    assert!(bad_sess.validate().is_err());
+
+    let mut bad_prof = cfg;
+    bad_prof.obs.privacy_profile = "unknown".into();
+    assert!(bad_prof.validate().is_err());
+}

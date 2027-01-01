@@ -233,85 +233,92 @@ pub(crate) fn build_upstream_request(
         parts.headers.remove("x-real-ip");
         parts.headers.remove("x-host");
         parts.headers.remove("forwarded");
-        parts.headers.insert(
-            HeaderName::from_static("x-forwarded-proto"),
-            HeaderValue::from_static(if tls_meta.is_some() { "https" } else { "http" }),
-        );
-    }
-
-    // Set or append peer IP in X-Forwarded-For
-    let peer_ip = peer.ip().to_string();
-    let xff_val = if trust_proxy_headers {
-        match parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
-            Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip}"),
-            _ => peer_ip,
+        if proxy_cfg.forward_context_headers {
+            parts.headers.insert(
+                HeaderName::from_static("x-forwarded-proto"),
+                HeaderValue::from_static(if tls_meta.is_some() { "https" } else { "http" }),
+            );
         }
-    } else {
-        peer_ip
-    };
-    if let Ok(v) = HeaderValue::from_str(&xff_val) {
-        parts
-            .headers
-            .insert(HeaderName::from_static("x-forwarded-for"), v);
     }
 
-    if let Ok(v) = HeaderValue::from_str(&verdict.score.to_string()) {
-        parts
-            .headers
-            .insert(HeaderName::from_static("x-guard-score"), v);
-    }
-    if let Ok(v) = HeaderValue::from_str(verdict.action) {
-        parts
-            .headers
-            .insert(HeaderName::from_static("x-guard-action"), v);
-    }
-    if let Some(ref mid) = verdict.mandate_id {
-        let val = if mid.contains(':') {
-            mid.clone()
+    if proxy_cfg.forward_context_headers {
+        // Set or append peer IP in X-Forwarded-For
+        let peer_ip = peer.ip().to_string();
+        let xff_val = if trust_proxy_headers {
+            match parts
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+            {
+                Some(existing) if !existing.is_empty() => format!("{existing}, {peer_ip}"),
+                _ => peer_ip,
+            }
         } else {
-            format!("verified:{mid}")
+            peer_ip
         };
-        if let Ok(v) = HeaderValue::from_str(&val) {
+        if let Ok(v) = HeaderValue::from_str(&xff_val) {
             parts
                 .headers
-                .insert(HeaderName::from_static("x-guard-agent"), v);
+                .insert(HeaderName::from_static("x-forwarded-for"), v);
         }
-    }
-    if !verdict.unknowns.is_empty() {
-        if let Ok(v) = HeaderValue::from_str(&verdict.unknowns.join(",")) {
+
+        if let Ok(v) = HeaderValue::from_str(&verdict.score.to_string()) {
             parts
                 .headers
-                .insert(HeaderName::from_static("x-guard-unknowns"), v);
+                .insert(HeaderName::from_static("x-guard-score"), v);
         }
-    }
-    if let Some(meta) = tls_meta {
-        if let Ok(v) = HeaderValue::from_str(&meta.ja4) {
+        if let Ok(v) = HeaderValue::from_str(verdict.action) {
             parts
                 .headers
-                .insert(HeaderName::from_static("x-guard-ja4"), v);
+                .insert(HeaderName::from_static("x-guard-action"), v);
         }
-        if let Some(ref h2fp) = meta.h2fp {
-            if let Ok(v) = HeaderValue::from_str(h2fp) {
+        if let Some(ref mid) = verdict.mandate_id {
+            let val = if mid.contains(':') {
+                mid.clone()
+            } else {
+                format!("verified:{mid}")
+            };
+            if let Ok(v) = HeaderValue::from_str(&val) {
                 parts
                     .headers
-                    .insert(HeaderName::from_static("x-guard-h2fp"), v);
+                    .insert(HeaderName::from_static("x-guard-agent"), v);
             }
         }
-        parts.headers.insert(
-            HeaderName::from_static("x-guard-tls-browser"),
-            HeaderValue::from_static(if meta.is_browser { "true" } else { "false" }),
-        );
-    }
-    if let Some(ref ja4h) = verdict.ja4h {
-        if let Ok(v) = HeaderValue::from_str(ja4h) {
-            parts
-                .headers
-                .insert(HeaderName::from_static("x-guard-ja4h"), v);
+        if !verdict.unknowns.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&verdict.unknowns.join(",")) {
+                parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-unknowns"), v);
+            }
         }
+        if let Some(meta) = tls_meta {
+            if let Ok(v) = HeaderValue::from_str(&meta.ja4) {
+                parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-ja4"), v);
+            }
+            if let Some(ref h2fp) = meta.h2fp {
+                if let Ok(v) = HeaderValue::from_str(h2fp) {
+                    parts
+                        .headers
+                        .insert(HeaderName::from_static("x-guard-h2fp"), v);
+                }
+            }
+            parts.headers.insert(
+                HeaderName::from_static("x-guard-tls-browser"),
+                HeaderValue::from_static(if meta.is_browser { "true" } else { "false" }),
+            );
+        }
+        if let Some(ref ja4h) = verdict.ja4h {
+            if let Ok(v) = HeaderValue::from_str(ja4h) {
+                parts
+                    .headers
+                    .insert(HeaderName::from_static("x-guard-ja4h"), v);
+            }
+        }
+    } else {
+        parts.headers.remove("x-guard-proto");
+        parts.headers.remove("x-forwarded-for");
     }
 
     parts.uri = target_uri;

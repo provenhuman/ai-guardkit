@@ -248,24 +248,30 @@ pub(crate) async fn handle_llm_request(
         ] {
             up_parts.headers.remove(hname);
         }
-        up_parts.headers.insert(
-            HeaderName::from_static("x-forwarded-proto"),
-            HeaderValue::from_static(if tls_meta.is_some() { "https" } else { "http" }),
+        if cfg.proxy.forward_context_headers {
+            up_parts.headers.insert(
+                HeaderName::from_static("x-forwarded-proto"),
+                HeaderValue::from_static(if tls_meta.is_some() { "https" } else { "http" }),
+            );
+        }
+    }
+    if cfg.proxy.forward_context_headers {
+        if let Ok(v) = HeaderValue::from_str(&peer.ip().to_string()) {
+            up_parts
+                .headers
+                .insert(HeaderName::from_static("x-forwarded-for"), v);
+        }
+        super::forward::inject_verdict_headers(
+            &mut up_parts.headers,
+            proto_label,
+            verdict,
+            tls_meta,
+            verified_agent,
+            shadow_mode,
         );
+    } else {
+        up_parts.headers.remove("x-forwarded-for");
     }
-    if let Ok(v) = HeaderValue::from_str(&peer.ip().to_string()) {
-        up_parts
-            .headers
-            .insert(HeaderName::from_static("x-forwarded-for"), v);
-    }
-    super::forward::inject_verdict_headers(
-        &mut up_parts.headers,
-        proto_label,
-        verdict,
-        tls_meta,
-        verified_agent,
-        shadow_mode,
-    );
     if let Ok(v) = HeaderValue::from_str(traceparent) {
         up_parts
             .headers

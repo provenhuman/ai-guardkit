@@ -145,6 +145,14 @@ pub struct ProxyCfg {
     /// upstream (defends upstreams against e.g. Next.js CVE-2025-29927 `x-middleware-subrequest`).
     #[serde(default = "default_strip_untrusted_headers")]
     pub strip_untrusted_headers: Vec<String>,
+    /// Forward GuardKit context headers (`X-Forwarded-For`, `X-Guard-Proto`, `X-Guard-Score`,
+    /// `X-Guard-JA4*`, `X-Guard-H2FP`, `X-Guard-TLS-Browser`, etc.) to the upstream (default: `true`).
+    /// Does not affect `X-Guard-Origin-Token`.
+    #[serde(default = "default_forward_context_headers")]
+    pub forward_context_headers: bool,
+}
+fn default_forward_context_headers() -> bool {
+    true
 }
 fn default_strip_untrusted_headers() -> Vec<String> {
     vec![
@@ -168,6 +176,7 @@ impl Default for ProxyCfg {
             trusted_proxy_cidrs: Vec::new(),
             origin_token: None,
             strip_untrusted_headers: default_strip_untrusted_headers(),
+            forward_context_headers: default_forward_context_headers(),
         }
     }
 }
@@ -361,6 +370,15 @@ pub struct StoreCfg {
     /// instead of eventual-consistency snapshot sync (default: `false`).
     #[serde(default)]
     pub redis_atomic_credits: bool,
+    /// Persist per-session navigation paths, timing history, probe tokens, and `last_ja4` in
+    /// `GET /state` and `--state-file` snapshots (default: `true`). When `false`, only durable
+    /// security/consent state (PoW grace, consent grants, hard bot flags, credits, pins, mandates)
+    /// is exported.
+    #[serde(default = "default_persist_session_history")]
+    pub persist_session_history: bool,
+}
+fn default_persist_session_history() -> bool {
+    true
 }
 fn sttl() -> u64 { 3600 }
 fn cttl() -> u64 { 300 }
@@ -384,6 +402,7 @@ impl Default for StoreCfg {
             redis_sync_interval_s: default_redis_sync_s(),
             redis_ttl_s: default_redis_ttl_s(),
             redis_atomic_credits: false,
+            persist_session_history: default_persist_session_history(),
         }
     }
 }
@@ -477,6 +496,47 @@ impl Config {
         let policy_errs = policy_dsl::validate_policies(&self.policies);
         if !policy_errs.is_empty() {
             return Err(format!("invalid policies: {}", policy_errs.join("; ")));
+        }
+        let privacy_l = self.obs.privacy_profile.trim().to_ascii_lowercase();
+        if privacy_l != "standard" && privacy_l != "minimized" {
+            return Err(format!(
+                "invalid obs.privacy_profile '{}' (expected 'standard' or 'minimized')",
+                self.obs.privacy_profile
+            ));
+        }
+        if privacy_l == "minimized" {
+            let mut conflicts = Vec::new();
+            if self.obs.json_logs {
+                conflicts.push("obs.json_logs=true");
+            }
+            if self.obs.max_traces > 0 {
+                conflicts.push("obs.max_traces>0");
+            }
+            if self
+                .obs
+                .otlp_endpoint
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                conflicts.push("obs.otlp_endpoint");
+            }
+            if self
+                .obs
+                .shadow_feature_export_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                conflicts.push("obs.shadow_feature_export_path");
+            }
+            if self.store.persist_session_history {
+                conflicts.push("store.persist_session_history=true");
+            }
+            if !conflicts.is_empty() {
+                return Err(format!(
+                    "obs.privacy_profile='minimized' conflicts with active export/history settings: {}",
+                    conflicts.join(", ")
+                ));
+            }
         }
         self.paywall.validate()?;
         self.manifest.validate(&self.paywall)?;

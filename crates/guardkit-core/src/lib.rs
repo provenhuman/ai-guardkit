@@ -708,6 +708,7 @@ impl GuardCore {
                 .map_err(|reason| format!("failed to activate threat_feed: {reason}"))?;
         }
         let manifest_sync_cfg = (new_cfg.manifest.clone(), new_cfg.paywall.clone());
+        let new_max_traces = new_cfg.obs.max_traces;
         let mut guard = self.runtime.write().unwrap_or_else(|e| e.into_inner());
         let next_ver = guard.version.saturating_add(1);
         *guard = Arc::new(RuntimeBundle {
@@ -718,6 +719,10 @@ impl GuardCore {
             model_source: model_source.clone(),
         });
         drop(guard);
+        self.traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_max_rows(new_max_traces);
         self.config_changed_at_s.store(now_s(), Ordering::Relaxed);
         self.lock_manifest()
             .sync_config(&manifest_sync_cfg.0, &manifest_sync_cfg.1);

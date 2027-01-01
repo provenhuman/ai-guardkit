@@ -649,14 +649,35 @@ impl GuardCore {
             .map(|(k, v)| (k.clone(), (v.used, v.revoked)))
             .collect();
         let (manifest_history, manifest_keys) = self.lock_manifest().export_state();
+        let (sessions, challenges, probe_owners, labyrinth_owners) =
+            if cfg.store.persist_session_history {
+                (
+                    sessions,
+                    g.challenges.clone(),
+                    g.probe_owners.clone(),
+                    g.labyrinth_owners.clone(),
+                )
+            } else {
+                let minimized = sessions
+                    .into_iter()
+                    .filter(|(_, s)| s.has_durable_state(now))
+                    .map(|(k, s)| (k, s.minimized_for_persistence(now)))
+                    .collect();
+                (
+                    minimized,
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                )
+            };
         StateSnapshot {
             origin_instance_id: Some(self.instance_id.clone()),
             sessions,
-            challenges: g.challenges.clone(),
+            challenges,
             attributions: g.attributions.clone(),
             consents: g.consents.clone(),
-            probe_owners: g.probe_owners.clone(),
-            labyrinth_owners: g.labyrinth_owners.clone(),
+            probe_owners,
+            labyrinth_owners,
             paywall_credits,
             paywall_settlements,
             mcp_tool_pins,

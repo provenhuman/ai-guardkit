@@ -13,7 +13,8 @@ fn usage_text() -> &'static str {
      \x20               [--log-json] [--shadow] [--trust-proxy] [--strict] [--allow-insecure-defaults]\n\
      \x20      guardkit init --preset <anti-scraper|publisher|mcp-gateway|agent-gateway|llm-gateway> [--output PATH]\n\
      \x20      guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR]\n\
-     \x20                      [--tls-cert PEM --tls-key PEM] [--trust-proxy]\n\
+     \x20                      [--tls-cert PEM --tls-key PEM] [--trust-proxy] [--log-json]\n\
+     \x20                      [--otlp-endpoint URL] [--state-file PATH] [--audit-file PATH]\n\
      \x20      guardkit replay-logs --logs FILE --config CANDIDATE.json [--json]\n\
      \x20      guardkit explain --logs FILE [--trace-id ID] [--only-flagged] [--limit N]\n\
      \x20      guardkit verify [--url URL] [--manifest FILE --jwks FILE] [--observation FILE ...]\n\
@@ -293,6 +294,12 @@ fn main() {
             .ok()
             .filter(|s| !s.trim().is_empty());
         let mut d_trust_proxy = false;
+        let mut d_log_json = false;
+        let mut d_otlp: Option<String> = std::env::var("GUARDKIT_OTLP_ENDPOINT")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let mut d_state_file: Option<String> = None;
+        let mut d_audit_file: Option<String> = None;
         let mut it = args.into_iter().skip(2);
         while let Some(arg) = it.next() {
             match arg.as_str() {
@@ -339,8 +346,27 @@ fn main() {
                     }));
                 }
                 "--trust-proxy" => d_trust_proxy = true,
+                "--log-json" => d_log_json = true,
+                "--otlp-endpoint" => {
+                    d_otlp = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --otlp-endpoint requires an http(s):// URL");
+                        std::process::exit(2);
+                    }));
+                }
+                "--state-file" => {
+                    d_state_file = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --state-file requires a path");
+                        std::process::exit(2);
+                    }));
+                }
+                "--audit-file" => {
+                    d_audit_file = Some(it.next().unwrap_or_else(|| {
+                        eprintln!("error: --audit-file requires a path");
+                        std::process::exit(2);
+                    }));
+                }
                 "-h" | "--help" => {
-                    println!("Usage: guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR] [--admin-token TOK] [--tls-cert PEM --tls-key PEM] [--trust-proxy]");
+                    println!("Usage: guardkit doctor [--config PATH] [--listen ADDR] [--upstream URL] [--admin-listen ADDR] [--admin-token TOK] [--tls-cert PEM --tls-key PEM] [--trust-proxy] [--log-json] [--otlp-endpoint URL] [--state-file PATH] [--audit-file PATH]");
                     return;
                 }
                 other => {
@@ -349,7 +375,7 @@ fn main() {
                 }
             }
         }
-        let cfg = d_config
+        let mut cfg = d_config
             .as_deref()
             .map(|p| {
                 let txt = std::fs::read_to_string(p).unwrap_or_else(|e| {
@@ -362,6 +388,15 @@ fn main() {
                 })
             })
             .unwrap_or_default();
+        if d_log_json {
+            cfg.obs.json_logs = true;
+        }
+        if let Some(ref otlp) = d_otlp {
+            cfg.obs.otlp_endpoint = Some(otlp.clone());
+        }
+        if let Some(ref af) = d_audit_file {
+            cfg.mandates.audit_file = Some(af.clone());
+        }
         let d_admin_token = normalize_non_empty_token(d_admin_token);
         let checks = guardkit_proxy::doctor::run_checks(
             &cfg,
@@ -374,6 +409,10 @@ fn main() {
                 admin_listen: d_admin.as_deref(),
                 admin_token_set: d_admin_token.is_some(),
                 trust_proxy: d_trust_proxy,
+                log_json: d_log_json,
+                otlp_endpoint: d_otlp.as_deref(),
+                state_file: d_state_file.as_deref(),
+                audit_file: d_audit_file.as_deref(),
             },
         );
         guardkit_proxy::doctor::print_report(&checks);
@@ -770,6 +809,10 @@ fn main() {
                 admin_listen: admin_listen.as_deref(),
                 admin_token_set: admin_token.is_some(),
                 trust_proxy,
+                log_json,
+                otlp_endpoint: otlp_endpoint.as_deref(),
+                state_file: state_file.as_deref(),
+                audit_file: audit_file.as_deref(),
             },
         );
         if strict_env && guardkit_proxy::doctor::has_failures(&checks) {

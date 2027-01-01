@@ -46,6 +46,36 @@ pub struct Session {
     pub last_bot_evidence_seq: u64, // event_seq of latest hard bot-only evidence
 }
 
+impl Session {
+    /// Returns true when the session carries durable security/consent state worth persisting
+    /// even when `store.persist_session_history = false`.
+    pub fn has_durable_state(&self, now: u64) -> bool {
+        self.passed_until > now
+            || self.consent_granted_s > 0
+            || self.labyrinth_hits > 0
+            || self.automated_js
+            || self.clock_skew_js
+            || self.cross_surface_hits > 0
+    }
+
+    /// Return a copy stripped of ephemeral navigation paths, timing arrays, probe tokens, and JA4.
+    pub fn minimized_for_persistence(&self, now: u64) -> Self {
+        let mut s = self.clone();
+        s.ts.clear();
+        s.recent_paths.clear();
+        s.hits.clear();
+        s.beacons.clear();
+        s.issued.clear();
+        s.last_ja4 = None;
+        s.last_seen_s = if self.passed_until > now {
+            0
+        } else {
+            self.consent_granted_s.max(self.last_bot_evidence_s)
+        };
+        s
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Challenge {
     pub diff: u32,

@@ -34,6 +34,14 @@ pub struct ObsCfg {
     /// (`schema: "guardkit.features.v1"`, written before ML classifier & declarative policies).
     #[serde(default)]
     pub shadow_feature_export_path: Option<String>,
+    /// Privacy profile (`"standard"` default, or `"minimized"` which rejects stdout JSON logs,
+    /// in-memory trace buffer > 0, OTLP export, shadow feature export, and persisted session history).
+    #[serde(default = "default_privacy_profile")]
+    pub privacy_profile: String,
+}
+
+fn default_privacy_profile() -> String {
+    "standard".to_string()
 }
 
 impl Default for ObsCfg {
@@ -49,6 +57,7 @@ impl Default for ObsCfg {
             otlp_batch_size: 64,
             otlp_export_metrics: true,
             shadow_feature_export_path: None,
+            privacy_profile: default_privacy_profile(),
         }
     }
 }
@@ -132,8 +141,20 @@ impl TraceBuffer {
         Self {
             rows: VecDeque::new(),
             pending_otlp: VecDeque::new(),
-            max_rows: max_rows.max(1),
+            max_rows,
             dropped_otlp: 0,
+        }
+    }
+
+    /// Update the in-memory ring-buffer capacity immediately (clearing all stored rows when `0`).
+    pub fn set_max_rows(&mut self, max_rows: usize) {
+        self.max_rows = max_rows;
+        if max_rows == 0 {
+            self.rows.clear();
+        } else {
+            while self.rows.len() > max_rows {
+                self.rows.pop_front();
+            }
         }
     }
 
@@ -146,8 +167,7 @@ impl TraceBuffer {
     }
 
     pub fn push_with_otlp(&mut self, rec: TraceRecord, max_rows: usize, enqueue_otlp: bool) {
-        let cap = max_rows.max(1);
-        self.max_rows = cap;
+        self.max_rows = max_rows;
         if enqueue_otlp {
             while self.pending_otlp.len() >= MAX_PENDING_OTLP_TRACES {
                 self.pending_otlp.pop_front();
@@ -155,7 +175,11 @@ impl TraceBuffer {
             }
             self.pending_otlp.push_back(rec.clone());
         }
-        while self.rows.len() >= cap {
+        if max_rows == 0 {
+            self.rows.clear();
+            return;
+        }
+        while self.rows.len() >= max_rows {
             self.rows.pop_front();
         }
         self.rows.push_back(rec);
@@ -199,7 +223,10 @@ impl TraceBuffer {
         min_score: Option<u32>,
         trace_id_filter: Option<&str>,
     ) -> Vec<TraceRecord> {
-        let lim = limit.clamp(1, self.max_rows.max(1));
+        if self.max_rows == 0 || self.rows.is_empty() {
+            return Vec::new();
+        }
+        let lim = limit.clamp(1, self.max_rows);
         self.rows
             .iter()
             .rev()
